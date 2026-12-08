@@ -25,6 +25,7 @@ import { expandProject } from './compound.js';
 import { evaluate, audibleClips } from './scene.js';
 import { mixChunks, wavHeader, pcm16 } from './audio-mix.js';
 import { framePosition, needsBetween, FRAME_SNAP } from '../model/slow-motion.js';
+import { getExportStreamBridge } from '../desktop/bridge.js';
 
 /* Choices --------------------------------------------------------------------- */
 
@@ -686,11 +687,66 @@ async function abandoned(name) {
   return !Number.isFinite(made) || Date.now() - made > 24 * 3600 * 1000;
 }
 
+function createWritableSink(writable, { raw = false, outputPath = null, onAbort = null } = {}) {
+  const writeRaw = async (data) => {
+    const writer = writable.getWriter();
+    try {
+      await writer.write(data);
+    } finally {
+      writer.releaseLock();
+    }
+  };
+  return {
+    kind: 'file',
+    outputPath,
+    target: raw ? null : new StreamTarget(writable, { chunked: true }),
+    write: raw ? writeRaw : null,
+    finish: raw ? () => writable.close() : null,
+    async result() {
+      return null;
+    },
+    async discard() {
+      if (onAbort) await onAbort().catch(() => {});
+      else await writable.abort?.().catch(() => {});
+    },
+  };
+}
+
+async function openDesktopStreamTarget(outputPath, { raw = false } = {}) {
+  const bridge = getExportStreamBridge();
+  if (!bridge) {
+    throw new Error('Desktop export stream bridge is unavailable.');
+  }
+  const { streamId, outputPath: resolvedPath } = await bridge.open({ outputPath });
+  const writable = new WritableStream({
+    async write(chunk) {
+      if (chunk && typeof chunk === 'object' && 'data' in chunk) {
+        await bridge.write(streamId, chunk.data, chunk.position);
+      } else {
+        await bridge.write(streamId, chunk, undefined);
+      }
+    },
+    async close() {
+      await bridge.close(streamId);
+    },
+    async abort() {
+      await bridge.abort(streamId);
+    },
+  });
+  return createWritableSink(writable, {
+    raw,
+    outputPath: resolvedPath || outputPath,
+    onAbort: () => bridge.abort(streamId),
+  });
+}
+
 /**
- * Where encoded bytes go: memory for normal sizes, a temporary file in the
- * origin private file system for large ones so memory stays flat.
+ * Where encoded bytes go: Desktop file stream when outputPath/writable is given,
+ * memory for normal browser sizes, or a temporary OPFS file for large ones so memory stays flat.
  */
-async function openTarget(estimated, force, { raw = false } = {}) {
+async function openTarget(estimated, force, { raw = false, outputPath = null, writable = null } = {}) {
+  if (outputPath) return openDesktopStreamTarget(outputPath, { raw });
+  if (writable) return createWritableSink(writable, { raw });
   const wantFile = force === 'file' || (force !== 'memory' && estimated > LARGE_OUTPUT);
   if (wantFile && navigator.storage?.getDirectory) {
     let name = null;
@@ -768,17 +824,19 @@ async function openTarget(estimated, force, { raw = false } = {}) {
  * fires often; preview is an ImageBitmap about every 0.5 s (the receiver
  * closes it).
  */
-export async function exportProject(project, library, settings, { kind = 'video', onProgress, signal, target: forceTarget } = {}) {
+export async function exportProject(project, library, settings, { kind = 'video', onProgress, signal, target: forceTarget, outputPath, writable } = {}) {
   const snap = structuredClone(project);
   const s = { ...DEFAULT_SETTINGS, ...settings };
   const duration = projectDuration(snap);
   if (duration <= 0) throw new Error('The timeline is empty. Add some media before exporting.');
   checkAbort(signal);
   const base = safeFileName(s.name || snap.name);
-  return kind === 'audio' ? exportAudio(snap, library, s, duration, base, { onProgress, signal, forceTarget }) : exportVideo(snap, library, s, duration, base, { onProgress, signal, forceTarget });
+  return kind === 'audio'
+    ? exportAudio(snap, library, s, duration, base, { onProgress, signal, forceTarget, outputPath, writable })
+    : exportVideo(snap, library, s, duration, base, { onProgress, signal, forceTarget, outputPath, writable });
 }
 
-async function exportVideo(project, library, s, duration, base, { onProgress, signal, forceTarget }) {
+async function exportVideo(project, library, s, duration, base, { onProgress, signal, forceTarget, outputPath, writable }) {
   const container = CONTAINERS[s.format];
   if (!container) throw new Error(`Unknown format ${s.format}`);
   if (!container.video.includes(s.codec)) throw new Error(`${s.codec} cannot go in ${container.label}`);
@@ -811,7 +869,7 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
   const audioLead = audioCodec ? await encoderDelay(audioCodec, { sampleRate, numberOfChannels: 2 }) : 0;
   checkAbort(signal);
   const estimated = estimateSize({ ...s, audio: false }, duration, { projW: project.settings.width, projH: project.settings.height });
-  const sink = await openTarget(estimated, forceTarget);
+  const sink = await openTarget(estimated, forceTarget, { outputPath, writable });
   const fileTarget = sink.kind === 'file';
   const format = s.format === 'webm' ? new WebMOutputFormat() : s.format === 'mov' ? new MovOutputFormat({ fastStart: fileTarget ? 'reserve' : 'in-memory' }) : new Mp4OutputFormat({ fastStart: fileTarget ? 'reserve' : 'in-memory' });
   const output = new Output({ format, target: sink.target });
@@ -907,7 +965,24 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
     const blob = await sink.result(mimeType);
     checkAbort(signal);
     const elapsed = (performance.now() - started) / 1000;
-    return { kind: 'video', blob, release: () => sink.discard(), fileName: `${base}.${container.ext}`, mimeType, width, height, frames: total, duration, elapsed, fps: total / elapsed, codec: s.codec, audioCodec, bitrate, hardware: hw };
+    return {
+      kind: 'video',
+      blob,
+      ...(sink.outputPath ? { outputPath: sink.outputPath } : {}),
+      release: () => sink.discard(),
+      fileName: `${base}.${container.ext}`,
+      mimeType,
+      width,
+      height,
+      frames: total,
+      duration,
+      elapsed,
+      fps: total / elapsed,
+      codec: s.codec,
+      audioCodec,
+      bitrate,
+      hardware: hw,
+    };
   } catch (err) {
     if (output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
     await sink.discard();
@@ -918,7 +993,7 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
   }
 }
 
-async function exportAudio(project, library, s, duration, base, { onProgress, signal, forceTarget }) {
+async function exportAudio(project, library, s, duration, base, { onProgress, signal, forceTarget, outputPath, writable }) {
   const f = AUDIO_FORMATS[s.audioFormat];
   if (!f) throw new Error(`Unknown audio format ${s.audioFormat}`);
   const sampleRate = 48000;
@@ -932,13 +1007,23 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
   const result = (blob) => {
     checkAbort(signal);
     const elapsed = (performance.now() - started) / 1000;
-    return { kind: 'audio', blob, release: () => sink?.discard(), fileName: `${base}.${f.ext}`, mimeType: f.mime, frames: 0, duration, elapsed };
+    return {
+      kind: 'audio',
+      blob,
+      ...(sink?.outputPath ? { outputPath: sink.outputPath } : {}),
+      release: () => sink?.discard(),
+      fileName: `${base}.${f.ext}`,
+      mimeType: f.mime,
+      frames: 0,
+      duration,
+      elapsed,
+    };
   };
   if (!f.codec) {
     // A longer file's sizes would overflow the header and players would cut it short.
     if (duration > WAV_MAX_US) throw new Error(WAV_TOO_LONG);
     const totalFrames = Math.round((duration * sampleRate) / US);
-    sink = await openTarget(44 + totalFrames * channels * 2, forceTarget, { raw: true });
+    sink = await openTarget(44 + totalFrames * channels * 2, forceTarget, { raw: true, outputPath, writable });
     try {
       checkAbort(signal);
       await sink.write(wavHeader(totalFrames, channels, sampleRate));
@@ -961,7 +1046,7 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
   }
   checkAbort(signal);
   const estimated = estimateSize({ ...s, video: false, audio: true }, duration);
-  sink = await openTarget(estimated, forceTarget);
+  sink = await openTarget(estimated, forceTarget, { outputPath, writable });
   const format = s.audioFormat === 'm4a' ? new Mp4OutputFormat({ fastStart: sink.kind === 'file' ? false : 'in-memory' }) : s.audioFormat === 'ogg' ? new OggOutputFormat() : new FlacOutputFormat();
   const output = new Output({ format, target: sink.target });
   try {

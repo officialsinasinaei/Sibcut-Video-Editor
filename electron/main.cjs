@@ -5,6 +5,7 @@ const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('e
 const { registerStorageIpc } = require('./storage-ipc.cjs');
 const { registerMediaIpc } = require('./media-ipc.cjs');
 const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
+const { registerExportStreamIpc } = require('./export-stream.cjs');
 const { registerUpdaterIpc } = require('./updater.cjs');
 const {
   parseLaunchArgs,
@@ -73,6 +74,7 @@ function isAllowedNavigation(targetUrl) {
 
 let mainWindow = null;
 let ffmpegExportManager = null;
+let exportStreamManager = null;
 const launchCoordinator = createLaunchCoordinator();
 
 function createMainWindow() {
@@ -193,6 +195,7 @@ function createMainWindow() {
 
   win.on('closed', () => {
     ffmpegExportManager?.cancelAllForWindow(win).catch(() => {});
+    exportStreamManager?.abortAllForWindow(win).catch(() => {});
     if (mainWindow === win) {
       mainWindow = null;
       launchCoordinator.resetRenderer();
@@ -236,6 +239,7 @@ function registerIpcHandlers() {
   registerStorageIpc(ipcMain);
   registerMediaIpc(ipcMain);
   ffmpegExportManager = registerFfmpegExportIpc({ ipcMain, app, dialog, BrowserWindow });
+  exportStreamManager = registerExportStreamIpc({ ipcMain, BrowserWindow });
   registerUpdaterIpc({ ipcMain, app, dialog, getMainWindow: () => mainWindow });
 
   ipcMain.handle('sibcut:launch-consume-pending', () => launchCoordinator.consumePending());
