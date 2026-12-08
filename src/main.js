@@ -19,6 +19,7 @@ import { confirmLeave, finishUploads } from './ui/leave.js';
 import { installLaunchOpen, isBundleName } from './ui/launch.js';
 import { isDesktop, getDesktopBridge } from './desktop/bridge.js';
 import { installDesktopLaunch } from './desktop/launch.js';
+import { createDesktopAccount } from './desktop/puter-auth.js';
 import { mountDesktopTitlebar } from './ui/desktop-titlebar.js';
 
 const root = document.getElementById('app');
@@ -320,13 +321,9 @@ function startDesktop() {
     useDesktopFs ? desktopBackend(bridge, 'library') : (opfsAvailable() ? opfsBackend() : memoryBackend()),
     useDesktopFs ? { coverCache: desktopBackend(bridge, 'cache') } : {},
   );
-  account = {
-    user: null,
-    env: 'desktop',
-    picture: null,
-    onSignIn: null,
-    onSessionChange: sessionChanged,
-  };
+  account = createDesktopAccount({ bridge });
+  // Non-blocking, non-prompting check for an existing Puter session when online.
+  account.checkStatus();
   route();
   installDesktopLaunch({
     library,

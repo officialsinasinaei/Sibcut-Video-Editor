@@ -143,7 +143,15 @@ export function createReviewPanel(ctx, { deps = {} } = {}) {
   async function open() {
     if (!reviewAvailable(ctx)) {
       const signIn = ctx.account?.onSignIn ? h('button.btn.small', { type: 'button' }, 'Sign in to Puter') : null;
-      signIn?.addEventListener('click', () => ctx.account.onSignIn());
+      signIn?.addEventListener('click', async () => {
+        signIn.disabled = true;
+        try {
+          const user = await ctx.account.onSignIn();
+          if (user && !disposed && reviewAvailable(ctx)) open();
+        } finally {
+          signIn.disabled = false;
+        }
+      });
       message('Review comments need a Puter account.', signIn);
       return;
     }

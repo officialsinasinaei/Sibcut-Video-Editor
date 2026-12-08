@@ -30,20 +30,35 @@ export const LAYOUTS = [
 ];
 
 /** Avatar button with the user's Puter profile picture when available. */
-export function accountButton({ user, picture, env, onSignOut, onSignIn, extraItems = [] }) {
-  const img = picture ? h('img.avatar-img', { src: picture, alt: '' }) : null;
-  const initial = user?.username ? user.username[0].toUpperCase() : null;
-  const btn = h('button.avatar-btn', { type: 'button', 'aria-label': user ? `Account: ${user.username}` : 'Account', 'data-tip': user ? user.username : 'Account' }, img || (initial ? h('span.avatar-initial', initial) : icon('user', 16)));
-  menuButton(btn, () => [
-    user ? { heading: user.username } : { heading: 'Not signed in' },
-    ...extraItems,
-    { label: 'Theme', icon: 'sun', submenu: themeMenuItems },
-    // Inside the Puter desktop the session belongs to Puter, so there is no sign out here.
-    user && env !== 'app' && onSignOut ? 'separator' : null,
-    user && env !== 'app' && onSignOut ? { label: 'Sign out', icon: 'logout', onSelect: onSignOut } : null,
-    !user && onSignIn ? 'separator' : null,
-    !user && onSignIn ? { label: 'Sign in to save to Puter', icon: 'cloud', onSelect: onSignIn } : null,
-  ].filter(Boolean), { align: 'end', label: 'Account' });
+export function accountButton(account = {}) {
+  const { extraItems = [] } = account;
+  const btn = h('button.avatar-btn', { type: 'button' });
+  const render = () => {
+    const { user, picture } = account;
+    const img = picture ? h('img.avatar-img', { src: picture, alt: '' }) : null;
+    const initial = user?.username ? user.username[0].toUpperCase() : null;
+    btn.setAttribute('aria-label', user ? `Account: ${user.username}` : 'Account');
+    btn.setAttribute('data-tip', user ? user.username : 'Account');
+    btn.replaceChildren(img || (initial ? h('span.avatar-initial', initial) : icon('user', 16)));
+  };
+  render();
+  const off = account.onChange?.(render);
+  btn._dispose = () => off?.();
+
+  menuButton(btn, () => {
+    const { user, env, onSignOut, onSignIn } = account;
+    const desktop = env === 'desktop';
+    return [
+      user ? { heading: user.username } : { heading: desktop ? 'Not signed in (Local mode)' : 'Not signed in' },
+      ...extraItems,
+      { label: 'Theme', icon: 'sun', submenu: themeMenuItems },
+      // Inside the Puter desktop the session belongs to Puter, so there is no sign out here.
+      user && env !== 'app' && onSignOut ? 'separator' : null,
+      user && env !== 'app' && onSignOut ? { label: desktop ? 'Sign out of Puter' : 'Sign out', icon: 'logout', onSelect: onSignOut } : null,
+      !user && onSignIn ? 'separator' : null,
+      !user && onSignIn ? { label: desktop ? 'Sign in to Puter' : 'Sign in to save to Puter', icon: 'cloud', onSelect: onSignIn } : null,
+    ].filter(Boolean);
+  }, { align: 'end', label: 'Account' });
   return btn;
 }
 
@@ -96,6 +111,7 @@ export function createTopbar(ctx) {
     cmd('reviewComments', { icon: 'comment', label: 'Review comments' }),
     cmd('save', { icon: 'cloudCheck' }),
     ctx.saveProjectAs ? cmd('saveAs', { icon: 'saveLocal', label: 'Save .sibcut as...' }) : null,
+    ctx.backupToCloud ? { label: 'Back up to Puter cloud...', icon: 'cloud', onSelect: () => ctx.backupToCloud() } : null,
     'separator',
     cmd('undo', { icon: 'undo' }),
     cmd('redo', { icon: 'redo' }),
@@ -128,6 +144,7 @@ export function createTopbar(ctx) {
       ctx.exportStill ? { label: 'Export frame as image', icon: 'image', onSelect: () => ctx.exportStill() } : null,
       cmd('save', { icon: 'cloudCheck' }),
       ctx.saveProjectAs ? cmd('saveAs', { icon: 'saveLocal', label: 'Save .sibcut as...' }) : null,
+      ctx.backupToCloud ? { label: 'Back up to Puter cloud...', icon: 'cloud', onSelect: () => ctx.backupToCloud() } : null,
       'separator',
       { label: 'Project settings...', icon: 'settings', onSelect: () => ctx.openProjectSettings() },
     ].filter(Boolean),
@@ -304,6 +321,7 @@ export function createTopbar(ctx) {
     el,
     dispose() {
       offUploads?.();
+      account?._dispose?.();
       statusObserver.disconnect();
     },
   };

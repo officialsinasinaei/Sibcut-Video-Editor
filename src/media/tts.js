@@ -17,9 +17,11 @@ export const TTS_VOICES = [
   })),
 ];
 
-/** Puter AI is present and the user is signed in (the project lives in Puter). */
+/** Puter AI is present and the user is signed in (via Puter library or optional desktop session). */
 export function aiAvailable(ctx) {
-  return typeof puter !== 'undefined' && Boolean(puter.ai) && ctx.library?.backend?.kind === 'puter';
+  if (typeof puter === 'undefined' || !puter.ai) return false;
+  if (ctx.library?.backend?.kind === 'puter') return true;
+  return Boolean(ctx.account?.env === 'desktop' && ctx.account?.user);
 }
 
 const cache = new Map(); // `${voice}|${text}` -> Blob

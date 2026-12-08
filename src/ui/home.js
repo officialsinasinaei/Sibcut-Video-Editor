@@ -25,6 +25,7 @@ import { prefs, setPref } from './prefs.js';
 import { templateCard, templatesView, openTemplateDialog } from './home-templates.js';
 import { TemplatePreview } from './template-preview.js';
 import { appTitle, isDesktop, getDesktopProjectFiles } from '../desktop/bridge.js';
+import { backupProjectToPuter } from '../desktop/puter-auth.js';
 import { openSibcutProjectFile } from '../storage/desktop-project.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -206,15 +207,34 @@ export class Home {
         ? [icon('drive', 16), isDesktop() ? 'Saved locally on this PC' : 'Saved in this browser only']
         : [icon('alert', 16), 'Not saved: temporary storage'];
     const user = this.account?.user;
+    const desktop = this.account?.env === 'desktop' || isDesktop();
+    const signInLabel = desktop ? 'Sign in to Puter' : 'Sign in to save to Puter';
     const signIn = !user && this.account?.onSignIn
-      ? h('button.btn.small.primary.block', { type: 'button', onclick: () => this.account.onSignIn() }, icon('cloud', 14), 'Sign in to save to Puter')
+      ? h('button.btn.small.primary.block', { type: 'button', onclick: () => this.account.onSignIn() }, icon('cloud', 14), signInLabel)
       : null;
     // Where puter.js has <puter-user-menu>, it holds the account at the top of the page, after Settings
     // for the theme; the sidebar's account row stands down.
     const sdkMenu = userMenu(this.account || {});
     const accountBar = sdkMenu ? h('div.home-account', settingsButton(themeMenuItems), sdkMenu) : null;
-    const accountRow = sdkMenu ? null : h('div.side-account', accountButton(this.account || {}), h('span.side-user', user?.username || 'Guest'));
+    const userLabel = h('span.side-user', user?.username || (desktop ? 'Local (Offline)' : 'Guest'));
+    const acctBtn = sdkMenu ? null : accountButton(this.account || {});
+    const accountRow = sdkMenu ? null : h('div.side-account', acctBtn, userLabel);
     const storage = h('div.side-storage', h('p.storage-where', ...where), this.usageEl, signIn);
+    let currentSignIn = signIn;
+    this._offAccount?.();
+    this._offAccount = this.account?.onChange?.(() => {
+      if (this.disposed) return;
+      const u = this.account?.user;
+      userLabel.textContent = u?.username || (desktop ? 'Local (Offline)' : 'Guest');
+      if (!u && this.account?.onSignIn && !currentSignIn) {
+        currentSignIn = h('button.btn.small.primary.block', { type: 'button', onclick: () => this.account.onSignIn() }, icon('cloud', 14), signInLabel);
+        storage.append(currentSignIn);
+      } else if (u && currentSignIn) {
+        currentSignIn.remove();
+        currentSignIn = null;
+      }
+    });
+    this._disposeAcctBtn = () => acctBtn?._dispose?.();
     this.side = h('aside.home-side',
       h('div.side-brand', appIcon(26), h('span.brand-name', appTitle())),
       this.nav,
@@ -463,9 +483,10 @@ export class Home {
       { label: 'Rename', icon: 'pencil', onSelect: () => this.rename(p) },
       { label: 'Duplicate', icon: 'copy', onSelect: () => this.duplicate(p) },
       { label: 'Export project file', icon: 'download', onSelect: () => this.exportBundle(p) },
+      (this.account?.env === 'desktop' || isDesktop()) ? { label: 'Back up to Puter cloud', icon: 'cloud', onSelect: () => this.backupToPuter(p) } : null,
       'separator',
       { label: 'Move to Trash', icon: 'trash', danger: true, onSelect: () => this.remove(p) },
-    ];
+    ].filter(Boolean);
     menuButton(more, items, { align: 'end', label: p.name });
     const li = h('div.project-card', { role: 'listitem' }, open, more);
     li.addEventListener('contextmenu', (e) => {
@@ -690,6 +711,26 @@ export class Home {
     };
   }
 
+  async backupToPuter(p) {
+    let pr = null;
+    try {
+      const res = await backupProjectToPuter(this.library, p.id, {
+        account: this.account,
+        onProgress: ({ done, total, name }) => {
+          if (!pr) pr = this.progress('Back up to Puter cloud', `Packing ${p.name}...`);
+          pr.set(done, total, name ? `Packing ${name}...` : 'Uploading to Puter...');
+        },
+      });
+      pr?.close();
+      if (!res.ok) return;
+      if (res.missing?.length) toast(`${res.missing.length} file${res.missing.length === 1 ? ' was' : 's were'} missing and left out: ${fewNames(res.missing)}`, { kind: 'error' });
+      toast(`Backed up ${res.fileName} to Puter cloud`, { kind: 'success' });
+    } catch (err) {
+      pr?.close();
+      toast(`Could not back up to Puter: ${err?.message || err}`, { kind: 'error' });
+    }
+  }
+
   async exportBundle(p) {
     const pr = this.progress('Export project file', `Packing ${p.name}...`);
     let res;
@@ -833,6 +874,8 @@ export class Home {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this._offAccount?.();
+    this._disposeAcctBtn?.();
     this._scriptLifetime?.abort();
     window.removeEventListener('hashchange', this.onHash);
     this.coverObserver?.disconnect();
