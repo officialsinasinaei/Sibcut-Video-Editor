@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const {
+  VIDEO_FORMAT_FILTERS,
   selectVideoEncoder,
   buildFfmpegArgs,
   probeEncoders,
@@ -345,6 +346,49 @@ describe('buildFfmpegArgs', () => {
     expect(mp4NvencLossless).toContain('constqp');
     expect(mp4NvencLossless).toContain('+faststart');
   });
+
+  it('builds palettegen/paletteuse GIF args with width, fps, loop, and flipY', () => {
+    expect(VIDEO_FORMAT_FILTERS.gif).toEqual({ name: 'Animated GIF', extensions: ['gif'] });
+
+    const looped = buildFfmpegArgs({
+      kind: 'gif',
+      outputPath: 'C:\\out\\anim.gif',
+      width: 480,
+      height: 270,
+      fps: 12,
+      loop: 0,
+      flipY: true,
+    });
+    expect(looped).toContain('rawvideo');
+    expect(looped).toContain('rgba');
+    expect(looped).toContain('480x270');
+    expect(looped.slice(looped.indexOf('-r'), looped.indexOf('-r') + 2)).toEqual(['-r', '12']);
+    expect(looped).toContain('pipe:0');
+    const vfIdx = looped.indexOf('-vf');
+    expect(vfIdx).toBeGreaterThan(-1);
+    expect(looped[vfIdx + 1]).toContain('vflip');
+    expect(looped[vfIdx + 1]).toContain('palettegen');
+    expect(looped[vfIdx + 1]).toContain('paletteuse');
+    expect(looped.slice(looped.indexOf('-loop'), looped.indexOf('-loop') + 2)).toEqual(['-loop', '0']);
+    expect(looped).not.toContain('-c:v');
+    expect(looped).toContain('-an');
+    expect(looped[looped.length - 1]).toBe('C:\\out\\anim.gif');
+
+    const playOnce = buildFfmpegArgs({
+      kind: 'gif',
+      outputPath: 'C:\\out\\once.gif',
+      width: 320,
+      height: 180,
+      fps: 15,
+      loop: false,
+      flipY: false,
+    });
+    const vfOnce = playOnce[playOnce.indexOf('-vf') + 1];
+    expect(vfOnce).not.toContain('vflip');
+    expect(vfOnce).toContain('palettegen');
+    expect(vfOnce).toContain('paletteuse');
+    expect(playOnce.slice(playOnce.indexOf('-loop'), playOnce.indexOf('-loop') + 2)).toEqual(['-loop', '-1']);
+  });
 });
 
 describe('createExportManager pipe lifecycle & cancellation', () => {
@@ -657,6 +701,40 @@ describe('createExportManager pipe lifecycle & cancellation', () => {
     await manager.finishSession(sessionId);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('starts a gif session without temp WAV or video encoder selection and uses .gif in save dialog', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-ff-gif-'));
+    const outPath = path.join(tmpDir, 'out.gif');
+    const { spawnFn } = makeMockSpawn();
+    const dialog = { showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: outPath })) };
+    const win = { isDestroyed: () => false, setProgressBar: vi.fn() };
+    const manager = createExportManager({ spawnFn, execFn: okExec, dialog });
+
+    const dlg = await manager.showSaveDialog(win, { kind: 'gif', defaultName: 'Clip' });
+    expect(dlg.filePath).toBe(outPath);
+    expect(dialog.showSaveDialog).toHaveBeenCalledWith(win, expect.objectContaining({
+      defaultPath: expect.stringMatching(/Clip\.gif$/),
+      filters: expect.arrayContaining([expect.objectContaining({ extensions: ['gif'] })]),
+    }));
+
+    const started = await manager.startSession(win, {
+      kind: 'gif',
+      outputPath: outPath,
+      width: 320,
+      height: 180,
+      fps: 12,
+      loop: 0,
+      encoderBackend: 'ffmpeg_hw',
+    });
+    expect(started.encoder).toBe('gif');
+    expect(started.hardware).toBe(false);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+
+    fs.writeFileSync(outPath, Buffer.from('GIF89a'));
+    const res = await manager.finishSession(started.sessionId);
+    expect(res.size).toBe(6);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });
 
 describe('exportWithFfmpeg renderer pre-mix ordering', () => {
@@ -851,5 +929,139 @@ describe('exportWithFfmpeg renderer pre-mix ordering', () => {
     vi.doUnmock('../src/engine/luts.js');
     vi.doUnmock('../src/engine/cutout.js');
     vi.doUnmock('../src/engine/exporter.js');
+  });
+
+  it('exports palettegen GIF via exportWithFfmpeg(kind: gif) and exportGifWithFfmpeg with width/fps/loop and cancel cleanup', async () => {
+    vi.resetModules();
+    let startedOpts = null;
+    const bridgeMock = {
+      start: vi.fn(async (opts) => {
+        startedOpts = opts;
+        return { sessionId: 'sess-gif', encoder: 'gif', hardware: false };
+      }),
+      writeAudio: vi.fn(async () => {}),
+      writeVideo: vi.fn(async () => {}),
+      finish: vi.fn(async () => ({ outputPath: 'C:\\out\\anim.gif', size: 2048 })),
+      cancel: vi.fn(async () => {}),
+    };
+
+    let renderCount = 0;
+    let disposed = false;
+    const ac = new AbortController();
+
+    vi.doMock('../src/desktop/bridge.js', () => ({ getFfmpegExportBridge: () => bridgeMock }));
+    vi.doMock('../src/engine/scene.js', () => ({ audibleClips: () => [] }));
+    vi.doMock('../src/engine/luts.js', () => ({ ensureLuts: async () => {} }));
+    vi.doMock('../src/engine/cutout.js', () => ({ ensureCutout: async () => true }));
+    vi.doMock('../src/engine/exporter.js', async (importOriginal) => {
+      const actual = await importOriginal();
+      return {
+        ...actual,
+        preloadFonts: async () => {},
+        thumbnail: async () => null,
+        yieldToEventLoop: async () => {},
+        FrameRenderer: class {
+          constructor(_p, _l, w, h) {
+            this.width = w;
+            this.height = h;
+            this.canvas = {};
+            this.compositor = { gl: { RGBA: 0x1908, UNSIGNED_BYTE: 0x1401, readPixels: () => {} } };
+          }
+          async render() {
+            renderCount += 1;
+          }
+          async dispose() {
+            disposed = true;
+          }
+        },
+      };
+    });
+
+    const { exportWithFfmpeg, exportGifWithFfmpeg } = await import('../src/engine/ffmpeg-exporter.js');
+    const project = {
+      name: 'GifTest',
+      settings: { width: 1280, height: 720, fps: 30 },
+      tracks: [{ id: 't1', type: 'video', clips: [{ id: 'c1', start: 0, duration: 250_000 }] }],
+    };
+
+    const phases = [];
+    const res = await exportWithFfmpeg(project, {}, {
+      gifWidth: 480,
+      gifFps: 12,
+      gifLoop: true,
+    }, {
+      kind: 'gif',
+      outputPath: 'C:\\out\\anim.gif',
+      onProgress: (p) => phases.push(p.phase),
+    });
+
+    expect(startedOpts).toMatchObject({
+      kind: 'gif',
+      outputPath: 'C:\\out\\anim.gif',
+      width: 480,
+      height: 270,
+      fps: 12,
+      loop: 0,
+      flipY: true,
+      pixelFormat: 'rgba',
+    });
+    expect(bridgeMock.writeAudio).not.toHaveBeenCalled();
+    expect(bridgeMock.writeVideo).toHaveBeenCalledTimes(3);
+    expect(renderCount).toBe(3);
+    expect(disposed).toBe(true);
+    expect(phases).toContain('gif');
+    expect(phases[phases.length - 1]).toBe('finalizing');
+    expect(res).toMatchObject({
+      kind: 'gif',
+      filePath: 'C:\\out\\anim.gif',
+      size: 2048,
+      fileName: 'GifTest.gif',
+      mimeType: 'image/gif',
+      width: 480,
+      height: 270,
+      frames: 3,
+    });
+
+    // exportGifWithFfmpeg with gifLoop: false and AbortSignal cancellation
+    disposed = false;
+    bridgeMock.writeVideo.mockImplementationOnce(async () => {
+      ac.abort();
+    });
+    await expect(exportGifWithFfmpeg(project, {}, {
+      gifWidth: 320,
+      gifFps: 10,
+      gifLoop: false,
+    }, {
+      outputPath: 'C:\\out\\once.gif',
+      signal: ac.signal,
+    })).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(startedOpts).toMatchObject({ kind: 'gif', width: 320, height: 180, fps: 10, loop: -1 });
+    expect(bridgeMock.cancel).toHaveBeenCalledWith('sess-gif');
+    expect(disposed).toBe(true);
+
+    vi.doUnmock('../src/desktop/bridge.js');
+    vi.doUnmock('../src/engine/scene.js');
+    vi.doUnmock('../src/engine/luts.js');
+    vi.doUnmock('../src/engine/cutout.js');
+    vi.doUnmock('../src/engine/exporter.js');
+  });
+
+  it('reports FFmpeg unavailable when desktop bridge is absent so browser GifWriter fallback can be used', async () => {
+    vi.resetModules();
+    vi.doMock('../src/desktop/bridge.js', () => ({ getFfmpegExportBridge: () => null }));
+    vi.doMock('../src/engine/cutout.js', () => ({ ensureCutout: async () => true }));
+
+    const { isNativeFfmpegAvailable, exportGifWithFfmpeg } = await import('../src/engine/ffmpeg-exporter.js');
+    expect(isNativeFfmpegAvailable()).toBe(false);
+    await expect(exportGifWithFfmpeg(
+      { name: 'Fallback', settings: { width: 64, height: 64, fps: 30 }, tracks: [] },
+      {},
+      { gifWidth: 64, gifFps: 12, gifLoop: true },
+      { outputPath: 'C:\\out\\fallback.gif' },
+    )).rejects.toThrow(/only available in the desktop app/i);
+
+    vi.doUnmock('../src/desktop/bridge.js');
+    vi.doUnmock('../src/engine/cutout.js');
   });
 });
