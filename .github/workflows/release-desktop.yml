@@ -1,0 +1,70 @@
+name: Build & Release Windows Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish release artifacts to GitHub Releases'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify licenses and run unit tests
+        run: |
+          npm run check:licenses
+          npm test
+
+      - name: Fetch and verify FFmpeg
+        run: |
+          npm run fetch:ffmpeg
+          node tools/fetch-ffmpeg.mjs --verify-only
+
+      - name: Build Windows NSIS Setup.exe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional .pfx code-signing secrets (unsigned when unset)
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK || secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD || secrets.CSC_KEY_PASSWORD }}
+          # Optional Azure Trusted Signing secrets (unsigned when unset)
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ] || [ "${{ inputs.publish }}" = "true" ]; then
+            npm run build:desktop:release
+          else
+            npm run build:desktop:nsis
+          fi
+        shell: bash
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sibcut-windows-x64-nsis
+          path: |
+            release/*Setup*.exe
+            release/*Setup*.exe.blockmap
+            release/latest.yml
+          if-no-files-found: error

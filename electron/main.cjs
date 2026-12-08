@@ -5,6 +5,7 @@ const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('e
 const { registerStorageIpc } = require('./storage-ipc.cjs');
 const { registerMediaIpc } = require('./media-ipc.cjs');
 const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
+const { registerUpdaterIpc } = require('./updater.cjs');
 const {
   parseLaunchArgs,
   createLaunchCoordinator,
@@ -211,6 +212,7 @@ function registerIpcHandlers() {
   registerStorageIpc(ipcMain);
   registerMediaIpc(ipcMain);
   ffmpegExportManager = registerFfmpegExportIpc({ ipcMain, app, dialog, BrowserWindow });
+  registerUpdaterIpc({ ipcMain, app, dialog, getMainWindow: () => mainWindow });
 
   ipcMain.handle('sibcut:launch-consume-pending', () => launchCoordinator.consumePending());
 

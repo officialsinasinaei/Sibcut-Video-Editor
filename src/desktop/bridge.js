@@ -37,3 +37,7 @@ export function getFfmpegExportBridge() {
 export function getDesktopLaunch() {
   return getDesktopBridge()?.launch ?? null;
 }
+
+export function getDesktopUpdater() {
+  return getDesktopBridge()?.updater ?? null;
+}

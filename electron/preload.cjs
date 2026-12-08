@@ -70,4 +70,15 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     finish: (sessionId) => ipcRenderer.invoke('sibcut:ffmpeg-finish', { sessionId }),
     cancel: (sessionId) => ipcRenderer.invoke('sibcut:ffmpeg-cancel', { sessionId }),
   }),
+  updater: Object.freeze({
+    getStatus: () => ipcRenderer.invoke('sibcut:updater-status'),
+    checkForUpdates: () => ipcRenderer.invoke('sibcut:updater-check'),
+    installUpdate: () => ipcRenderer.invoke('sibcut:updater-install'),
+    onStatusChange: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, status) => callback(status);
+      ipcRenderer.on('sibcut:updater-status', listener);
+      return () => ipcRenderer.removeListener('sibcut:updater-status', listener);
+    },
+  }),
 }));
