@@ -11,10 +11,12 @@ import { US, clock } from '../lib/time.js';
 import { projectDuration } from '../model/timeline.js';
 import { audibleClips } from '../engine/scene.js';
 import {
-  RESOLUTIONS, FRAME_RATES, BITRATE_LEVELS, VIDEO_CODECS, CONTAINERS, AUDIO_FORMATS, DEFAULT_SETTINGS,
+  RESOLUTIONS, FRAME_RATES, BITRATE_LEVELS, QUALITY_MODES, SPEED_PRESETS, BIT_DEPTHS, ENCODER_BACKENDS, EXPORT_PRESETS,
+  VIDEO_CODECS, CONTAINERS, AUDIO_FORMATS, DEFAULT_SETTINGS,
   outputSize, videoBitrate, estimateSize, reconcile, audioCodecFor, detectCapabilities, exportProject, renderStill,
   describeError, formatBytes, safeFileName, renderFrames, WAV_MAX_US, WAV_TOO_LONG,
 } from '../engine/exporter.js';
+import { exportHybrid, routeExportBackend } from '../engine/hybrid-exporter.js';
 import { isNativeFfmpegAvailable, detectFfmpegCapabilities, exportWithFfmpeg } from '../engine/ffmpeg-exporter.js';
 import { getFfmpegExportBridge } from '../desktop/bridge.js';
 import { sliceProject, exportSpan } from '../model/slice.js';
@@ -44,6 +46,32 @@ function remember(s) {
 function secondsLabel(sec) {
   if (!Number.isFinite(sec)) return '--:--';
   return clock(Math.max(0, sec) * US);
+}
+
+const BACKEND_LABELS = {
+  webcodecs: 'WebCodecs GPU',
+  ffmpeg_hw: 'FFmpeg Hardware',
+  ffmpeg_sw: 'FFmpeg Software',
+  gif: 'FFmpeg GIF',
+  gif_browser: 'Browser GIF',
+  captions: 'SRT Captions',
+};
+
+function formatBackendBadge(backend, encoder) {
+  const label = BACKEND_LABELS[backend] || backend || 'Auto';
+  return encoder ? `${label} · ${encoder}` : label;
+}
+
+function formatSpeed({ fps, targetFps, fraction, durationUs, elapsed }) {
+  if (fps > 0 && targetFps > 0) {
+    const nx = fps / targetFps;
+    return `${nx.toFixed(1)}x (${fps.toFixed(0)} fps)`;
+  }
+  if (elapsed > 0 && fraction > 0 && durationUs > 0) {
+    const nx = (fraction * (durationUs / US)) / elapsed;
+    return `${nx.toFixed(1)}x`;
+  }
+  return '--';
 }
 
 /** A labeled native select with stable id. */
@@ -130,7 +158,16 @@ export function openExportDialog(ctx) {
   let capsPending = true;
   // With several timelines the file is named after the project and the timeline.
   const multi = (ctx.timelines?.list().length || 0) > 1;
-  let s = { ...DEFAULT_SETTINGS, ...EXTRA_DEFAULTS, ...saved, scope: 'all', name: multi ? `${full.name} - ${ctx.timelines.active().name}` : full.name };
+  const nativeRes = RESOLUTIONS.find((r) => r.value === Math.min(projW, projH))?.value ?? DEFAULT_SETTINGS.resolution;
+  let s = {
+    ...DEFAULT_SETTINGS,
+    ...EXTRA_DEFAULTS,
+    ...saved,
+    resolution: saved.resolution ?? nativeRes,
+    preset: saved.preset ?? 'best_fastest',
+    scope: 'all',
+    name: multi ? `${full.name} - ${ctx.timelines.active().name}` : full.name,
+  };
   // Frame rate: the timeline's own, unless another was picked for it earlier.
   const fpsKey = `${full.id}/${full.timelineId || ''}`;
   const ownFps = FRAME_RATES.includes(full.settings.fps) ? full.settings.fps : s.fps;
@@ -240,12 +277,39 @@ export function openExportDialog(ctx) {
   });
   timelineSel.row.hidden = timelines.length < 2;
 
+  const presetButtons = EXPORT_PRESETS.map((p) => {
+    const btn = h('button.export-preset', {
+      type: 'button',
+      'data-preset': p.id,
+      'aria-pressed': String(s.preset === p.id),
+    }, h('span.export-preset-title', p.label), h('span.export-preset-desc', p.description));
+    btn.addEventListener('click', () => {
+      const prevRes = s.resolution;
+      const prevFps = s.fps;
+      s = {
+        ...s,
+        ...p.settings,
+        preset: p.id,
+        video: true,
+        resolution: p.nativeResolution ? nativeRes : (p.settings.resolution ?? s.resolution),
+        fps: p.nativeFps ? ownFps : s.fps,
+      };
+      if (p.nativeFps) pickedFps.delete(fpsKey);
+      if (s.resolution !== prevRes || s.fps !== prevFps) refreshCaps();
+      else update();
+    });
+    return btn;
+  });
+  const presetGrid = h('div.export-presets', { role: 'group', 'aria-label': 'Export presets' }, presetButtons);
+
   const res = select('Resolution', RESOLUTIONS, s.resolution, (v) => {
     s.resolution = Number(v);
+    s.preset = 'custom';
     refreshCaps();
   });
   const bitrate = select('Quality', BITRATE_LEVELS, s.bitrate, (v) => {
     s.bitrate = v;
+    s.preset = 'custom';
     update();
   });
   const customId = `exp-${++seq}`;
@@ -254,18 +318,56 @@ export function openExportDialog(ctx) {
   const setCustomPct = () => customInput.style.setProperty('--pct', `${((customInput.value - 1) / 149) * 100}%`);
   customInput.addEventListener('input', () => {
     s.customMbps = Number(customInput.value);
+    s.preset = 'custom';
     setCustomPct();
     update();
   });
   setCustomPct();
   const customRow = h('div.export-row.export-custom', h('label.export-label', { for: customId }, 'Custom bitrate'), h('div.export-custom-ctl', customInput, customNum));
+
+  const qualityMode = select('Quality mode', QUALITY_MODES, s.qualityMode, (v) => {
+    s.qualityMode = v;
+    s.preset = 'custom';
+    update();
+  });
+  const crfId = `exp-${++seq}`;
+  const crfInput = h('input', { type: 'range', id: crfId, min: 0, max: 51, step: 1, value: s.crf ?? 20 });
+  const crfNum = h('output.export-custom-value', { for: crfId });
+  const setCrfPct = () => crfInput.style.setProperty('--pct', `${(crfInput.value / 51) * 100}%`);
+  crfInput.addEventListener('input', () => {
+    s.crf = Number(crfInput.value);
+    s.preset = 'custom';
+    setCrfPct();
+    update();
+  });
+  setCrfPct();
+  const crfRow = h('div.export-row.export-custom', h('label.export-label', { for: crfId }, 'CRF'), h('div.export-custom-ctl', crfInput, crfNum));
+
+  const speedPreset = select('Speed preset', SPEED_PRESETS, s.speedPreset, (v) => {
+    s.speedPreset = v;
+    s.preset = 'custom';
+    update();
+  });
+  const bitDepth = select('Bit depth', BIT_DEPTHS, s.bitDepth, (v) => {
+    s.bitDepth = Number(v);
+    s.preset = 'custom';
+    update();
+  });
+  const encoderBackend = select('Encoder backend', ENCODER_BACKENDS, s.encoderBackend, (v) => {
+    s.encoderBackend = v;
+    s.preset = 'custom';
+    update();
+  });
+
   const codec = select('Codec', VIDEO_CODECS, s.codec, (v) => {
     s.codec = v;
+    s.preset = 'custom';
     s = reconcile(s, caps, 'codec');
     update();
   });
   const format = select('Format', Object.entries(CONTAINERS).map(([k, c]) => ({ value: k, label: c.label })), s.format, (v) => {
     s.format = v;
+    s.preset = 'custom';
     s = reconcile(s, caps, 'format');
     update();
   });
@@ -273,6 +375,7 @@ export function openExportDialog(ctx) {
     s.fps = Number(v);
     if (s.fps === ownFps) pickedFps.delete(fpsKey);
     else pickedFps.set(fpsKey, s.fps);
+    s.preset = 'custom';
     refreshCaps();
   });
   const audioSwitchId = `exp-${++seq}`;
@@ -284,10 +387,23 @@ export function openExportDialog(ctx) {
   });
   const audioRow = h('div.export-row', h('span.export-label', { id: `${audioSwitchId}-l` }, 'Export audio'), h('div.export-switch-wrap', audioSwitch));
   const codecNote = h('p.export-hint.export-codec-note', { role: 'status' });
+  const advancedDetails = h('details.export-advanced',
+    h('summary.export-advanced-summary', 'Advanced'),
+    h('div.export-advanced-body',
+      format.row,
+      codec.row,
+      qualityMode.row,
+      crfRow,
+      bitrate.row,
+      customRow,
+      speedPreset.row,
+      bitDepth.row,
+      encoderBackend.row,
+    ));
   const videoSection = checkSection('Video file', s.video, (v) => {
     s.video = v;
     update();
-  }, [format.row, codec.row, res.row, fps.row, bitrate.row, customRow, audioRow, codecNote]);
+  }, [presetGrid, res.row, fps.row, audioRow, codecNote, advancedDetails]);
 
   const audioFormat = select('Format', Object.entries(AUDIO_FORMATS).map(([k, f]) => ({ value: k, label: f.label })), s.audioFormat, (v) => {
     s.audioFormat = v;
@@ -373,8 +489,18 @@ export function openExportDialog(ctx) {
     audioFormat.setOptions(audioList, s.audioFormat);
     res.set(s.resolution);
     fps.set(s.fps);
+    qualityMode.set(s.qualityMode);
+    crfInput.value = String(s.crf ?? 20);
+    setCrfPct();
+    crfNum.textContent = `CRF ${s.crf ?? 20}`;
+    crfRow.hidden = s.qualityMode !== 'crf';
+    bitrate.row.hidden = s.qualityMode !== 'bitrate';
     bitrate.set(s.bitrate);
-    customRow.hidden = s.bitrate !== 'custom';
+    customRow.hidden = s.qualityMode !== 'bitrate' || s.bitrate !== 'custom';
+    speedPreset.set(s.speedPreset);
+    bitDepth.set(s.bitDepth);
+    encoderBackend.set(s.encoderBackend);
+    presetButtons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.preset === s.preset)));
     const bps = videoBitrate({ ...size, fps: s.fps, codec: s.codec, level: s.bitrate, customMbps: s.customMbps });
     customNum.textContent = `${s.customMbps} Mbps`;
     bitrate.el.title = `${(bps / 1e6).toFixed(1)} Mbps`;
@@ -431,17 +557,22 @@ export function openExportDialog(ctx) {
   const bar = h('div.export-bar-fill');
   const barEl = h('div.export-bar', { role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0', 'aria-label': 'Export progress' }, bar);
   const phaseEl = h('h3.export-phase');
+  const backendBadge = h('span.export-badge');
   const stat = (label) => {
     const dd = h('dd', '--');
     return { dd, el: [h('dt', label), dd] };
   };
   const stFrames = stat('Frames');
   const stElapsed = stat('Elapsed');
-  const stRemain = stat('Remaining');
+  const stRemain = stat('ETA');
   const stSpeed = stat('Speed');
   const progressView = h('div.export-layout.export-running',
     h('div.export-aside', h('div.export-still.ready', { style: { aspectRatio: `${projW} / ${projH}` } }, progressCanvas)),
-    h('div.export-progress', phaseEl, pct, barEl, h('dl.export-stats', stFrames.el, stElapsed.el, stRemain.el, stSpeed.el)));
+    h('div.export-progress',
+      h('div.export-progress-head', phaseEl, backendBadge),
+      pct,
+      barEl,
+      h('dl.export-stats', stFrames.el, stElapsed.el, stRemain.el, stSpeed.el)));
 
   async function start() {
     if (state === 'running' || exportBtn.disabled) return;
@@ -458,7 +589,7 @@ export function openExportDialog(ctx) {
     if (useNativeFfmpeg) {
       const bridge = getFfmpegExportBridge();
       for (const kind of jobs) {
-        if (kind !== 'video' && kind !== 'audio') continue;
+        if (kind !== 'video' && kind !== 'audio' && kind !== 'gif') continue;
         const picked = await bridge.showSaveDialog({
           kind,
           format: s.format,
@@ -496,16 +627,39 @@ export function openExportDialog(ctx) {
         phaseEl.textContent = jobs.length > 1 ? `${jobLabel} (${j + 1} of ${jobs.length})` : { video: 'Rendering video', audio: 'Mixing audio', gif: 'Rendering GIF', captions: 'Writing captions' }[kind];
         stFrames.dd.textContent = '--';
         stSpeed.dd.textContent = '--';
+        let activeBackend = kind === 'gif'
+          ? (nativePaths.gif ? 'gif' : 'gif_browser')
+          : kind === 'captions'
+            ? 'captions'
+            : routeExportBackend(s, {
+              webcodecs: Boolean(caps?.video?.length),
+              ffmpeg: useNativeFfmpeg ? { available: true, hardware: caps?.hardware || [] } : { available: false, hardware: [] },
+            });
+        backendBadge.textContent = formatBackendBadge(activeBackend);
+        backendBadge.title = '';
+
         if (kind === 'captions') {
           const blob = new Blob([toSrt(captionCues(project))], { type: 'application/x-subrip' });
-          results.push({ kind, blob, fileName: `${s.name}.srt`, duration, elapsed: 0 });
+          results.push({ kind, blob, fileName: `${s.name}.srt`, duration, elapsed: 0, backend: activeBackend });
           continue;
         }
+
+        const targetFps = kind === 'gif' ? s.gifFps : s.fps;
         const run = kind === 'gif'
-          ? (o) => exportGif(project, library, s, o)
-          : nativePaths[kind]
-            ? (o) => exportWithFfmpeg(project, library, s, { kind, outputPath: nativePaths[kind], ...o })
-            : (o) => exportProject(project, library, s, { kind, ...o });
+          ? (nativePaths.gif
+            ? (o) => exportWithFfmpeg(project, library, s, { kind: 'gif', outputPath: nativePaths.gif, ...o })
+            : (o) => exportGif(project, library, s, o))
+          : (o) => exportHybrid(project, library, s, {
+            kind,
+            outputPath: nativePaths[kind],
+            player: ctx.player,
+            onFallback: ({ to, reason }) => {
+              activeBackend = to;
+              backendBadge.textContent = formatBackendBadge(to);
+              backendBadge.title = reason || '';
+            },
+            ...o,
+          });
         const r = await run({
           signal: controller.signal,
           onProgress: (p) => {
@@ -522,10 +676,17 @@ export function openExportDialog(ctx) {
             barEl.setAttribute('aria-valuenow', String(n));
             if (kind === 'video' || kind === 'gif') {
               stFrames.dd.textContent = `${p.done} / ${p.total}`;
-              if (p.fps) stSpeed.dd.textContent = `${p.fps.toFixed(0)} fps`;
             } else {
               stFrames.dd.textContent = 'Audio';
             }
+            const speedText = formatSpeed({
+              fps: p.fps,
+              targetFps: kind === 'video' || kind === 'gif' ? targetFps : 0,
+              fraction: p.fraction,
+              durationUs: duration,
+              elapsed: p.elapsed,
+            });
+            if (speedText !== '--') stSpeed.dd.textContent = speedText;
             stElapsed.dd.textContent = secondsLabel(p.elapsed);
             stRemain.dd.textContent = p.done > 0 ? secondsLabel(p.remaining) : '--:--';
             if (n >= lastAnnounced + 25) {
@@ -539,7 +700,10 @@ export function openExportDialog(ctx) {
           r?.release?.();
           throw new DOMException('Export canceled', 'AbortError');
         }
-        results.push(r);
+        if (r?.backend || r?.encoder) {
+          backendBadge.textContent = formatBackendBadge(r.backend || activeBackend, r.encoder);
+        }
+        results.push({ ...r, backend: r.backend || activeBackend, targetFps });
       }
       finish();
     } catch (err) {
@@ -641,13 +805,19 @@ export function openExportDialog(ctx) {
       if (s.destination === 'puter' && cloud) saveToVideos(r, status);
       return row;
     });
-    const took = results.reduce((a, r) => a + r.elapsed, 0);
+    const took = results.reduce((a, r) => a + (r.elapsed || 0), 0);
+    const mainRes = results.find((r) => r.kind === 'video') || results[0];
+    const doneBadge = mainRes?.backend ? h('span.export-badge', formatBackendBadge(mainRes.backend, mainRes.encoder)) : null;
+    const speedSummary = mainRes
+      ? formatSpeed({ fps: mainRes.fps, targetFps: mainRes.targetFps, fraction: 1, durationUs: mainRes.duration, elapsed: mainRes.elapsed })
+      : '--';
+    const doneMeta = speedSummary !== '--' ? `Finished in ${secondsLabel(took)} · ${speedSummary}.` : `Finished in ${secondsLabel(took)}.`;
     const doneView = h('div.export-layout.export-done',
       h('div.export-aside', h('div.export-still.ready', { style: { aspectRatio: `${projW} / ${projH}` } }, progressCanvas)),
       h('div.export-progress',
-        h('div.export-done-head', h('span.export-done-icon', icon('check', 18)), h('h3.export-phase', stopped ? (results.length > 1 ? 'These files are ready' : 'This file is ready') : 'Your export is ready')),
+        h('div.export-done-head', h('span.export-done-icon', icon('check', 18)), h('h3.export-phase', stopped ? (results.length > 1 ? 'These files are ready' : 'This file is ready') : 'Your export is ready'), doneBadge),
         stopped ? h('p.export-hint', { role: stopped.canceled ? 'status' : 'alert' }, stopped.message) : null,
-        h('p.export-hint', `Finished in ${secondsLabel(took)}.`),
+        h('p.export-hint', doneMeta),
         h('ul.export-files', rows)));
     body.replaceChildren(doneView);
     const doneBtn = h('button.btn.primary', { type: 'button' }, 'Done');
