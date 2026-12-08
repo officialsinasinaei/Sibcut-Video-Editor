@@ -15,6 +15,8 @@ import {
   outputSize, videoBitrate, estimateSize, reconcile, audioCodecFor, detectCapabilities, exportProject, renderStill,
   describeError, formatBytes, safeFileName, renderFrames, WAV_MAX_US, WAV_TOO_LONG,
 } from '../engine/exporter.js';
+import { isNativeFfmpegAvailable, detectFfmpegCapabilities, exportWithFfmpeg } from '../engine/ffmpeg-exporter.js';
+import { getFfmpegExportBridge } from '../desktop/bridge.js';
 import { sliceProject, exportSpan } from '../model/slice.js';
 import { GifWriter } from '../media/gif.js';
 import { captionCues, toSrt } from '../media/transcribe.js';
@@ -415,7 +417,8 @@ export function openExportDialog(ctx) {
     capsPending = true;
     update();
     const size = outputSize(projW, projH, s.resolution);
-    const c = await detectCapabilities({ ...size, fps: s.fps }).catch(() => null);
+    const nativeCaps = isNativeFfmpegAvailable() ? await detectFfmpegCapabilities().catch(() => null) : null;
+    const c = nativeCaps || await detectCapabilities({ ...size, fps: s.fps }).catch(() => null);
     if (id !== capsReq) return;
     caps = c || { video: ['avc'], audio: ['aac'], audioFormats: ['wav'] };
     capsPending = false;
@@ -444,13 +447,31 @@ export function openExportDialog(ctx) {
     if (state === 'running' || exportBtn.disabled) return;
     s.name = safeFileName(nameInput.value || project.name);
     remember(s);
-    state = 'running';
-    controller = new AbortController();
     const jobs = [];
     if (s.video) jobs.push('video');
     if (s.audio) jobs.push('audio');
     if (s.gif) jobs.push('gif');
     if (s.captions && hasCaptions) jobs.push('captions');
+
+    const useNativeFfmpeg = isNativeFfmpegAvailable() && s.destination !== 'puter';
+    const nativePaths = {};
+    if (useNativeFfmpeg) {
+      const bridge = getFfmpegExportBridge();
+      for (const kind of jobs) {
+        if (kind !== 'video' && kind !== 'audio') continue;
+        const picked = await bridge.showSaveDialog({
+          kind,
+          format: s.format,
+          audioFormat: s.audioFormat,
+          defaultName: s.name,
+        });
+        if (picked?.canceled || !picked?.filePath) return;
+        nativePaths[kind] = picked.filePath;
+      }
+    }
+
+    state = 'running';
+    controller = new AbortController();
     body.replaceChildren(progressView);
     if (stillCanvas.width) {
       progressCanvas.width = stillCanvas.width;
@@ -480,7 +501,11 @@ export function openExportDialog(ctx) {
           results.push({ kind, blob, fileName: `${s.name}.srt`, duration, elapsed: 0 });
           continue;
         }
-        const run = kind === 'gif' ? (o) => exportGif(project, library, s, o) : (o) => exportProject(project, library, s, { kind, ...o });
+        const run = kind === 'gif'
+          ? (o) => exportGif(project, library, s, o)
+          : nativePaths[kind]
+            ? (o) => exportWithFfmpeg(project, library, s, { kind, outputPath: nativePaths[kind], ...o })
+            : (o) => exportProject(project, library, s, { kind, ...o });
         const r = await run({
           signal: controller.signal,
           onProgress: (p) => {
@@ -600,15 +625,16 @@ export function openExportDialog(ctx) {
     titleEl.textContent = stopped ? (stopped.canceled ? 'Export canceled' : 'Export failed') : 'Export complete';
     const cloud = signedIn(ctx);
     const rows = results.map((r) => {
-      const status = h('p.export-file-status', { role: 'status' });
+      const status = h('p.export-file-status', { role: 'status' }, r.filePath ? `Saved to ${r.filePath}` : '');
       // Several files each have these buttons: their spoken names say which file.
-      const dl = h('button.btn', { type: 'button', 'aria-label': `Download ${r.fileName}` }, icon('download', 16), 'Download');
-      dl.addEventListener('click', () => download(r));
-      const save = cloud ? h('button.btn', { type: 'button', 'aria-label': `Save ${r.fileName} to Puter` }, icon('cloud', 16), 'Save to Puter') : null;
+      const dl = r.filePath ? null : h('button.btn', { type: 'button', 'aria-label': `Download ${r.fileName}` }, icon('download', 16), 'Download');
+      dl?.addEventListener('click', () => download(r));
+      const save = cloud && r.blob ? h('button.btn', { type: 'button', 'aria-label': `Save ${r.fileName} to Puter` }, icon('cloud', 16), 'Save to Puter') : null;
       save?.addEventListener('click', () => saveWithPicker(r, status));
+      const byteSize = r.size ?? r.blob?.size ?? 0;
       const meta = r.kind === 'video' || r.kind === 'gif'
-        ? `${r.width} x ${r.height}, ${clock(r.duration)}, ${formatBytes(r.blob.size)}`
-        : r.kind === 'captions' ? formatBytes(r.blob.size) : `${clock(r.duration)}, ${formatBytes(r.blob.size)}`;
+        ? `${r.width} x ${r.height}, ${clock(r.duration)}, ${formatBytes(byteSize)}`
+        : r.kind === 'captions' ? formatBytes(byteSize) : `${clock(r.duration)}, ${formatBytes(byteSize)}`;
       const row = h('li.export-file', h('span.export-file-icon', icon({ video: 'fileVideo', audio: 'fileAudio', gif: 'fileImage', captions: 'subtitles' }[r.kind] || 'fileVideo', 20)),
         h('div.export-file-text', h('span.export-file-name', r.fileName), h('span.export-file-meta', meta), status),
         h('div.export-file-actions', dl, save));
@@ -631,7 +657,7 @@ export function openExportDialog(ctx) {
     doneBtn.focus();
     if (!stopped) announce('Export complete');
     else if (stopped.canceled) announce(stopped.message);
-    if (s.destination !== 'puter' || !cloud) for (const r of results) download(r);
+    if (s.destination !== 'puter' || !cloud) for (const r of results) if (!r.filePath && r.blob) download(r);
   }
 
   showSettingsFooter();

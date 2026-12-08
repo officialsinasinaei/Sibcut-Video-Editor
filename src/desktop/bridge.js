@@ -15,3 +15,7 @@ export function isDesktop() {
 export function appTitle() {
   return isDesktop() ? 'Sibcut' : 'Video Studio';
 }
+
+export function getFfmpegExportBridge() {
+  return getDesktopBridge()?.ffmpegExport ?? null;
+}

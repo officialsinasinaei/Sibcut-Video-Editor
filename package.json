@@ -14,6 +14,7 @@
     "dev:desktop": "node tools/dev-desktop.mjs",
     "build": "npm run build:worker && vite build",
     "build:desktop:dir": "npm run build && electron-builder --win --x64 --dir",
+    "fetch:ffmpeg": "node tools/fetch-ffmpeg.mjs",
     "build:worker": "vite build --config vite.worker.config.js",
     "preview": "vite preview",
     "test": "vitest run",
@@ -58,6 +59,15 @@
       "dist/**/*",
       "electron/**/*",
       "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build/ffmpeg",
+        "to": "ffmpeg",
+        "filter": [
+          "ffmpeg.exe"
+        ]
+      }
     ],
     "win": {
       "icon": "public/icon-512.png",

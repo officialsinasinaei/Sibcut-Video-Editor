@@ -24,4 +24,13 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
   app: Object.freeze({
     getInfo: () => ipcRenderer.invoke('sibcut:app-info'),
   }),
+  ffmpegExport: Object.freeze({
+    getCapabilities: () => ipcRenderer.invoke('sibcut:ffmpeg-capabilities'),
+    showSaveDialog: (options) => ipcRenderer.invoke('sibcut:ffmpeg-save-dialog', options),
+    start: (options) => ipcRenderer.invoke('sibcut:ffmpeg-start', options),
+    writeVideo: (sessionId, chunk, progress) => ipcRenderer.invoke('sibcut:ffmpeg-write-video', { sessionId, chunk, progress }),
+    writeAudio: (sessionId, chunk, progress) => ipcRenderer.invoke('sibcut:ffmpeg-write-audio', { sessionId, chunk, progress }),
+    finish: (sessionId) => ipcRenderer.invoke('sibcut:ffmpeg-finish', { sessionId }),
+    cancel: (sessionId) => ipcRenderer.invoke('sibcut:ffmpeg-cancel', { sessionId }),
+  }),
 }));

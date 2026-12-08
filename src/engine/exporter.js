@@ -246,7 +246,7 @@ const rejectSkippedAudio = (_clip, error) => { throw error; };
 const channel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
 const waiting = [];
 if (channel) channel.port1.onmessage = () => waiting.shift()?.();
-function yieldToEventLoop() {
+export function yieldToEventLoop() {
   if (globalThis.scheduler?.yield) return globalThis.scheduler.yield();
   if (!channel) return new Promise((r) => setTimeout(r, 0));
   return new Promise((r) => {
@@ -264,7 +264,7 @@ function makeCanvas(w, h) {
 }
 
 /** Load every font used by text clips so the first frames do not fall back. */
-async function preloadFonts(project) {
+export async function preloadFonts(project) {
   if (typeof document === 'undefined' || !document.fonts) return;
   const specs = new Set();
   for (const t of expandProject(project).tracks) for (const c of t.clips) if (c.type === 'text' && c.style) specs.add(fontString(c.style, 32));
@@ -491,7 +491,7 @@ export class MediaFrames {
 }
 
 /** Frame renderer around a private compositor (export and stills). */
-class FrameRenderer {
+export class FrameRenderer {
   constructor(project, library, width, height, { signal } = {}) {
     this.project = project;
     this.width = width;
@@ -526,14 +526,14 @@ class FrameRenderer {
 }
 
 /** A downscaled snapshot of the canvas for progress previews. */
-async function thumbnail(canvas, maxW = 360) {
+export async function thumbnail(canvas, maxW = 360) {
   if (typeof createImageBitmap !== 'function') return null;
   const w = Math.min(maxW, canvas.width);
   const h = Math.max(2, Math.round((canvas.height * w) / canvas.width));
   return createImageBitmap(canvas, { resizeWidth: w, resizeHeight: h, resizeQuality: 'medium' }).catch(() => null);
 }
 
-const PEOPLE_TOOLS_FAILED = "The people tools this video uses (background removal, retouch or body effects) couldn't load. Check your connection and try again.";
+export const PEOPLE_TOOLS_FAILED = "The people tools this video uses (background removal, retouch or body effects) couldn't load. Check your connection and try again.";
 
 /** Render one frame of the project at time t to an ImageBitmap (previews and thumbnails). */
 export async function renderStill(project, library, t = 0, { maxWidth = 640, pixelSize, signal } = {}) {
