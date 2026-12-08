@@ -1,8 +1,9 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, ipcMain, protocol, net, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('electron');
 const { registerStorageIpc } = require('./storage-ipc.cjs');
+const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
 
 const APP_SCHEME = 'sibcut';
 const APP_HOST = 'app';
@@ -63,6 +64,7 @@ function isAllowedNavigation(targetUrl) {
 }
 
 let mainWindow = null;
+let ffmpegExportManager = null;
 
 function createMainWindow() {
   const win = new BrowserWindow({
@@ -157,6 +159,7 @@ function createMainWindow() {
   }
 
   win.on('closed', () => {
+    ffmpegExportManager?.cancelAllForWindow(win).catch(() => {});
     if (mainWindow === win) mainWindow = null;
   });
 
@@ -195,6 +198,7 @@ function registerIpcHandlers() {
   }));
 
   registerStorageIpc(ipcMain);
+  ffmpegExportManager = registerFfmpegExportIpc({ ipcMain, app, dialog, BrowserWindow });
 }
 
 const gotLock = app.requestSingleInstanceLock();

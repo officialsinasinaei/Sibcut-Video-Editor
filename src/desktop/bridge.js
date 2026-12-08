@@ -25,3 +25,7 @@ export function getDesktopProjectFiles() {
   const bridge = getDesktopBridge();
   return bridge?.projectFiles || null;
 }
+
+export function getFfmpegExportBridge() {
+  return getDesktopBridge()?.ffmpegExport ?? null;
+}
