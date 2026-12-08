@@ -46,18 +46,38 @@ export const BITRATE_LEVELS = [
   { value: 'custom', label: 'Custom' },
 ];
 
+export const QUALITY_MODES = [
+  { value: 'crf', label: 'Constant Quality (CRF)' },
+  { value: 'bitrate', label: 'Target Bitrate' },
+  { value: 'lossless', label: 'Lossless' },
+];
+
+export const SPEED_PRESETS = [
+  { value: 'fastest', label: 'Fastest' },
+  { value: 'balanced', label: 'Balanced' },
+  { value: 'max', label: 'Max Quality' },
+];
+
+export const BIT_DEPTHS = [
+  { value: 8, label: '8-bit' },
+  { value: 10, label: '10-bit' },
+];
+
 export const VIDEO_CODECS = [
   { value: 'avc', label: 'H.264' },
   { value: 'hevc', label: 'HEVC' },
   { value: 'vp9', label: 'VP9' },
   { value: 'av1', label: 'AV1' },
+  { value: 'prores', label: 'ProRes 422' },
+  { value: 'prores_hq', label: 'ProRes 422 HQ' },
 ];
 
 /** Containers and the codecs each one carries in this app, most compatible first. */
 export const CONTAINERS = {
   mp4: { label: 'MP4', ext: 'mp4', mime: 'video/mp4', video: ['avc', 'hevc', 'av1'], audio: ['aac', 'opus'] },
-  mov: { label: 'MOV', ext: 'mov', mime: 'video/quicktime', video: ['avc', 'hevc'], audio: ['aac'] },
+  mov: { label: 'MOV', ext: 'mov', mime: 'video/quicktime', video: ['avc', 'hevc', 'prores', 'prores_hq'], audio: ['aac'] },
   webm: { label: 'WebM', ext: 'webm', mime: 'video/webm', video: ['vp9', 'av1'], audio: ['opus'] },
+  mkv: { label: 'MKV', ext: 'mkv', mime: 'video/x-matroska', video: ['avc', 'hevc', 'vp9', 'av1'], audio: ['aac', 'opus', 'flac'] },
 };
 
 /** Audio-only formats; codec null means our own WAV writer. */
@@ -73,7 +93,7 @@ export const WAV_MAX_US = Math.floor(((Math.floor((0xffffffff - 36) / 4) - 1) / 
 export const WAV_TOO_LONG = 'A WAV file can hold at most about 6 hours of sound. Choose M4A or OGG, or export a shorter part.';
 
 /** Default container for a codec (when the codec is chosen first). */
-export const CODEC_HOME = { avc: 'mp4', hevc: 'mp4', av1: 'mp4', vp9: 'webm' };
+export const CODEC_HOME = { avc: 'mp4', hevc: 'mp4', av1: 'mp4', vp9: 'webm', prores: 'mov', prores_hq: 'mov' };
 
 /** Rough compression efficiency relative to H.264 at equal visual quality. */
 const CODEC_EFFICIENCY = { avc: 1, hevc: 0.6, vp9: 0.65, av1: 0.5 };
@@ -96,6 +116,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   includeAudio: true,
   audio: false,
   audioFormat: 'wav',
+  qualityMode: 'bitrate',
+  crf: 20,
+  speedPreset: 'balanced',
+  bitDepth: 8,
+  encoderBackend: 'auto',
 });
 
 /* Pure helpers ---------------------------------------------------------------- */
@@ -185,6 +210,14 @@ export function reconcile(settings, caps, changed = 'format') {
     }
   }
   if (caps && !caps.audioFormats?.includes(s.audioFormat)) s.audioFormat = caps.audioFormats?.[0] || 'wav';
+  if (s.codec === 'prores' || s.codec === 'prores_hq') {
+    s.bitDepth = 10;
+  } else if (s.bitDepth !== undefined) {
+    s.bitDepth = Number(s.bitDepth) === 10 ? 10 : 8;
+    if (s.bitDepth === 10 && caps?.tenBitCodecs && !caps.tenBitCodecs.includes(s.codec)) {
+      s.bitDepth = 8;
+    }
+  }
   return s;
 }
 
@@ -840,6 +873,9 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
   const container = CONTAINERS[s.format];
   if (!container) throw new Error(`Unknown format ${s.format}`);
   if (!container.video.includes(s.codec)) throw new Error(`${s.codec} cannot go in ${container.label}`);
+  if (s.format === 'mkv' || s.codec === 'prores' || s.codec === 'prores_hq') {
+    throw new Error(`${container.label} / ${s.codec} requires the native FFmpeg Export Engine.`);
+  }
   const fps = s.fps;
   const { width, height } = outputSize(project.settings.width, project.settings.height, s.resolution);
   const bitrate = videoBitrate({ width, height, fps, codec: s.codec, level: s.bitrate, customMbps: s.customMbps });

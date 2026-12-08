@@ -46,6 +46,35 @@ describe('selectVideoEncoder', () => {
     expect(isHardwareEncoder('hevc_nvenc')).toBe(true);
     expect(isHardwareEncoder('libx264')).toBe(false);
   });
+
+  it('respects encoderBackend (ffmpeg_hw, ffmpeg_sw) and 10-bit encoder capability', () => {
+    expect(selectVideoEncoder('avc', ['h264_nvenc', 'libx264'], { encoderBackend: 'ffmpeg_sw' })).toEqual({
+      encoder: 'libx264',
+      hardware: false,
+    });
+    expect(selectVideoEncoder('avc', ['h264_nvenc', 'libx264'], { encoderBackend: 'ffmpeg_hw' })).toEqual({
+      encoder: 'h264_nvenc',
+      hardware: true,
+    });
+    expect(() => selectVideoEncoder('avc', ['libx264'], { encoderBackend: 'ffmpeg_hw' })).toThrow(/hardware/i);
+
+    expect(selectVideoEncoder('hevc', ['hevc_amf', 'libx265'], {
+      bitDepth: 10,
+      tenBitEncoders: ['libx265'],
+    })).toEqual({
+      encoder: 'libx265',
+      hardware: false,
+    });
+
+    expect(selectVideoEncoder('prores', ['prores_ks'])).toEqual({
+      encoder: 'prores_ks',
+      hardware: false,
+    });
+    expect(selectVideoEncoder('prores_hq', ['prores_ks'])).toEqual({
+      encoder: 'prores_ks',
+      hardware: false,
+    });
+  });
 });
 
 describe('probeEncoders', () => {
@@ -77,6 +106,55 @@ describe('probeEncoders', () => {
     const caps = await probeEncoders('missing-ffmpeg.exe', async () => ({ ok: false, stdout: '', stderr: 'not found' }));
     expect(caps.available).toBe(false);
     expect(caps.encoders).toEqual([]);
+  });
+
+  it('probes 8-bit and 10-bit capability per encoder without false positives', async () => {
+    const execMock = vi.fn(async (_bin, args) => {
+      if (args.includes('-encoders')) {
+        return {
+          ok: true,
+          stdout: [
+            ' V..... h264_qsv',
+            ' V..... hevc_nvenc',
+            ' V..... libx264',
+            ' V..... libx265',
+            ' V..... prores_ks',
+            ' A..... aac',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      const helpArg = args.find((a) => String(a).startsWith('encoder='));
+      if (helpArg) {
+        const enc = helpArg.slice('encoder='.length);
+        if (enc === 'h264_qsv') return { ok: true, stdout: '    Supported pixel formats: nv12 qsv\n', stderr: '' };
+        if (enc === 'hevc_nvenc') return { ok: true, stdout: '    Supported pixel formats: nv12 p010le\n', stderr: '' };
+        if (enc === 'libx264') return { ok: true, stdout: '    Supported pixel formats: yuv420p\n', stderr: '' };
+        if (enc === 'libx265') return { ok: true, stdout: '    Supported pixel formats: yuv420p yuv420p10le\n', stderr: '' };
+        if (enc === 'prores_ks') return { ok: true, stdout: '    Supported pixel formats: yuv422p10le\n', stderr: '' };
+      }
+      const encIdx = args.indexOf('-c:v');
+      const enc = encIdx >= 0 ? args[encIdx + 1] : '';
+      const pfIdx = args.indexOf('-pix_fmt');
+      const pf = pfIdx >= 0 ? args[pfIdx + 1] : 'yuv420p';
+      if (enc === 'h264_qsv' && pf === 'p010le') {
+        // Simulate FFmpeg auto-converting p010le -> nv12 and exiting 0 (must NOT be a false positive!)
+        return { ok: true, stdout: '', stderr: '' };
+      }
+      return { ok: true, stdout: '', stderr: '' };
+    });
+
+    const caps = await probeEncoders('ffmpeg.exe', execMock);
+    expect(caps.tenBitEncoders).toEqual(['hevc_nvenc', 'libx265', 'prores_ks']);
+    expect(caps.tenBitEncoders).not.toContain('h264_qsv');
+    expect(caps.tenBitEncoders).not.toContain('libx264');
+    expect(caps.encoderBitDepths.h264_qsv).toEqual([8]);
+    expect(caps.encoderBitDepths.hevc_nvenc).toEqual([8, 10]);
+    expect(caps.encoderBitDepths.libx265).toEqual([8, 10]);
+    expect(caps.encoderBitDepths.prores_ks).toEqual([10]);
+    expect(caps.codecs).toContain('prores');
+    expect(caps.codecs).toContain('prores_hq');
+    expect(caps.tenBitCodecs).toEqual(['hevc', 'prores', 'prores_hq']);
   });
 });
 
@@ -139,6 +217,133 @@ describe('buildFfmpegArgs', () => {
     expect(buildFfmpegArgs({ kind: 'audio', outputPath: 'a.flac', audioFormat: 'flac' })).toContain('flac');
     expect(() => buildFfmpegArgs({ kind: 'audio', outputPath: 'a.xyz', audioFormat: 'xyz' })).toThrow();
     expect(() => buildFfmpegArgs({ kind: 'video' })).toThrow();
+  });
+
+  it('builds ProRes 422 and ProRes 422 HQ MOV args with prores_ks, yuv422p10le, and pcm_s24le audio', () => {
+    const prores422 = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\master.mov',
+      codec: 'prores',
+      format: 'mov',
+      hasAudio: true,
+      audioInput: 'C:\\tmp\\a.wav',
+      availableEncoders: ['prores_ks'],
+    });
+    expect(prores422).toContain('prores_ks');
+    expect(prores422.slice(prores422.indexOf('-profile:v'), prores422.indexOf('-profile:v') + 2)).toEqual(['-profile:v', '2']);
+    expect(prores422).toContain('vflip,format=yuv422p10le');
+    expect(prores422).toContain('pcm_s24le');
+    expect(prores422).not.toContain('-b:v');
+    expect(prores422).toContain('+faststart');
+
+    const proresHq = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\hq.mov',
+      codec: 'prores_hq',
+      format: 'mov',
+      hasAudio: false,
+      availableEncoders: ['prores_ks'],
+    });
+    expect(proresHq).toContain('prores_ks');
+    expect(proresHq.slice(proresHq.indexOf('-profile:v'), proresHq.indexOf('-profile:v') + 2)).toEqual(['-profile:v', '3']);
+    expect(proresHq).toContain('vflip,format=yuv422p10le');
+    expect(proresHq).toContain('-an');
+  });
+
+  it('builds 10-bit args using yuv420p10le for software and p010le for hardware', () => {
+    const sw10 = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\10bit.mkv',
+      codec: 'hevc',
+      format: 'mkv',
+      bitDepth: 10,
+      availableEncoders: ['libx265'],
+    });
+    expect(sw10).toContain('vflip,format=yuv420p10le');
+    expect(sw10).not.toContain('+faststart');
+
+    const hw10 = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\10bit-hw.mp4',
+      codec: 'hevc',
+      format: 'mp4',
+      bitDepth: 10,
+      availableEncoders: ['hevc_nvenc', 'libx265'],
+      tenBitEncoders: ['hevc_nvenc', 'libx265'],
+    });
+    expect(hw10).toContain('hevc_nvenc');
+    expect(hw10).toContain('vflip,format=p010le');
+  });
+
+  it('builds CRF/CQ qualityMode and speedPreset args across software and hardware encoders', () => {
+    const swCrf = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\crf.mp4',
+      codec: 'avc',
+      format: 'mp4',
+      qualityMode: 'crf',
+      crf: 18,
+      speedPreset: 'max',
+      availableEncoders: ['libx264'],
+    });
+    expect(swCrf.slice(swCrf.indexOf('-crf'), swCrf.indexOf('-crf') + 2)).toEqual(['-crf', '18']);
+    expect(swCrf.slice(swCrf.indexOf('-preset'), swCrf.indexOf('-preset') + 2)).toEqual(['-preset', 'slow']);
+    expect(swCrf).not.toContain('-b:v');
+
+    const nvencCq = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\nvenc-cq.mp4',
+      codec: 'avc',
+      format: 'mp4',
+      qualityMode: 'crf',
+      crf: 21,
+      speedPreset: 'fastest',
+      availableEncoders: ['h264_nvenc'],
+    });
+    expect(nvencCq.slice(nvencCq.indexOf('-cq'), nvencCq.indexOf('-cq') + 2)).toEqual(['-cq', '21']);
+    expect(nvencCq.slice(nvencCq.indexOf('-preset'), nvencCq.indexOf('-preset') + 2)).toEqual(['-preset', 'p1']);
+
+    const vp9Crf = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\vp9.mkv',
+      codec: 'vp9',
+      format: 'mkv',
+      qualityMode: 'crf',
+      crf: 24,
+      speedPreset: 'max',
+      availableEncoders: ['libvpx-vp9'],
+    });
+    expect(vp9Crf.slice(vp9Crf.indexOf('-crf'), vp9Crf.indexOf('-crf') + 2)).toEqual(['-crf', '24']);
+    expect(vp9Crf.slice(vp9Crf.indexOf('-b:v'), vp9Crf.indexOf('-b:v') + 2)).toEqual(['-b:v', '0']);
+    expect(vp9Crf.slice(vp9Crf.indexOf('-cpu-used'), vp9Crf.indexOf('-cpu-used') + 2)).toEqual(['-cpu-used', '0']);
+  });
+
+  it('builds Lossless (-crf 0 / -qp 0) args in MKV and MP4', () => {
+    const mkvLossless = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\lossless.mkv',
+      codec: 'avc',
+      format: 'mkv',
+      qualityMode: 'lossless',
+      hasAudio: true,
+      audioInput: 'C:\\tmp\\a.wav',
+      availableEncoders: ['libx264'],
+    });
+    expect(mkvLossless.slice(mkvLossless.indexOf('-crf'), mkvLossless.indexOf('-crf') + 2)).toEqual(['-crf', '0']);
+    expect(mkvLossless).toContain('flac');
+    expect(mkvLossless).not.toContain('+faststart');
+
+    const mp4NvencLossless = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\lossless-nv.mp4',
+      codec: 'avc',
+      format: 'mp4',
+      qualityMode: 'lossless',
+      availableEncoders: ['h264_nvenc'],
+    });
+    expect(mp4NvencLossless.slice(mp4NvencLossless.indexOf('-qp'), mp4NvencLossless.indexOf('-qp') + 2)).toEqual(['-qp', '0']);
+    expect(mp4NvencLossless).toContain('constqp');
+    expect(mp4NvencLossless).toContain('+faststart');
   });
 });
 
@@ -556,6 +761,95 @@ describe('exportWithFfmpeg renderer pre-mix ordering', () => {
     vi.doUnmock('../src/engine/luts.js');
     vi.doUnmock('../src/engine/cutout.js');
     vi.doUnmock('../src/engine/audio-mix.js');
+    vi.doUnmock('../src/engine/exporter.js');
+  });
+
+  it('forwards qualityMode, crf, speedPreset, bitDepth, encoderBackend and exposes 10-bit capabilities', async () => {
+    vi.resetModules();
+    let startedOpts = null;
+    const bridgeMock = {
+      getCapabilities: vi.fn(async () => ({
+        available: true,
+        codecs: ['avc', 'hevc', 'prores', 'prores_hq'],
+        audio: ['aac'],
+        audioFormats: ['wav', 'm4a'],
+        hardware: ['hevc_nvenc'],
+        encoders: ['hevc_nvenc', 'libx265', 'prores_ks'],
+        tenBitEncoders: ['hevc_nvenc', 'libx265', 'prores_ks'],
+        tenBitCodecs: ['hevc', 'prores', 'prores_hq'],
+        encoderBitDepths: { hevc_nvenc: [8, 10], libx265: [8, 10], prores_ks: [10] },
+      })),
+      start: vi.fn(async (opts) => {
+        startedOpts = opts;
+        return { sessionId: 'sess-pro', encoder: 'prores_ks', hardware: false };
+      }),
+      writeAudio: vi.fn(async () => {}),
+      writeVideo: vi.fn(async () => {}),
+      finish: vi.fn(async () => ({ outputPath: 'C:\\out\\pro.mov', size: 4096 })),
+      cancel: vi.fn(async () => {}),
+    };
+
+    vi.doMock('../src/desktop/bridge.js', () => ({ getFfmpegExportBridge: () => bridgeMock }));
+    vi.doMock('../src/engine/scene.js', () => ({ audibleClips: () => [] }));
+    vi.doMock('../src/engine/luts.js', () => ({ ensureLuts: async () => {} }));
+    vi.doMock('../src/engine/cutout.js', () => ({ ensureCutout: async () => true }));
+    vi.doMock('../src/engine/exporter.js', async (importOriginal) => {
+      const actual = await importOriginal();
+      return {
+        ...actual,
+        preloadFonts: async () => {},
+        thumbnail: async () => null,
+        yieldToEventLoop: async () => {},
+        FrameRenderer: class {
+          constructor() {
+            this.canvas = {};
+            this.compositor = { gl: { RGBA: 0x1908, UNSIGNED_BYTE: 0x1401, readPixels: () => {} } };
+          }
+          async render() {}
+          async dispose() {}
+        },
+      };
+    });
+
+    const { detectFfmpegCapabilities, exportWithFfmpeg } = await import('../src/engine/ffmpeg-exporter.js');
+    const caps = await detectFfmpegCapabilities();
+    expect(caps.tenBitEncoders).toEqual(['hevc_nvenc', 'libx265', 'prores_ks']);
+    expect(caps.tenBitCodecs).toEqual(['hevc', 'prores', 'prores_hq']);
+    expect(caps.encoderBitDepths.prores_ks).toEqual([10]);
+
+    const project = {
+      name: 'ProTest',
+      settings: { width: 64, height: 64, fps: 30 },
+      tracks: [{ id: 't1', type: 'video', clips: [{ id: 'c1', start: 0, duration: 50_000 }] }],
+    };
+
+    await exportWithFfmpeg(project, {}, {
+      fps: 30,
+      resolution: 64,
+      codec: 'prores_hq',
+      format: 'mov',
+      qualityMode: 'crf',
+      crf: 16,
+      speedPreset: 'max',
+      bitDepth: 8,
+      encoderBackend: 'ffmpeg_sw',
+      includeAudio: false,
+    }, { kind: 'video', outputPath: 'C:\\out\\pro.mov' });
+
+    expect(startedOpts).toMatchObject({
+      codec: 'prores_hq',
+      format: 'mov',
+      qualityMode: 'crf',
+      crf: 16,
+      speedPreset: 'max',
+      bitDepth: 10,
+      encoderBackend: 'ffmpeg_sw',
+    });
+
+    vi.doUnmock('../src/desktop/bridge.js');
+    vi.doUnmock('../src/engine/scene.js');
+    vi.doUnmock('../src/engine/luts.js');
+    vi.doUnmock('../src/engine/cutout.js');
     vi.doUnmock('../src/engine/exporter.js');
   });
 });

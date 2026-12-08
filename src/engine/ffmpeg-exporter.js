@@ -50,6 +50,9 @@ export async function detectFfmpegCapabilities() {
     audioFormats: caps.audioFormats?.length ? caps.audioFormats : ['wav'],
     hardware: caps.hardware || [],
     encoders: caps.encoders || [],
+    tenBitEncoders: caps.tenBitEncoders || [],
+    tenBitCodecs: caps.tenBitCodecs || [],
+    encoderBitDepths: caps.encoderBitDepths || {},
   };
 }
 
@@ -150,6 +153,8 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
   const channels = 2;
   const hasAudio = Boolean(s.includeAudio && audibleClips(project).length);
 
+  const bitDepth = (s.codec === 'prores' || s.codec === 'prores_hq' || Number(s.bitDepth) === 10) ? 10 : 8;
+
   checkAbort(signal);
   const { sessionId, encoder, hardware } = await bridge.start({
     kind: 'video',
@@ -160,6 +165,11 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
     codec: s.codec,
     format: s.format,
     bitrate,
+    qualityMode: s.qualityMode || 'bitrate',
+    crf: s.crf ?? 20,
+    speedPreset: s.speedPreset || 'balanced',
+    bitDepth,
+    encoderBackend: s.encoderBackend || 'auto',
     pixelFormat: 'rgba',
     flipY: true,
     hasAudio,
