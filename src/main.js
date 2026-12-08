@@ -18,6 +18,7 @@ import { parseReviewHash } from './review/protocol.js';
 import { confirmLeave, finishUploads } from './ui/leave.js';
 import { installLaunchOpen, isBundleName } from './ui/launch.js';
 import { isDesktop, getDesktopBridge } from './desktop/bridge.js';
+import { installDesktopLaunch } from './desktop/launch.js';
 import { mountDesktopTitlebar } from './ui/desktop-titlebar.js';
 
 const root = document.getElementById('app');
@@ -327,6 +328,14 @@ function startDesktop() {
     onSessionChange: sessionChanged,
   };
   route();
+  installDesktopLaunch({
+    library,
+    bridge,
+    openProject,
+    createProject,
+    toast,
+    settled,
+  });
 }
 
 function startLocal(env) {

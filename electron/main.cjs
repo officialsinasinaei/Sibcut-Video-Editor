@@ -4,6 +4,12 @@ const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('electron');
 const { registerStorageIpc } = require('./storage-ipc.cjs');
 const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
+const {
+  parseLaunchArgs,
+  createLaunchCoordinator,
+  classifyLaunchPath,
+  getMimeTypeForPath,
+} = require('./launch-args.cjs');
 
 const APP_SCHEME = 'sibcut';
 const APP_HOST = 'app';
@@ -65,6 +71,7 @@ function isAllowedNavigation(targetUrl) {
 
 let mainWindow = null;
 let ffmpegExportManager = null;
+const launchCoordinator = createLaunchCoordinator();
 
 function createMainWindow() {
   const win = new BrowserWindow({
@@ -160,7 +167,10 @@ function createMainWindow() {
 
   win.on('closed', () => {
     ffmpegExportManager?.cancelAllForWindow(win).catch(() => {});
-    if (mainWindow === win) mainWindow = null;
+    if (mainWindow === win) {
+      mainWindow = null;
+      launchCoordinator.resetRenderer();
+    }
   });
 
   mainWindow = win;
@@ -199,16 +209,56 @@ function registerIpcHandlers() {
 
   registerStorageIpc(ipcMain);
   ffmpegExportManager = registerFfmpegExportIpc({ ipcMain, app, dialog, BrowserWindow });
+
+  ipcMain.handle('sibcut:launch-consume-pending', () => launchCoordinator.consumePending());
+
+  ipcMain.handle('sibcut:launch-read-media', async (_event, filePath) => {
+    if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
+      throw new Error('Media file path must be an absolute path.');
+    }
+    const classified = classifyLaunchPath(filePath);
+    if (!classified || classified.kind !== 'media') {
+      throw new Error(`Unsupported media file: ${path.basename(filePath)}`);
+    }
+    try {
+      const buf = await fs.promises.readFile(filePath);
+      return {
+        name: path.basename(filePath),
+        bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+        mimeType: getMimeTypeForPath(filePath),
+      };
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+      throw err;
+    }
+  });
 }
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (!mainWindow) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+  launchCoordinator.enqueue(
+    parseLaunchArgs(process.argv, { defaultApp: process.defaultApp, cwd: process.cwd() }),
+  );
+
+  app.on('second-instance', (_event, commandLine, workingDirectory) => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
+      mainWindow.focus();
+    } else if (app.isReady()) {
+      createMainWindow();
+    }
+    const parsed = parseLaunchArgs(commandLine, {
+      defaultApp: process.defaultApp,
+      cwd: workingDirectory || process.cwd(),
+    });
+    launchCoordinator.dispatchOrQueue(parsed, (request) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('sibcut:launch-open', request);
+      }
+    });
   });
 
   app.whenReady().then(() => {

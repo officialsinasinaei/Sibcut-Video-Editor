@@ -9,6 +9,35 @@ export function serializeSibcutProject(project) {
   return JSON.stringify(project, null, 2);
 }
 
+async function loadSibcutProjectContent(library, filePath, content) {
+  let raw;
+  try {
+    raw = JSON.parse(content || '');
+  } catch {
+    throw new Error('This .sibcut project file is damaged or not valid JSON.');
+  }
+  const project = normalizeProject(raw);
+  project.filePath = filePath;
+  await library.saveProject(project, { syncFile: false });
+  return { project, filePath };
+}
+
+/**
+ * Open a `.sibcut` JSON project file from an explicit disk path,
+ * normalize it, store it in `library` (without rewriting the `.sibcut` file on open),
+ * and return `{ project, filePath }`.
+ */
+export async function openSibcutProjectFromPath(library, filePath, bridge = getDesktopBridge()) {
+  if (!bridge?.projectFiles?.readFile) {
+    throw new Error('Desktop project file access is unavailable.');
+  }
+  const content = await bridge.projectFiles.readFile(filePath);
+  if (content == null) {
+    throw new Error(`Project file not found: ${fileBaseName(filePath) || filePath}`);
+  }
+  return loadSibcutProjectContent(library, filePath, content);
+}
+
 /**
  * Open a `.sibcut` JSON project file using the native Windows Open dialog,
  * normalize it, store it in `library` (without rewriting the `.sibcut` file on open),
@@ -21,16 +50,7 @@ export async function openSibcutProjectFile(library, bridge = getDesktopBridge()
   const result = await bridge.projectFiles.openDialog();
   if (!result || result.canceled || !result.filePath) return null;
 
-  let raw;
-  try {
-    raw = JSON.parse(result.content || '');
-  } catch {
-    throw new Error('This .sibcut project file is damaged or not valid JSON.');
-  }
-  const project = normalizeProject(raw);
-  project.filePath = result.filePath;
-  await library.saveProject(project, { syncFile: false });
-  return { project, filePath: result.filePath };
+  return loadSibcutProjectContent(library, result.filePath, result.content);
 }
 
 /**

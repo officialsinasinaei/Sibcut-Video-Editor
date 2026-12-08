@@ -24,6 +24,16 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
   app: Object.freeze({
     getInfo: () => ipcRenderer.invoke('sibcut:app-info'),
   }),
+  launch: Object.freeze({
+    consumePending: () => ipcRenderer.invoke('sibcut:launch-consume-pending'),
+    readMediaFile: (filePath) => ipcRenderer.invoke('sibcut:launch-read-media', filePath),
+    onOpenRequest: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, request) => callback(request);
+      ipcRenderer.on('sibcut:launch-open', listener);
+      return () => ipcRenderer.removeListener('sibcut:launch-open', listener);
+    },
+  }),
   storage: Object.freeze({
     readText: (scope, relPath) => ipcRenderer.invoke('sibcut:storage-read-text', scope, relPath),
     writeText: (scope, relPath, text) => ipcRenderer.invoke('sibcut:storage-write-text', scope, relPath, text),

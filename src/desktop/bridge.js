@@ -29,3 +29,7 @@ export function getDesktopProjectFiles() {
 export function getFfmpegExportBridge() {
   return getDesktopBridge()?.ffmpegExport ?? null;
 }
+
+export function getDesktopLaunch() {
+  return getDesktopBridge()?.launch ?? null;
+}
