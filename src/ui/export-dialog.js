@@ -155,6 +155,7 @@ export function openExportDialog(ctx) {
   const selection = store.selectedIds || [];
   const saved = prefs().exportSettings || {};
   let caps = null;
+  let wcCaps = null;
   let capsPending = true;
   // With several timelines the file is named after the project and the timeline.
   const multi = (ctx.timelines?.list().length || 0) > 1;
@@ -543,10 +544,13 @@ export function openExportDialog(ctx) {
     capsPending = true;
     update();
     const size = outputSize(projW, projH, s.resolution);
-    const nativeCaps = isNativeFfmpegAvailable() ? await detectFfmpegCapabilities().catch(() => null) : null;
-    const c = nativeCaps || await detectCapabilities({ ...size, fps: s.fps }).catch(() => null);
+    const [detectedWc, nativeCaps] = await Promise.all([
+      detectCapabilities({ ...size, fps: s.fps }).catch(() => null),
+      isNativeFfmpegAvailable() ? detectFfmpegCapabilities().catch(() => null) : Promise.resolve(null),
+    ]);
     if (id !== capsReq) return;
-    caps = c || { video: ['avc'], audio: ['aac'], audioFormats: ['wav'] };
+    wcCaps = detectedWc;
+    caps = nativeCaps || detectedWc || { video: ['avc'], audio: ['aac'], audioFormats: ['wav'] };
     capsPending = false;
     update();
   }
@@ -632,7 +636,7 @@ export function openExportDialog(ctx) {
           : kind === 'captions'
             ? 'captions'
             : routeExportBackend(s, {
-              webcodecs: Boolean(caps?.video?.length),
+              webcodecs: Boolean(wcCaps?.video?.length),
               ffmpeg: useNativeFfmpeg ? { available: true, hardware: caps?.hardware || [] } : { available: false, hardware: [] },
             });
         backendBadge.textContent = formatBackendBadge(activeBackend);
@@ -645,10 +649,18 @@ export function openExportDialog(ctx) {
         }
 
         const targetFps = kind === 'gif' ? s.gifFps : s.fps;
+        const pausePlayer = () => {
+          if (ctx.player?.playing && typeof ctx.player.pause === 'function') {
+            ctx.player.pause();
+          }
+        };
         const run = kind === 'gif'
-          ? (nativePaths.gif
-            ? (o) => exportWithFfmpeg(project, library, s, { kind: 'gif', outputPath: nativePaths.gif, ...o })
-            : (o) => exportGif(project, library, s, o))
+          ? (o) => {
+            pausePlayer();
+            return nativePaths.gif
+              ? exportWithFfmpeg(project, library, s, { kind: 'gif', outputPath: nativePaths.gif, ...o })
+              : exportGif(project, library, s, o);
+          }
           : (o) => exportHybrid(project, library, s, {
             kind,
             outputPath: nativePaths[kind],
