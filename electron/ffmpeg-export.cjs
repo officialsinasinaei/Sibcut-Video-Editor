@@ -21,6 +21,7 @@ const SOFTWARE_VIDEO_ENCODERS = [
   'libvpx-vp9',
   'libsvtav1',
   'libaom-av1',
+  'prores_ks',
 ];
 
 const CODEC_PREFERENCES = {
@@ -28,6 +29,8 @@ const CODEC_PREFERENCES = {
   hevc: ['hevc_nvenc', 'hevc_amf', 'hevc_qsv', 'libx265'],
   vp9: ['vp9_qsv', 'libvpx-vp9'],
   av1: ['av1_nvenc', 'av1_amf', 'av1_qsv', 'libsvtav1', 'libaom-av1'],
+  prores: ['prores_ks'],
+  prores_hq: ['prores_ks'],
 };
 
 const AUDIO_FORMAT_FILTERS = {
@@ -41,6 +44,7 @@ const VIDEO_FORMAT_FILTERS = {
   mp4: { name: 'MP4 Video', extensions: ['mp4'] },
   mov: { name: 'QuickTime Movie', extensions: ['mov'] },
   webm: { name: 'WebM Video', extensions: ['webm'] },
+  mkv: { name: 'Matroska Video', extensions: ['mkv'] },
 };
 
 function isHardwareEncoder(encoder) {
@@ -60,12 +64,112 @@ function resolveFfmpegPath({ isPackaged = false, resourcesPath = process.resourc
   return 'ffmpeg';
 }
 
-function selectVideoEncoder(codec, availableEncoders) {
+function selectVideoEncoder(codec, availableEncoders, { bitDepth = 8, tenBitEncoders = null, encoderBackend = 'auto' } = {}) {
   const prefs = CODEC_PREFERENCES[codec] || CODEC_PREFERENCES.avc;
   const set = availableEncoders ? new Set(availableEncoders) : null;
-  const chosen = set ? prefs.find((enc) => set.has(enc)) : prefs[prefs.length - 1];
-  const encoder = chosen || prefs[prefs.length - 1];
+  let candidates = set ? prefs.filter((enc) => set.has(enc)) : [...prefs];
+  if (encoderBackend === 'ffmpeg_hw') {
+    candidates = candidates.filter(isHardwareEncoder);
+    if (!candidates.length) {
+      throw new Error(`No hardware encoder available for ${codec}`);
+    }
+  } else if (encoderBackend === 'ffmpeg_sw') {
+    candidates = candidates.filter((enc) => !isHardwareEncoder(enc));
+    if (!candidates.length) {
+      throw new Error(`No software encoder available for ${codec}`);
+    }
+  }
+  if (Number(bitDepth) === 10 && Array.isArray(tenBitEncoders)) {
+    const tenBitSet = new Set(tenBitEncoders);
+    const tenBitMatch = candidates.find((enc) => tenBitSet.has(enc));
+    if (tenBitMatch) {
+      return { encoder: tenBitMatch, hardware: isHardwareEncoder(tenBitMatch) };
+    }
+  }
+  const encoder = candidates[0] || prefs[prefs.length - 1];
   return { encoder, hardware: isHardwareEncoder(encoder) };
+}
+
+const SPEED_PRESET_MAP = {
+  x264_x265: { fastest: 'veryfast', balanced: 'medium', max: 'slow' },
+  svtav1: { fastest: '10', balanced: '6', max: '4' },
+  aom: { fastest: '8', balanced: '4', max: '2' },
+  vp9: {
+    fastest: ['-deadline', 'realtime', '-cpu-used', '4', '-row-mt', '1'],
+    balanced: ['-deadline', 'good', '-cpu-used', '2', '-row-mt', '1'],
+    max: ['-deadline', 'good', '-cpu-used', '0', '-row-mt', '1'],
+  },
+  nvenc: { fastest: 'p1', balanced: 'p4', max: 'p7' },
+  qsv: { fastest: 'veryfast', balanced: 'medium', max: 'veryslow' },
+  amf: { fastest: 'speed', balanced: 'balanced', max: 'quality' },
+};
+
+function resolveOutputPixelFormat(codec, encoder, bitDepth) {
+  if (codec === 'prores' || codec === 'prores_hq' || encoder === 'prores_ks') {
+    return 'yuv422p10le';
+  }
+  if (Number(bitDepth) === 10) {
+    return isHardwareEncoder(encoder) ? 'p010le' : 'yuv420p10le';
+  }
+  return 'yuv420p';
+}
+
+function appendEncoderRateAndPresetArgs(args, { encoder, codec, bitrate, qualityMode, crf, speedPreset }) {
+  const presetKey = ['fastest', 'balanced', 'max'].includes(speedPreset) ? speedPreset : 'balanced';
+
+  if (codec === 'prores' || codec === 'prores_hq' || encoder === 'prores_ks') {
+    args.push('-profile:v', codec === 'prores_hq' ? '3' : '2');
+    return;
+  }
+
+  const q = Number.isFinite(Number(crf)) ? Math.round(Number(crf)) : 20;
+
+  if (qualityMode === 'lossless') {
+    if (/_nvenc$/i.test(encoder)) {
+      args.push('-rc', 'constqp', '-qp', '0');
+    } else if (/_qsv$/i.test(encoder)) {
+      args.push('-qp', '0');
+    } else if (/_amf$/i.test(encoder)) {
+      args.push('-rc', 'cqp', '-qp_i', '0', '-qp_p', '0');
+    } else if (encoder === 'libvpx-vp9') {
+      args.push('-lossless', '1', '-crf', '0', '-b:v', '0');
+    } else {
+      args.push('-crf', '0');
+    }
+  } else if (qualityMode === 'crf') {
+    if (/_nvenc$/i.test(encoder)) {
+      args.push('-rc', 'vbr', '-cq', String(q), '-b:v', '0');
+    } else if (/_qsv$/i.test(encoder)) {
+      args.push('-global_quality', String(q));
+    } else if (/_amf$/i.test(encoder)) {
+      args.push('-rc', 'cqp', '-qp_i', String(q), '-qp_p', String(q));
+    } else if (encoder === 'libvpx-vp9') {
+      args.push('-crf', String(q), '-b:v', '0');
+    } else {
+      args.push('-crf', String(q));
+    }
+  } else {
+    args.push('-b:v', String(Math.round(bitrate)));
+    if (/_nvenc$/i.test(encoder)) {
+      args.push('-rc', 'vbr');
+    }
+  }
+
+  if (encoder === 'libx264' || encoder === 'libx265') {
+    args.push('-preset', SPEED_PRESET_MAP.x264_x265[presetKey]);
+  } else if (encoder === 'libsvtav1') {
+    args.push('-preset', SPEED_PRESET_MAP.svtav1[presetKey]);
+  } else if (encoder === 'libaom-av1') {
+    args.push('-cpu-used', SPEED_PRESET_MAP.aom[presetKey]);
+  } else if (encoder === 'libvpx-vp9') {
+    args.push(...SPEED_PRESET_MAP.vp9[presetKey]);
+  } else if (/_nvenc$/i.test(encoder)) {
+    args.push('-preset', SPEED_PRESET_MAP.nvenc[presetKey]);
+  } else if (/_qsv$/i.test(encoder)) {
+    args.push('-preset', SPEED_PRESET_MAP.qsv[presetKey]);
+  } else if (/_amf$/i.test(encoder)) {
+    args.push('-quality', SPEED_PRESET_MAP.amf[presetKey]);
+  }
 }
 
 function buildFfmpegArgs(options) {
@@ -78,6 +182,11 @@ function buildFfmpegArgs(options) {
     codec = 'avc',
     format = 'mp4',
     bitrate = 10_000_000,
+    qualityMode = 'bitrate',
+    crf = 20,
+    speedPreset = 'balanced',
+    bitDepth = 8,
+    encoderBackend = 'auto',
     pixelFormat = 'rgba',
     flipY = true,
     hasAudio = false,
@@ -86,6 +195,7 @@ function buildFfmpegArgs(options) {
     sampleRate = 48000,
     channels = 2,
     availableEncoders = null,
+    tenBitEncoders = null,
     encoder: forcedEncoder = null,
     title = '',
   } = options || {};
@@ -120,7 +230,7 @@ function buildFfmpegArgs(options) {
 
   const selected = forcedEncoder
     ? { encoder: forcedEncoder, hardware: isHardwareEncoder(forcedEncoder) }
-    : selectVideoEncoder(codec, availableEncoders);
+    : selectVideoEncoder(codec, availableEncoders, { bitDepth, tenBitEncoders, encoderBackend });
 
   const args = [
     '-y',
@@ -137,27 +247,34 @@ function buildFfmpegArgs(options) {
     args.push('-i', audioInput);
   }
 
+  const outPixFmt = resolveOutputPixelFormat(codec, selected.encoder, bitDepth);
   if (flipY) {
-    args.push('-vf', 'vflip,format=yuv420p');
+    args.push('-vf', `vflip,format=${outPixFmt}`);
   } else {
-    args.push('-pix_fmt', 'yuv420p');
+    args.push('-pix_fmt', outPixFmt);
   }
 
-  args.push('-c:v', selected.encoder, '-b:v', String(Math.round(bitrate)));
+  args.push('-c:v', selected.encoder);
+  appendEncoderRateAndPresetArgs(args, {
+    encoder: selected.encoder,
+    codec,
+    bitrate,
+    qualityMode,
+    crf,
+    speedPreset,
+  });
 
-  if (selected.encoder === 'libx264' || selected.encoder === 'libx265') {
-    args.push('-preset', 'medium');
-  } else if (/_nvenc$/i.test(selected.encoder)) {
-    args.push('-preset', 'p4', '-rc', 'vbr');
-  } else if (selected.encoder === 'libvpx-vp9') {
-    args.push('-row-mt', '1');
+  if (codec !== 'prores' && codec !== 'prores_hq') {
+    args.push('-g', String(Math.max(1, Math.round(fps * 2))));
   }
-
-  args.push('-g', String(Math.max(1, Math.round(fps * 2))));
 
   if (hasAudio && audioInput) {
-    if (format === 'webm') {
+    if (codec === 'prores' || codec === 'prores_hq') {
+      args.push('-c:a', 'pcm_s24le');
+    } else if (format === 'webm') {
       args.push('-c:a', 'libopus', '-b:a', '160k');
+    } else if (format === 'mkv' && qualityMode === 'lossless') {
+      args.push('-c:a', 'flac');
     } else {
       args.push('-c:a', 'aac', '-b:a', '192k');
     }
@@ -196,6 +313,9 @@ async function probeEncoders(ffmpegPath, execFn = defaultExecFile) {
       software: [],
       encoders: [],
       codecs: [],
+      tenBitEncoders: [],
+      tenBitCodecs: [],
+      encoderBitDepths: {},
       audio: [],
       audioFormats: ['wav'],
     };
@@ -228,8 +348,49 @@ async function probeEncoders(ffmpegPath, execFn = defaultExecFile) {
 
   const software = SOFTWARE_VIDEO_ENCODERS.filter((sw) => listed.has(sw));
   const encoders = [...hardware, ...software];
+
+  const tenBitResults = await Promise.all(
+    encoders.map(async (enc) => {
+      const tenBitPixFmt = enc === 'prores_ks'
+        ? 'yuv422p10le'
+        : isHardwareEncoder(enc) ? 'p010le' : 'yuv420p10le';
+      const helpRes = await execFn(ffmpegPath, ['-hide_banner', '-h', `encoder=${enc}`], 5000);
+      if (helpRes.ok) {
+        const match = /Supported pixel formats:\s*([^\r\n]+)/i.exec(helpRes.stdout || '');
+        if (match && !/\b(p010le|yuv420p10le|yuv422p10le)\b/.test(match[1])) {
+          return null;
+        }
+      }
+      const testRes = await execFn(ffmpegPath, [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-f', 'lavfi',
+        '-i', 'color=c=black:s=256x256:d=0.04',
+        '-frames:v', '1',
+        '-pix_fmt', tenBitPixFmt,
+        '-c:v', enc,
+        '-f', 'null',
+        '-',
+      ], 5000);
+      return testRes.ok ? enc : null;
+    }),
+  );
+  const tenBitEncoders = tenBitResults.filter(Boolean);
+  const tenBitSet = new Set(tenBitEncoders);
+  const encoderBitDepths = {};
+  for (const enc of encoders) {
+    if (enc === 'prores_ks') {
+      encoderBitDepths[enc] = tenBitSet.has(enc) ? [10] : [];
+    } else {
+      encoderBitDepths[enc] = tenBitSet.has(enc) ? [8, 10] : [8];
+    }
+  }
+
   const codecs = Object.keys(CODEC_PREFERENCES).filter((c) =>
     CODEC_PREFERENCES[c].some((enc) => encoders.includes(enc)),
+  );
+  const tenBitCodecs = Object.keys(CODEC_PREFERENCES).filter((c) =>
+    CODEC_PREFERENCES[c].some((enc) => tenBitSet.has(enc)),
   );
 
   const audio = [];
@@ -249,6 +410,9 @@ async function probeEncoders(ffmpegPath, execFn = defaultExecFile) {
     software,
     encoders,
     codecs,
+    tenBitEncoders,
+    tenBitCodecs,
+    encoderBitDepths,
     audio,
     audioFormats,
   };
@@ -362,7 +526,11 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const channels = options.channels || 2;
     const selected = options.kind === 'audio'
       ? { encoder: options.audioFormat || 'wav', hardware: false }
-      : selectVideoEncoder(options.codec || 'avc', caps.encoders);
+      : selectVideoEncoder(options.codec || 'avc', caps.encoders, {
+        bitDepth: options.bitDepth,
+        tenBitEncoders: caps.tenBitEncoders,
+        encoderBackend: options.encoderBackend,
+      });
 
     let tempWavPath = null;
     let tempWavFd = null;
@@ -422,6 +590,7 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
       ...session.options,
       audioInput: session.tempWavPath,
       availableEncoders: session.caps.encoders,
+      tenBitEncoders: session.caps.tenBitEncoders,
       encoder: session.options.kind === 'audio' ? undefined : session.selected.encoder,
     });
 
