@@ -531,6 +531,8 @@ export function normalizeAsset(a) {
     ...(a.reversedOf ? { reversedOf: str(a.reversedOf) } : {}),
     // Media bin folder (see model/bins.js); checked against project.bins in normalizeProject.
     ...(typeof a.folder === 'string' && a.folder ? { folder: a.folder.slice(0, 64) } : {}),
+    // Windows source file path for desktop path-referenced Media Assets.
+    ...(typeof a.sourcePath === 'string' && a.sourcePath ? { sourcePath: a.sourcePath.slice(0, 4096) } : {}),
   };
 }
 

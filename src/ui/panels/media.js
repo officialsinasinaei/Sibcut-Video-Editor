@@ -24,6 +24,7 @@ import { confirmDialog, promptDialog, toast } from '../dialog.js';
 import { prefs, setPref } from '../prefs.js';
 import { openRecordDialog } from '../record-dialog.js';
 import { canProxy, proxyMode, heavyReason, REASON_LABEL } from '../../model/proxy.js';
+import { getDesktopMedia } from '../../desktop/bridge.js';
 import '../../styles/proxy.css';
 
 const DRAG_MIME = 'application/x-video-studio';
@@ -106,6 +107,23 @@ export function mediaTab(ctx) {
     }
   }
 
+  async function importFromDesktopPicker() {
+    const desktopMedia = getDesktopMedia();
+    if (!desktopMedia?.pickFiles) return;
+    const picked = await desktopMedia.pickFiles({ multiple: true });
+    if (picked?.canceled || !picked?.files?.length) return;
+    const paths = picked.files.map((f) => (typeof f === 'string' ? f : f?.path)).filter(Boolean);
+    if (!paths.length) return;
+    importing += paths.length;
+    layout.refresh();
+    try {
+      await actions.importPaths(paths, { folder: currentFolder() });
+    } finally {
+      importing -= paths.length;
+      layout.refresh();
+    }
+  }
+
   async function fromPuter() {
     if (typeof puter === 'undefined' || !puter.ui?.showOpenFilePicker) return;
     try {
@@ -124,7 +142,13 @@ export function mediaTab(ctx) {
 
   /* Toolbar ------------------------------------------------------------------ */
   const importBtn = h('button.btn.primary.import-btn', { type: 'button' }, icon('import', 16), 'Import');
-  importBtn.addEventListener('click', () => fileInput.click());
+  importBtn.addEventListener('click', () => {
+    if (getDesktopMedia()?.pickFiles) {
+      importFromDesktopPicker();
+      return;
+    }
+    fileInput.click();
+  });
   const recordBtn = h('button.btn.record-btn', { type: 'button' }, icon('record', 16), 'Record');
   menuButton(recordBtn, () => [
     { label: 'Camera', icon: 'camera', onSelect: () => openRecord('camera') },

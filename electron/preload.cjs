@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
   isDesktop: true,
@@ -48,6 +48,18 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     saveDialog: (opts) => ipcRenderer.invoke('sibcut:project-save-dialog', opts),
     writeFile: (filePath, content) => ipcRenderer.invoke('sibcut:project-write-file', filePath, content),
     readFile: (filePath) => ipcRenderer.invoke('sibcut:project-read-file', filePath),
+  }),
+  media: Object.freeze({
+    pickFiles: (opts) => ipcRenderer.invoke('sibcut:media-pick-files', opts),
+    statPaths: (filePaths) => ipcRenderer.invoke('sibcut:media-stat', filePaths),
+    readFile: (filePath, opts) => ipcRenderer.invoke('sibcut:media-read', filePath, opts),
+    getPathForFile: (file) => {
+      try {
+        return webUtils?.getPathForFile?.(file) || null;
+      } catch {
+        return null;
+      }
+    },
   }),
   ffmpegExport: Object.freeze({
     getCapabilities: () => ipcRenderer.invoke('sibcut:ffmpeg-capabilities'),
