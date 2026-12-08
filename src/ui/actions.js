@@ -63,6 +63,19 @@ export function createActions(ctx) {
     return ok ? clip : null;
   }
 
+  async function commitImportedAssets(assets, { addToTimeline = false, signal } = {}) {
+    checkImportSignal(signal);
+    if (!assets.length) return [];
+    store.update(assets.length === 1 ? `Import ${assets[0].name}` : `Import ${assets.length} files`, (p) => {
+      for (const a of assets) p.assets[a.id] = a;
+    }, { structural: false });
+    // Several files go one after another from the playhead, as one undo step.
+    checkImportSignal(signal);
+    if (addToTimeline) actions.addAssets(assets, { start: store.time });
+    announce(assets.length === 1 ? `Imported ${assets[0].name}` : `Imported ${assets.length} files`);
+    return assets;
+  }
+
   /** The import itself (see actions.importFiles). */
   async function importFilesNow(files, { addToTimeline = false, folder = null, origin, signal, pictureSize } = {}) {
     checkImportSignal(signal);
@@ -82,16 +95,29 @@ export function createActions(ctx) {
         toast(importErrorText(file, err), { kind: 'error' });
       }
     }
+    return commitImportedAssets(assets, { addToTimeline, signal });
+  }
+
+  /** Path-referenced import for desktop native file picker selections. */
+  async function importPathsNow(paths, { addToTimeline = false, folder = null, origin, signal, pictureSize } = {}) {
     checkImportSignal(signal);
-    if (!assets.length) return [];
-    store.update(assets.length === 1 ? `Import ${assets[0].name}` : `Import ${assets.length} files`, (p) => {
-      for (const a of assets) p.assets[a.id] = a;
-    }, { structural: false });
-    // Several files go one after another from the playhead, as one undo step.
-    checkImportSignal(signal);
-    if (addToTimeline) actions.addAssets(assets, { start: store.time });
-    announce(assets.length === 1 ? `Imported ${assets[0].name}` : `Imported ${assets.length} files`);
-    return assets;
+    const list = [...paths];
+    const assets = [];
+    for (const filePath of list) {
+      checkImportSignal(signal);
+      try {
+        const asset = await ctx.library.importPath(filePath, { ...(origin ? { origin } : {}), ...(pictureSize ? { pictureSize } : {}), onNote: (text) => { if (!signal?.aborted) toast(text, { kind: 'info', duration: 8000 }); } });
+        checkImportSignal(signal);
+        if (folder && store.project.bins?.some((b) => b.id === folder)) asset.folder = folder;
+        assets.push(asset);
+      } catch (err) {
+        checkImportSignal(signal);
+        console.error(err);
+        const name = String(filePath || '').split(/[\\/]/).pop() || 'file';
+        toast(importErrorText({ name }, err), { kind: 'error' });
+      }
+    }
+    return commitImportedAssets(assets, { addToTimeline, signal });
   }
 
   const actions = {
@@ -102,6 +128,15 @@ export function createActions(ctx) {
      */
     importFiles(files, opts) {
       const job = importFilesNow(files, opts);
+      const imports = (ctx.imports ||= new Set());
+      imports.add(job);
+      job.finally(() => imports.delete(job)).catch(() => {});
+      return job;
+    },
+
+    /** Import media files by Windows path on desktop with zero duplicate copying. */
+    importPaths(paths, opts) {
+      const job = importPathsNow(paths, opts);
       const imports = (ctx.imports ||= new Set());
       imports.add(job);
       job.finally(() => imports.delete(job)).catch(() => {});

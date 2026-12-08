@@ -24,6 +24,20 @@ import { parseCube, lutName } from '../model/cube.js';
 import { opfsBackend, opfsAvailable } from './backends.js';
 import { getDesktopBridge } from '../desktop/bridge.js';
 
+function resolveDesktopPath(file) {
+  if (!file) return '';
+  const desktopMedia = getDesktopBridge()?.media;
+  if (typeof desktopMedia?.getPathForFile === 'function') {
+    try {
+      const p = desktopMedia.getPathForFile(file);
+      if (typeof p === 'string' && p) return p;
+    } catch {
+      // Not a native File from Electron drag-and-drop.
+    }
+  }
+  return typeof file.path === 'string' && file.path ? file.path : '';
+}
+
 const DAY = 24 * 60 * 60 * 1000;
 /** A failed media upload is tried again after 5 s, then less and less often, up to every 2 minutes. */
 const UPLOAD_RETRY = [5_000, 15_000, 30_000, 60_000, 120_000];
@@ -439,14 +453,15 @@ export class Library extends Emitter {
   }
 
   /**
-   * Import a local File: probe it, start storing it, and return the asset at
-   * once so it can be used while the upload continues.
+   * Import a local File: probe it, start storing it (unless path-referenced on
+   * desktop), and return the asset at once.
    */
-  async importFile(file, { origin = 'import', onNote, pictureSize } = {}) {
+  async importFile(file, { origin = 'import', onNote, pictureSize, sourcePath } = {}) {
     // Mediabunny is loaded on first import so the home screen starts faster.
     const { probe, extOf, storableFile, mediaMime } = await import('../media/probe.js');
     // SVG pictures are stored drawn as PNG (the name stays the one the user knows).
     const source = file;
+    const resolvedPath = typeof sourcePath === 'string' && sourcePath ? sourcePath : resolveDesktopPath(source);
     file = await storableFile(file);
     const info = await probe(file);
     const hash = await fingerprint(file);
@@ -467,12 +482,33 @@ export class Library extends Emitter {
       hasVideo: info.hasVideo,
       added: Date.now(),
       origin,
+      ...(resolvedPath ? { sourcePath: resolvedPath } : {}),
     });
     if (info.soundUnsupported) onNote?.(`${source.name || 'This video'}: its sound can't be played in this browser, so it was added without sound.`);
     this.blobs.set(hash, file);
-    this._store(asset, file);
+    if (!resolvedPath) this._store(asset, file);
     this.emit('media-available', { hash });
     return asset;
+  }
+
+  /**
+   * Import a media file by its Windows path on desktop with zero duplicate copying.
+   */
+  async importPath(filePath, opts = {}) {
+    if (!filePath || typeof filePath !== 'string') throw new Error('Media file path is required.');
+    const bridge = getDesktopBridge();
+    if (!bridge?.media?.readFile) throw new Error('Desktop media bridge is unavailable.');
+    const info = await bridge.media.statPaths?.([filePath]).then((list) => list?.[0]).catch(() => null);
+    if (info && !info.exists) throw new Error(`Media file not found: ${filePath}`);
+    const bytes = await bridge.media.readFile(filePath);
+    if (!bytes) throw new Error(`Media file not found: ${filePath}`);
+    const name = info?.name || filePath.split(/[\\/]/).pop() || 'Media';
+    const { mediaMime } = await import('../media/media-types.js');
+    const file = new File([bytes], name, {
+      type: mediaMime({ name }),
+      lastModified: info?.lastModified || Date.now(),
+    });
+    return this.importFile(file, { ...opts, sourcePath: filePath });
   }
 
   /**
@@ -568,15 +604,39 @@ export class Library extends Emitter {
   }
 
   /**
-   * The assets whose media file is not in storage, from one listing of the
-   * media folder. Files still being uploaded (or retried) are not missing.
+   * The assets whose media file is not in storage (or whose path-referenced
+   * source file is missing on disk). Files still being uploaded are not missing.
    */
   async missingMedia(assets) {
-    this._storedMedia(true);
-    const stored = await this.stored.files;
-    // On this device's own storage an empty file is a write that never finished: missing as well.
-    const there = (name) => stored.has(name) && !(this.backend.kind === 'local' && stored.get(name) === 0);
-    return assets.filter((a) => !there(`${a.hash}.${a.ext}`) && !this.uploads.has(a.hash) && !this.failed.has(a.hash));
+    const bridge = getDesktopBridge();
+    const canStat = typeof bridge?.media?.statPaths === 'function';
+    const pathAssets = canStat ? assets.filter((a) => Boolean(a.sourcePath)) : [];
+    const storedAssets = canStat ? assets.filter((a) => !a.sourcePath) : assets;
+    const missing = [];
+
+    if (pathAssets.length) {
+      const stats = await bridge.media.statPaths(pathAssets.map((a) => a.sourcePath));
+      for (let i = 0; i < pathAssets.length; i++) {
+        const st = stats?.[i];
+        if (!st || !st.exists || st.isFile === false || st.size === 0) {
+          missing.push(pathAssets[i]);
+        }
+      }
+    }
+
+    if (storedAssets.length) {
+      this._storedMedia(true);
+      const stored = await this.stored.files;
+      // On this device's own storage an empty file is a write that never finished: missing as well.
+      const there = (name) => stored.has(name) && !(this.backend.kind === 'local' && stored.get(name) === 0);
+      for (const a of storedAssets) {
+        if (!there(`${a.hash}.${a.ext}`) && !this.uploads.has(a.hash) && !this.failed.has(a.hash)) {
+          missing.push(a);
+        }
+      }
+    }
+
+    return missing;
   }
 
   /**
@@ -599,6 +659,19 @@ export class Library extends Emitter {
   }
 
   async _readMedia(asset) {
+    if (asset.sourcePath) {
+      const bridge = getDesktopBridge();
+      if (bridge?.media?.readFile) {
+        const bytes = await bridge.media.readFile(asset.sourcePath);
+        if (!bytes) throw new Error(`Media file missing: ${asset.name}`);
+        let blob = new Blob([bytes], { type: asset.mime || '' });
+        if (/\.svg$/i.test(asset.sourcePath)) {
+          const { storableFile } = await import('../media/probe.js');
+          blob = await storableFile(new File([blob], asset.name || 'image.svg', { type: 'image/svg+xml' }));
+        }
+        return blob;
+      }
+    }
     const path = this.mediaPath(asset);
     let blob = this.cache ? await this.cache.readBlob(path).catch(() => null) : null;
     // An empty cached file is a write that never finished, not the media: read the real one.

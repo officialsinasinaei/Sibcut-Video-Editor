@@ -11,6 +11,7 @@ import { preserveMotionClock } from '../model/inherited-motion.js';
 import { storedTimelineTracks } from '../model/timelines.js';
 import { openDialog, confirmDialog, toast } from './dialog.js';
 import { ACCEPT_FOR } from '../media/media-types.js';
+import { getDesktopMedia } from '../desktop/bridge.js';
 
 /** Assets no clip refers to (directly, or through a reversed copy in use). */
 export function unusedAssets(project) {
@@ -117,17 +118,35 @@ export function createMediaActions(ctx) {
   async function replaceAssetFileNow(assetId) {
     const old = store.project.assets[assetId];
     if (!old) return null;
-    const file = await pickFile(ACCEPT_FOR[old.kind] || '');
-    if (!file) return null;
-    let asset;
-    try {
-      asset = await ctx.library.importFile(file);
-    } catch (err) {
-      toast(importErrorText(file, err), { kind: 'error' });
-      return null;
+    const desktopMedia = getDesktopMedia();
+    let asset = null;
+    let pickedName = '';
+    if (desktopMedia?.pickFiles) {
+      const picked = await desktopMedia.pickFiles({ multiple: false, kind: old.kind, title: `Relink ${old.name}` });
+      if (picked?.canceled || !picked?.files?.length) return null;
+      const first = picked.files[0];
+      const filePath = typeof first === 'string' ? first : first?.path;
+      if (!filePath) return null;
+      pickedName = (typeof first === 'object' && first?.name) || filePath.split(/[\\/]/).pop() || 'file';
+      try {
+        asset = await ctx.library.importPath(filePath);
+      } catch (err) {
+        toast(importErrorText({ name: pickedName }, err), { kind: 'error' });
+        return null;
+      }
+    } else {
+      const file = await pickFile(ACCEPT_FOR[old.kind] || '');
+      if (!file) return null;
+      pickedName = file.name;
+      try {
+        asset = await ctx.library.importFile(file);
+      } catch (err) {
+        toast(importErrorText(file, err), { kind: 'error' });
+        return null;
+      }
     }
     if (asset.kind !== old.kind && !(old.kind === 'video' && asset.kind === 'image')) {
-      toast(`${file.name} is ${asset.kind === 'audio' ? 'an audio file' : asset.kind === 'image' ? 'a photo' : 'a video'}, not ${old.kind === 'audio' ? 'audio' : old.kind === 'image' ? 'a photo' : 'a video'}.`, { kind: 'error' });
+      toast(`${pickedName} is ${asset.kind === 'audio' ? 'an audio file' : asset.kind === 'image' ? 'a photo' : 'a video'}, not ${old.kind === 'audio' ? 'audio' : old.kind === 'image' ? 'a photo' : 'a video'}.`, { kind: 'error' });
       return null;
     }
     // A photo can't play the video's sound: its audio clips go, after asking.
@@ -139,6 +158,7 @@ export function createMediaActions(ctx) {
     store.update('Replace media file', (p) => {
       n = swapAsset(p, assetId, asset);
     });
+    await a.checkMissingMedia({ notify: false });
     if (asset.duration && old.duration && asset.duration < old.duration) toast('The new file is shorter, so some clips may now run past its end.', { kind: 'info' });
     announce(`${n} clip${n === 1 ? '' : 's'} now use ${asset.name}`);
     return asset;

@@ -26,6 +26,10 @@ export function getDesktopProjectFiles() {
   return bridge?.projectFiles || null;
 }
 
+export function getDesktopMedia() {
+  return getDesktopBridge()?.media ?? null;
+}
+
 export function getFfmpegExportBridge() {
   return getDesktopBridge()?.ffmpegExport ?? null;
 }

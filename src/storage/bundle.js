@@ -74,6 +74,7 @@ export async function exportProjectBundle(library, project, { onProgress } = {})
       missing.push(a.name);
       continue;
     }
+    delete a.sourcePath;
     packed.add(path);
     entries.push({ name: path, data: blob, modified: a.added });
     media.push({ path, name: a.name, size: blob.size });

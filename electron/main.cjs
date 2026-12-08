@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('electron');
 const { registerStorageIpc } = require('./storage-ipc.cjs');
+const { registerMediaIpc } = require('./media-ipc.cjs');
 const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
 
 const APP_SCHEME = 'sibcut';
@@ -198,6 +199,7 @@ function registerIpcHandlers() {
   }));
 
   registerStorageIpc(ipcMain);
+  registerMediaIpc(ipcMain);
   ffmpegExportManager = registerFfmpegExportIpc({ ipcMain, app, dialog, BrowserWindow });
 }
 
