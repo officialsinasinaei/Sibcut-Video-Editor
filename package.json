@@ -14,6 +14,8 @@
     "dev:desktop": "node tools/dev-desktop.mjs",
     "build": "npm run build:worker && vite build",
     "build:desktop:dir": "npm run build && electron-builder --win --x64 --dir",
+    "build:desktop:nsis": "npm run build && electron-builder --win nsis --x64 --publish never",
+    "build:desktop:release": "npm run build && electron-builder --win nsis --x64 --publish always",
     "fetch:ffmpeg": "node tools/fetch-ffmpeg.mjs",
     "build:worker": "vite build --config vite.worker.config.js",
     "preview": "vite preview",
@@ -38,6 +40,7 @@
     "@fontsource/poppins": "5.3.0",
     "@fontsource/roboto-mono": "5.3.0",
     "@mediapipe/tasks-vision": "1.0.1",
+    "electron-updater": "^6.8.11",
     "lucide": "1.54.0",
     "mediabunny": "1.61.3"
   },
@@ -69,16 +72,60 @@
         ]
       }
     ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "officialsinasinaei",
+        "repo": "Sibcut-Video-Editor",
+        "releaseType": "release"
+      }
+    ],
+    "fileAssociations": [
+      {
+        "ext": "sibcut",
+        "name": "Sibcut Project",
+        "description": "Sibcut Video Editor Project",
+        "icon": "public/favicon.ico",
+        "role": "Editor"
+      },
+      {
+        "ext": [
+          "mp4",
+          "m4v",
+          "mov",
+          "webm",
+          "mkv",
+          "avi"
+        ],
+        "name": "Sibcut Video",
+        "description": "Video file opened with Sibcut",
+        "icon": "public/favicon.ico",
+        "role": "Editor"
+      }
+    ],
     "win": {
       "icon": "public/icon-512.png",
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
       "target": [
         {
-          "target": "dir",
+          "target": "nsis",
           "arch": [
             "x64"
           ]
         }
       ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Sibcut",
+      "uninstallDisplayName": "Sibcut",
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": true,
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}"
     }
   }
 }
