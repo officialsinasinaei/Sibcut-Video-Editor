@@ -63,6 +63,75 @@ export const BIT_DEPTHS = [
   { value: 10, label: '10-bit' },
 ];
 
+export const ENCODER_BACKENDS = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'webcodecs', label: 'WebCodecs GPU' },
+  { value: 'ffmpeg_hw', label: 'FFmpeg Hardware' },
+  { value: 'ffmpeg_sw', label: 'FFmpeg Software' },
+];
+
+export const EXPORT_PRESETS = [
+  {
+    id: 'best_fastest',
+    label: 'Best & Fastest',
+    description: 'Native resolution & FPS, MP4 / H.264',
+    nativeResolution: true,
+    nativeFps: true,
+    settings: {
+      format: 'mp4',
+      codec: 'avc',
+      qualityMode: 'bitrate',
+      bitrate: 'balanced',
+      speedPreset: 'fastest',
+      bitDepth: 8,
+      encoderBackend: 'auto',
+    },
+  },
+  {
+    id: 'high_quality_4k',
+    label: '4K / High Quality',
+    description: '4K, constant quality (CRF), HEVC',
+    settings: {
+      resolution: 2160,
+      format: 'mp4',
+      codec: 'hevc',
+      qualityMode: 'crf',
+      crf: 18,
+      bitrate: 'high',
+      speedPreset: 'balanced',
+      bitDepth: 8,
+      encoderBackend: 'auto',
+    },
+  },
+  {
+    id: 'small_web',
+    label: 'Small File / Web Share',
+    description: 'Compact MP4 / H.264 for fast sharing',
+    settings: {
+      format: 'mp4',
+      codec: 'avc',
+      qualityMode: 'bitrate',
+      bitrate: 'small',
+      speedPreset: 'balanced',
+      bitDepth: 8,
+      encoderBackend: 'auto',
+    },
+  },
+  {
+    id: 'pro_master',
+    label: 'Pro / Studio Master',
+    description: 'MOV / ProRes 422 / 10-bit',
+    settings: {
+      format: 'mov',
+      codec: 'prores',
+      qualityMode: 'crf',
+      speedPreset: 'max',
+      bitDepth: 10,
+      encoderBackend: 'auto',
+    },
+  },
+];
+
 export const VIDEO_CODECS = [
   { value: 'avc', label: 'H.264' },
   { value: 'hevc', label: 'HEVC' },
@@ -106,6 +175,7 @@ export const AUDIO_BITRATE = { aac: 192_000, opus: 160_000 };
 export const DEFAULT_SETTINGS = Object.freeze({
   name: '',
   destination: 'device',
+  preset: 'best_fastest',
   video: true,
   resolution: 1080,
   bitrate: 'balanced',

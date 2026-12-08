@@ -14,8 +14,28 @@ vi.mock('../src/engine/exporter.js', async (orig) => {
   };
 });
 
+vi.mock('../src/engine/hybrid-exporter.js', async (orig) => {
+  const real = await orig();
+  return {
+    ...real,
+    exportHybrid: vi.fn(real.exportHybrid),
+  };
+});
+
+vi.mock('../src/engine/ffmpeg-exporter.js', async (orig) => {
+  const real = await orig();
+  return {
+    ...real,
+    isNativeFfmpegAvailable: vi.fn(real.isNativeFfmpegAvailable),
+    detectFfmpegCapabilities: vi.fn(real.detectFfmpegCapabilities),
+    exportWithFfmpeg: vi.fn(real.exportWithFfmpeg),
+  };
+});
+
 const { openExportDialog } = await import('../src/ui/export-dialog.js');
 const { exportProject, detectCapabilities, renderFrames, renderStill } = await import('../src/engine/exporter.js');
+const { exportHybrid } = await import('../src/engine/hybrid-exporter.js');
+const { isNativeFfmpegAvailable, detectFfmpegCapabilities, exportWithFfmpeg } = await import('../src/engine/ffmpeg-exporter.js');
 
 function ctxWith(project) {
   return { store: { project, time: 0 }, library: { backend: { kind: 'opfs' } }, account: { user: null } };
@@ -474,6 +494,235 @@ describe('GIF progress previews', () => {
       setPref('exportSettings', null);
       vi.restoreAllMocks();
       vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('preset-first export UX and Advanced controls', () => {
+  it('opens with Best & Fastest selected by default at native timeline resolution and FPS', async () => {
+    const p = createProject({ name: 'Native' });
+    p.settings.width = 1280;
+    p.settings.height = 720;
+    p.settings.fps = 60;
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 2 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1280, height: 720 };
+    const d = openExportDialog(ctxWith(p));
+    try {
+      await flush();
+      const presetBtns = [...d.el.querySelectorAll('.export-preset')];
+      expect(presetBtns.map((b) => b.dataset.preset)).toEqual([
+        'best_fastest',
+        'high_quality_4k',
+        'small_web',
+        'pro_master',
+      ]);
+      const active = presetBtns.find((b) => b.getAttribute('aria-pressed') === 'true');
+      expect(active?.dataset.preset).toBe('best_fastest');
+
+      const resSelect = [...d.el.querySelectorAll('select')].find((s) => [...s.options].some((o) => o.textContent === '720p'));
+      const fpsSelect = [...d.el.querySelectorAll('select')].find((s) => [...s.options].some((o) => o.textContent === '60 fps'));
+      expect(resSelect.value).toBe('720');
+      expect(fpsSelect.value).toBe('60');
+
+      const details = d.el.querySelector('details.export-advanced');
+      expect(details).toBeTruthy();
+      expect(details.open).toBe(false);
+
+      const exportBtn = [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export');
+      expect(exportBtn.disabled).toBe(false);
+    } finally {
+      d.close();
+    }
+  });
+
+  it('applies coherent settings for all 4 presets and supports Advanced overrides', async () => {
+    detectCapabilities.mockResolvedValue({
+      video: ['avc', 'hevc', 'vp9', 'av1', 'prores', 'prores_hq'],
+      audio: ['aac', 'opus', 'flac'],
+      audioFormats: ['wav', 'm4a', 'ogg', 'flac'],
+      tenBitCodecs: ['hevc', 'av1', 'prores', 'prores_hq'],
+    });
+    const p = createProject({ name: 'Presets' });
+    p.settings.width = 1920;
+    p.settings.height = 1080;
+    p.settings.fps = 30;
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 2 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+    const d = openExportDialog(ctxWith(p));
+    try {
+      await flush();
+      const selectByVal = (val) => [...d.el.querySelectorAll('select')].find((s) => [...s.options].some((o) => o.value === val));
+      const preset = (id) => d.el.querySelector(`.export-preset[data-preset="${id}"]`);
+
+      preset('high_quality_4k').click();
+      await flush();
+      expect(preset('high_quality_4k').getAttribute('aria-pressed')).toBe('true');
+      expect(selectByVal('2160').value).toBe('2160');
+      expect(selectByVal('hevc').value).toBe('hevc');
+      expect(selectByVal('crf').value).toBe('crf');
+
+      preset('small_web').click();
+      await flush();
+      expect(preset('small_web').getAttribute('aria-pressed')).toBe('true');
+      expect(selectByVal('mp4').value).toBe('mp4');
+      expect(selectByVal('avc').value).toBe('avc');
+      expect(selectByVal('small').value).toBe('small');
+
+      preset('pro_master').click();
+      await flush();
+      expect(preset('pro_master').getAttribute('aria-pressed')).toBe('true');
+      expect(selectByVal('mov').value).toBe('mov');
+      expect(selectByVal('prores').value).toBe('prores');
+      expect(selectByVal('10').value).toBe('10');
+
+      // Manual Advanced override clears the active preset highlight
+      const backendSel = selectByVal('ffmpeg_sw');
+      backendSel.value = 'ffmpeg_sw';
+      backendSel.dispatchEvent(new Event('change'));
+      expect([...d.el.querySelectorAll('.export-preset')].some((b) => b.getAttribute('aria-pressed') === 'true')).toBe(false);
+    } finally {
+      detectCapabilities.mockImplementation(async () => ({ video: ['avc', 'vp9'], audio: ['aac', 'opus'], audioFormats: ['wav', 'm4a', 'ogg'] }));
+      d.close();
+    }
+  });
+
+  it('wires exportHybrid with ctx.player and displays live speed (Nx + fps), ETA, and fallback encoder badge', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage() {} });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const player = { playing: true, pause: vi.fn(() => { player.playing = false; }) };
+    const p = createProject({ name: 'SpeedTest' });
+    p.settings.fps = 30;
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 4 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+
+    let resolveExport;
+    exportHybrid.mockImplementationOnce(async (_proj, _lib, _settings, opts) => {
+      opts.player?.pause?.();
+      opts.onFallback?.({ from: 'webcodecs', to: 'ffmpeg_hw', reason: 'Encoder init failed' });
+      opts.onProgress?.({ phase: 'video', done: 60, total: 120, fraction: 0.5, elapsed: 1.0, remaining: 1.0, fps: 60 });
+      return await new Promise((resolve) => { resolveExport = resolve; });
+    });
+
+    const ctx = { ...ctxWith(p), player };
+    const d = openExportDialog(ctx);
+    try {
+      await flush();
+      [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export').click();
+      await flush();
+
+      expect(player.pause).toHaveBeenCalled();
+      expect(exportHybrid).toHaveBeenCalledWith(
+        expect.anything(),
+        ctx.library,
+        expect.objectContaining({ codec: 'avc', format: 'mp4' }),
+        expect.objectContaining({ kind: 'video', player }),
+      );
+
+      // Live progress view: Nx + fps, ETA, and updated fallback badge
+      expect(d.el.textContent).toMatch(/2\.0x\s*\(60 fps\)/);
+      expect(d.el.textContent).toContain('00:01');
+      const badge = d.el.querySelector('.export-badge');
+      expect(badge?.textContent).toMatch(/FFmpeg Hardware/);
+
+      resolveExport({
+        kind: 'video',
+        blob: new Blob(['mp4']),
+        fileName: 'SpeedTest.mp4',
+        width: 1920,
+        height: 1080,
+        duration: 4 * US,
+        elapsed: 2.0,
+        fps: 60,
+        backend: 'ffmpeg_hw',
+        encoder: 'h264_nvenc',
+      });
+      await flush();
+
+      expect(d.el.querySelector('.dialog-title').textContent).toBe('Export complete');
+      const doneBadge = d.el.querySelector('.export-badge');
+      expect(doneBadge?.textContent).toMatch(/FFmpeg Hardware/);
+      expect(doneBadge?.textContent).toMatch(/h264_nvenc/);
+      expect(d.el.textContent).toMatch(/2\.0x\s*\(60 fps\)/);
+    } finally {
+      exportHybrid.mockReset();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('routes Desktop GIF export to exportWithFfmpeg with native save path', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage() {} });
+    setPref('exportSettings', { video: false, audio: false, gif: true });
+    isNativeFfmpegAvailable.mockReturnValue(true);
+    detectFfmpegCapabilities.mockResolvedValue({ video: ['avc', 'hevc', 'prores'], audio: ['aac'], audioFormats: ['wav', 'm4a'], hardware: [] });
+    const showSaveDialog = vi.fn(async () => ({ canceled: false, filePath: 'C:/exports/demo.gif' }));
+    window.sibcutDesktop = { isDesktop: true, ffmpegExport: { showSaveDialog } };
+    exportWithFfmpeg.mockResolvedValue({
+      kind: 'gif',
+      filePath: 'C:/exports/demo.gif',
+      fileName: 'demo.gif',
+      width: 480,
+      height: 270,
+      duration: 2 * US,
+      elapsed: 1.0,
+      fps: 24,
+      encoder: 'gif',
+    });
+
+    const p = createProject({ name: 'Demo' });
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 2 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+    const d = openExportDialog(ctxWith(p));
+    try {
+      await flush();
+      [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export').click();
+      await flush();
+      await flush();
+
+      expect(showSaveDialog).toHaveBeenCalledWith(expect.objectContaining({ kind: 'gif' }));
+      expect(exportWithFfmpeg).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        expect.objectContaining({ kind: 'gif', outputPath: 'C:/exports/demo.gif' }),
+      );
+      expect(d.el.querySelector('.dialog-title').textContent).toBe('Export complete');
+    } finally {
+      delete window.sibcutDesktop;
+      isNativeFfmpegAvailable.mockReturnValue(false);
+      detectFfmpegCapabilities.mockResolvedValue(null);
+      exportWithFfmpeg.mockReset();
+      setPref('exportSettings', null);
+      d.close();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('returns to settings when canceling an active video export', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage() {} });
+    const p = createProject({ name: 'CancelMe' });
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 2 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+
+    exportHybrid.mockImplementationOnce(async (_proj, _lib, _settings, { signal }) => {
+      await new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('Export canceled', 'AbortError')));
+      });
+    });
+
+    const d = openExportDialog(ctxWith(p));
+    try {
+      await flush();
+      [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export').click();
+      await flush();
+      expect(d.el.querySelector('.dialog-title').textContent).toBe('Exporting');
+      [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Cancel').click();
+      await flush();
+      expect(d.el.querySelector('.dialog-title').textContent).toBe('Export');
+      expect(d.el.querySelector('.export-presets')).toBeTruthy();
+    } finally {
+      exportHybrid.mockReset();
+      d.close();
+      vi.restoreAllMocks();
     }
   });
 });
