@@ -1179,7 +1179,44 @@
   display: none;
 }
 
-/* Video > Retouch: Face / Body / Makeup / Hair / Looks segments, icon over label. */
+/* Video > Retouch: Before/After compare bar + Face / Body / Makeup / Hair / Looks segments. */
+.retouch-compare-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+.retouch-compare-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 3px 8px;
+  font-size: 11px;
+  color: var(--text-2);
+  user-select: none;
+}
+.retouch-compare-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+.retouch-compare-btn.is-before,
+.retouch-compare-btn[aria-pressed='true'] {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.retouch-compare-key {
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg-2, rgba(255, 255, 255, 0.06));
+  color: var(--text-3, var(--text-2));
+}
 .insp-tabs.retouch-segs {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));

@@ -88,39 +88,181 @@ export function onFaceModelsReady(fn) {
   return () => offs.forEach((off) => off());
 }
 
-/** Landmarks per clip: the frame they were found on and the faces, steadied. */
+function waitSeeked(src) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, 600);
+    src.addEventListener(
+      'seeked',
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true }
+    );
+  });
+}
+
+async function ensureVideoSourceSynced(src, layer) {
+  if (!src || typeof src.seeking !== 'boolean') return;
+  if (src.seeking) await waitSeeked(src);
+  if (typeof src.currentTime === 'number') {
+    const targetSec = (layer.sourceTime || 0) / 1e6;
+    if (Math.abs(src.currentTime - targetSec) > 0.08) {
+      await waitSeeked(src);
+    }
+  }
+}
+
+/** Landmarks per clip: async worker detection with frameHistory and pending coalescing (mirrors MatteCache). */
 export class FaceCache {
-  constructor() {
+  constructor(onUpdate = null) {
     this.entries = new Map(); // clipId -> { frameKey, sec, W, H, tracks, faces, version, masks, makeup, plan... }
+    this.frameHistory = new Map(); // `${clipId}:${frameKey}` -> { frameKey, sec, W, H, tracks, faces }
+    this.pending = new Map(); // clipId -> { frameKey, promise, queued }
     this.input = null;
     this.ctx = null;
+    this.onUpdate = onUpdate;
   }
 
-  /** Faces (source pixels) on the frame of a layer, or null while the model loads. */
+  _applyEntry(clipId, frame) {
+    let e = this.entries.get(clipId);
+    if (!e) {
+      e = { version: 0, masks: null, masksFor: -1, makeup: null, makeupFor: -1, plan: null, planFor: '', planVersion: 0 };
+      this.entries.set(clipId, e);
+    }
+    Object.assign(e, {
+      frameKey: frame.frameKey,
+      sec: frame.sec,
+      W: frame.W,
+      H: frame.H,
+      tracks: frame.tracks,
+      faces: frame.faces,
+    });
+    e.version++;
+    return e;
+  }
+
+  _rememberFrame(clipId, frame) {
+    const k = `${clipId}:${frame.frameKey}`;
+    if (this.frameHistory.has(k)) this.frameHistory.delete(k);
+    this.frameHistory.set(k, {
+      frameKey: frame.frameKey,
+      sec: frame.sec,
+      W: frame.W,
+      H: frame.H,
+      tracks: frame.tracks,
+      faces: frame.faces,
+    });
+    if (this.frameHistory.size > 150) {
+      const oldest = this.frameHistory.keys().next().value;
+      this.frameHistory.delete(oldest);
+    }
+  }
+
+  async _process(layer, info, frameKey, sec) {
+    const clipId = layer.clip.id;
+    const cached = this.frameHistory.get(`${clipId}:${frameKey}`);
+    if (cached) {
+      this._applyEntry(clipId, cached);
+      this.onUpdate?.();
+      return;
+    }
+
+    const existing = this.pending.get(clipId);
+    if (existing) {
+      if (existing.frameKey === frameKey) return existing.promise;
+      existing.queued = { layer, info, frameKey, sec };
+      return existing.promise;
+    }
+
+    const state = { frameKey, promise: null, queued: null };
+    const run = async () => {
+      let cur = { layer, info, frameKey, sec };
+      while (cur) {
+        state.frameKey = cur.frameKey;
+        await ensureVideoSourceSynced(cur.info.source, cur.layer);
+        const W = cur.info.width || cur.layer.width || 1;
+        const H = cur.info.height || cur.layer.height || 1;
+        const found = await this._detect(cur.info.source, W, H);
+        if (found) {
+          const e = this.entries.get(clipId);
+          const near = e && e.W === W && e.H === H && Math.abs(e.sec - cur.sec) <= 0.25;
+          const tracks = trackFaces(near ? e.tracks : null, found, cur.sec, near ? Math.abs(cur.sec - e.sec) : 0);
+          const frame = {
+            frameKey: cur.frameKey,
+            sec: cur.sec,
+            W,
+            H,
+            tracks,
+            faces: tracks.map((t) => t.pts),
+          };
+          this._rememberFrame(clipId, frame);
+          this._applyEntry(clipId, frame);
+          this.onUpdate?.();
+        }
+        cur = state.queued;
+        state.queued = null;
+      }
+    };
+
+    state.promise = run();
+    this.pending.set(clipId, state);
+    try {
+      await state.promise;
+    } finally {
+      if (this.pending.get(clipId) === state) {
+        this.pending.delete(clipId);
+      }
+    }
+  }
+
+  /**
+   * Faces (source pixels) on the frame of a layer, or null while the model
+   * loads or detects asynchronously. Never blocks compositor.render().
+   */
   get(layer, info) {
     if (faceModelState() !== 'ready') {
       faceModelReady();
       return null;
     }
-    const { sec, key } = frameOf(layer, info);
-    let e = this.entries.get(layer.clip.id);
-    if (e && e.frameKey === key) return e;
-    const W = info.width || layer.width || 1;
-    const H = info.height || layer.height || 1;
-    const found = this._detect(info.source, W, H);
-    if (!found) return e || null;
-    const near = e && e.W === W && e.H === H && Math.abs(e.sec - sec) < 0.25;
-    const tracks = trackFaces(near ? e.tracks : null, found, sec, near ? Math.abs(sec - e.sec) : 0);
-    if (!e) {
-      e = { version: 0, masks: null, masksFor: -1, makeup: null, makeupFor: -1, plan: null, planFor: '', planVersion: 0 };
-      this.entries.set(layer.clip.id, e);
+    const src = info.source;
+    if (src && typeof src.seeking === 'boolean' && src.seeking) {
+      return this.entries.get(layer.clip.id) || null;
     }
-    Object.assign(e, { frameKey: key, sec, W, H, tracks, faces: tracks.map((t) => t.pts) });
-    e.version++;
-    return e;
+    const targetSec = (layer.sourceTime || 0) / 1e6;
+    if (src && typeof src.currentTime === 'number' && typeof src.seeking === 'boolean') {
+      if (Math.abs(src.currentTime - targetSec) > 0.08) {
+        return this.entries.get(layer.clip.id) || null;
+      }
+    }
+    const { sec, key: frameKey } = frameOf(layer, info);
+    const e = this.entries.get(layer.clip.id);
+    if (e && e.frameKey === frameKey) return e;
+    const cached = this.frameHistory.get(`${layer.clip.id}:${frameKey}`);
+    if (cached) {
+      return this._applyEntry(layer.clip.id, cached);
+    }
+    this._process(layer, info, frameKey, sec);
+    return e || null;
   }
 
-  _detect(src, W, H) {
+  /** Ensure face landmarks for a layer are detected and cached (for deterministic export). */
+  async ensure(layer, info) {
+    if (faceModelState() !== 'ready') {
+      await faceModelReady({ retry: true });
+    }
+    const src = info.source;
+    if (src && typeof src.seeking === 'boolean' && src.seeking) {
+      await new Promise((resolve) => src.addEventListener('seeked', resolve, { once: true }));
+    }
+    const { sec, key: frameKey } = frameOf(layer, info);
+    const e = this.entries.get(layer.clip.id);
+    if (e && e.frameKey === frameKey) return e;
+    await this._process(layer, info, frameKey, sec);
+    return this.entries.get(layer.clip.id) || null;
+  }
+
+  async _detect(src, W, H) {
     const k = Math.min(1, DETECT_SIDE / Math.max(W, H));
     const w = Math.max(16, Math.round(W * k));
     const h = Math.max(16, Math.round(H * k));
@@ -132,7 +274,7 @@ export class FaceCache {
     if (!drawUpright(this.ctx, src, w, h)) return null;
     let faces;
     try {
-      faces = detectFaces(this.input);
+      faces = await detectFaces(this.input);
     } catch (err) {
       console.error(err);
       return null;
@@ -178,6 +320,8 @@ export class FaceCache {
 
   dispose() {
     this.entries.clear();
+    this.frameHistory.clear();
+    this.pending.clear();
   }
 }
 
@@ -285,6 +429,30 @@ export function rawTexture(comp, unit, key, version, w, h, internal, format, typ
 
 const hexRgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
 
+/** Non-blocking face data lookup for live preview (returns cached entry or dispatches async detection). */
+export function getFaceData(comp, layer, info) {
+  comp._faceCache ||= new FaceCache(() => comp._redraw?.());
+  return comp._faceCache.get(layer, info);
+}
+
+/** Ensure face data for a layer is detected and cached before drawing (deterministic export). */
+export async function ensureFaceData(comp, layer, info) {
+  const media = layer?.kind === 'media' && layer.clip && info?.source;
+  if (!media) return null;
+  const shape = faceShapeAmounts(layer.faceShape);
+  const fixes = skinFixAmounts(layer.retouch);
+  const paint = makeupAmounts(layer.makeup);
+  const hair = hairColorOn(layer.hairColor);
+  if (!shape && !fixes && !paint && !hair) return null;
+  comp._faceCache ||= new FaceCache(() => comp._redraw?.());
+  const e = await comp._faceCache.ensure(layer, info);
+  if (e?.faces?.length && hair) {
+    comp._hairCache ||= new HairCache();
+    comp._hairCache.get(layer, info, e.faces, e.H);
+  }
+  return e;
+}
+
 /** Set the face shape, skin fix, makeup and hair color uniforms of the layer program. */
 export function bindFaceLayer(comp, p, layer, info) {
   const gl = comp.gl;
@@ -298,9 +466,8 @@ export function bindFaceLayer(comp, p, layer, info) {
   let makeupOn = 0;
   let hairOn = 0;
   if (shape || fixes || paint || hair) {
-    comp._faceCache ||= new FaceCache();
+    const e = getFaceData(comp, layer, info);
     const cache = comp._faceCache;
-    const e = cache.get(layer, info);
     if (e?.faces.length) {
       const id = layer.clip.id;
       comp._set(p, 'u_srcSize', e.W, e.H);

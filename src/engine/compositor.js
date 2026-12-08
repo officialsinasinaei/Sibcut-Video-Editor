@@ -17,6 +17,7 @@ import { effectPass, drawLayerWithEffects, freeClipFx } from './fx-render.js';
 import { withFilterLook } from '../model/filter-looks.js';
 import { betweenTexture } from './slow-motion.js';
 import { processSource } from './source-fx.js';
+import { processRetouch } from './retouch-pass.js';
 
 const FILTER_BY_ID = new Map(FILTERS.map((f) => [f.id, f]));
 const GRADE_KEYS = ['brightness', 'contrast', 'saturation', 'exposure', 'temperature', 'tint', 'highlights', 'shadows', 'fade', 'vignette', 'grain', 'sharpen', 'vibrance', 'whites', 'blacks', 'brilliance', 'clarity'];
@@ -72,6 +73,8 @@ export class Compositor {
     this.textures = new Map();
     this.frame = 0;
     this.lost = false;
+    this.bypassRetouch = false;
+    this.supportsFloatFbo = false;
     this.width = 0;
     this.height = 0;
     this.projW = 1920;
@@ -111,6 +114,9 @@ export class Compositor {
     this.blankCurves = this._floatTexture2D(new Float32Array([0, 0, 0, 0, 1, 1, 1, 1]), 2);
     this.blankLut = this._floatTexture3D(new Float32Array(8 * 4).fill(0), 2);
     this._bindLookups(this.blankCurves, this.blankLut);
+    this.supportsFloatFbo = Boolean(
+      gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'),
+    );
   }
 
   /** Upload with the 2D image unpack flags off (they are invalid for 3D and float arrays). */
@@ -237,7 +243,7 @@ export class Compositor {
     }
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, this.supportsFloatFbo ? gl.RGBA16F : gl.RGBA8, w, h);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -464,8 +470,11 @@ export class Compositor {
     if (!info || !info.source) return false;
     let entry = this._texture(info);
     if (!entry) return false;
+    const rawTex = entry.tex;
     // Object removal and enhance work on the source picture itself (source-fx.js).
     if (layer.removal || layer.enhance) entry = processSource(this, layer, info, entry, time);
+    // Skin retouch, blemish, face fixes, makeup, and hair run in source space before LAYER_FS.
+    if (!this.bypassRetouch) entry = processRetouch(this, layer, info, entry);
     const gl = this.gl;
     const p = this._use(this._program('layer', QUAD_VS, LAYER_FS));
     const box = this.layerBox(layer, info);
@@ -488,7 +497,7 @@ export class Compositor {
     }
     bindLayerMask(this, p, layer, box);
     const matchedTex = bindLayerMatte(this, p, layer, info);
-    if (matchedTex && !layer.removal && !layer.enhance) entry = matchedTex;
+    if (matchedTex && !layer.removal && !layer.enhance && entry.tex === rawTex) entry = matchedTex;
     this._bindTex(0, entry.tex);
     this._seti(p, 'u_tex', 0);
     gl.bindVertexArray(this.vao);
@@ -522,11 +531,12 @@ export class Compositor {
   }
 
   /** Copy (blend) a texture over the bound target. */
-  _copy(tex, opacity = 1) {
+  _copy(tex, opacity = 1, dither = false) {
     const p = this._use(this._program('copy', FULL_VS, COPY_FS));
     this._bindTex(0, tex);
     this._seti(p, 'u_tex', 0);
     this._set(p, 'u_opacity', opacity);
+    this._seti(p, 'u_dither', dither ? 1 : 0);
     this._fullPass(p);
   }
 
@@ -677,7 +687,7 @@ export class Compositor {
     // Present.
     this._into(null);
     gl.disable(gl.BLEND);
-    this._copy(acc.tex);
+    this._copy(acc.tex, 1, !this.supportsFloatFbo);
     this._gcTextures();
     return true;
   }
@@ -708,6 +718,7 @@ export class Compositor {
     this._matteCache?.dispose();
     this._removalRaster?.dispose();
     this.srcFxCache = null;
+    this.retouchCache = null;
     this._faceCache?.dispose();
     this._hairCache?.dispose();
     this._poseCache?.dispose();

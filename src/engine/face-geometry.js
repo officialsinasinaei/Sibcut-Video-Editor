@@ -109,48 +109,129 @@ export function matchNearest(prev, next, center, reach) {
  */
 export const matchFaces = (prev, next) => matchNearest(prev, next, faceCenter, (f) => faceWidth(f) * 0.5);
 
+/** Per-region One-Euro Filter parameters (minCutoff Hz, beta speed gain, dCutoff Hz). */
+export const CONTOUR_FILTER = Object.freeze({ minCutoff: 0.8, beta: 6.0, dCutoff: 1.0 });
+export const EXPRESSIVE_FILTER = Object.freeze({ minCutoff: 1.5, beta: 14.0, dCutoff: 1.0 });
+
+/** Cut/seek threshold (seconds): jumps larger than this reset temporal filter state. */
+export const FACE_CUT_DT = 0.25;
+
+/** How long (seconds) a lost face coasts using damped rigid face-center velocity. */
+export const FACE_COAST = 0.15;
+
+/** How long (seconds) a face the model briefly lost is kept before dropping. */
+export const FACE_HOLD = 0.3;
+
+const EXPRESSIVE_LANDMARKS = (() => {
+  const flags = new Uint8Array(478);
+  const groups = [
+    LM.eyeA, LM.eyeB, LM.lowerLidA, LM.lowerLidB,
+    LM.browA, LM.browB, LM.lipsOuter, LM.lipsInner,
+  ];
+  for (const g of groups) {
+    for (const id of g) flags[id] = 1;
+  }
+  for (const id of [LM.irisA, LM.irisB, LM.mouthA, LM.mouthB, LM.lowerLip]) flags[id] = 1;
+  return flags;
+})();
+
+const oneEuroAlpha = (dt, cutoff) => {
+  const tau = 1 / (2 * Math.PI * Math.max(1e-4, cutoff));
+  return 1 / (1 + tau / dt);
+};
+
 /**
- * Points of the new frame, steadied against the last one. Every point
- * moves part of the way to where the model now puts it; the step grows with
- * how fast the points as a whole move (in sizes per second, size being the
- * width of the face or body), so a turning head is followed at once while
- * the model's frame-to-frame jitter on a still subject is averaged away. A
- * jump (no previous points, a different point count, or no time between)
- * takes the new points as they are.
+ * Points of the new frame, steadied against the last one using a One-Euro Filter.
+ * Velocity is normalized by `size` (face or body width) for resolution-independent
+ * behavior. A cut/seek (|dt| > 0.25s), non-positive dt, or mismatched point count
+ * resets the filter and returns the new points as they are.
  */
-export function smoothPoints(prev, next, dt, size, { minHz = 1.2, gain = 9, still = 0.1 } = {}) {
-  if (!prev || prev.length !== next.length || !(dt > 0) || dt > 0.25) return Float32Array.from(next);
-  const n = next.length / 2;
-  let moved = 0;
-  for (let i = 0; i < next.length; i += 2) moved += Math.hypot(next[i] - prev[i], next[i + 1] - prev[i + 1]);
-  // The model's own jitter reads as a little motion; below `still` the subject counts as still.
-  const speed = Math.max(0, moved / n / (size || 1) / dt - still);
-  const hz = minHz + gain * speed;
-  const tau = 1 / (2 * Math.PI * hz);
-  const k = 1 / (1 + tau / dt);
+export function smoothPoints(
+  prev,
+  next,
+  dt,
+  size,
+  { minCutoff = CONTOUR_FILTER.minCutoff, beta = CONTOUR_FILTER.beta, dCutoff = 1.0, perPoint = false, dxPrev = null, dxOut = null } = {}
+) {
+  if (!prev || prev.length !== next.length || !(dt > 0) || Math.abs(dt) > FACE_CUT_DT) {
+    if (dxOut) dxOut.fill(0);
+    return Float32Array.from(next);
+  }
+  const normSize = size || 1;
+  const alphaD = oneEuroAlpha(dt, dCutoff);
   const out = new Float32Array(next.length);
-  for (let i = 0; i < next.length; i++) out[i] = prev[i] + (next[i] - prev[i]) * k;
+  for (let i = 0; i < next.length; i++) {
+    const rawDx = (next[i] - prev[i]) / dt;
+    const prevD = dxPrev ? dxPrev[i] : rawDx;
+    const edx = prevD + alphaD * (rawDx - prevD);
+    if (dxOut) dxOut[i] = edx;
+    let mc = minCutoff;
+    let b = beta;
+    if (perPoint) {
+      const reg = EXPRESSIVE_LANDMARKS[i >> 1] ? EXPRESSIVE_FILTER : CONTOUR_FILTER;
+      mc = reg.minCutoff;
+      b = reg.beta;
+    }
+    const cutoff = mc + b * (Math.abs(edx) / normSize);
+    const alpha = oneEuroAlpha(dt, cutoff);
+    out[i] = prev[i] + alpha * (next[i] - prev[i]);
+  }
   return out;
 }
 
-/** Face landmarks of the new frame, steadied against the last one (see smoothPoints). */
-export const smoothLandmarks = (prev, next, dt, opts) => smoothPoints(prev, next, dt, faceWidth(next), opts);
-
-/** How long (seconds) a face the model briefly lost is kept in place. */
-export const FACE_HOLD = 0.3;
+/**
+ * Face landmarks of the new frame, steadied against the last one with a
+ * per-region One-Euro Filter (low minCutoff for oval/jaw/cheeks, higher beta
+ * for eyes/lips/brows).
+ */
+export const smoothLandmarks = (prev, next, dt, opts = {}) =>
+  smoothPoints(prev, next, dt, faceWidth(next), { perPoint: opts.minCutoff == null && opts.beta == null, ...opts });
 
 /**
  * Faces to draw this frame from the faces of the last one (tracks: { pts,
- * seen }) and what the model found now. Matched faces are steadied, new
- * faces start fresh, and a face missing for less than FACE_HOLD stays where
- * it was so a single missed detection does not make the warp pop.
+ * dx, vel, seen }) and what the model found now. Matched faces use the
+ * per-region One-Euro Filter; cuts/seeks (|dt| > 0.25s) reset tracks; and a
+ * briefly missed face coasts on damped rigid face-center velocity up to 0.15s
+ * before holding until FACE_HOLD.
  */
 export function trackFaces(tracks, detected, sec, dt) {
-  const prev = tracks || [];
+  const isJump = Math.abs(dt) > FACE_CUT_DT;
+  const prev = isJump ? [] : tracks || [];
   const match = matchFaces(prev.map((t) => t.pts), detected);
-  const out = detected.map((pts, i) => ({ pts: match[i] >= 0 ? smoothLandmarks(prev[match[i]].pts, pts, dt) : Float32Array.from(pts), seen: sec }));
+  const out = detected.map((pts, i) => {
+    const j = match[i];
+    if (j < 0 || !(dt > 0)) {
+      return { pts: Float32Array.from(pts), dx: new Float32Array(pts.length), vel: [0, 0], seen: sec };
+    }
+    const prevTrack = prev[j];
+    const dxOut = new Float32Array(pts.length);
+    const smoothed = smoothLandmarks(prevTrack.pts, pts, dt, { dxPrev: prevTrack.dx, dxOut });
+    const c0 = faceCenter(prevTrack.pts);
+    const c1 = faceCenter(smoothed);
+    const rvx = (c1[0] - c0[0]) / dt;
+    const rvy = (c1[1] - c0[1]) / dt;
+    const vel = prevTrack.vel
+      ? [prevTrack.vel[0] * 0.5 + rvx * 0.5, prevTrack.vel[1] * 0.5 + rvy * 0.5]
+      : [rvx, rvy];
+    return { pts: smoothed, dx: dxOut, vel, seen: sec };
+  });
   prev.forEach((t, j) => {
-    if (!match.includes(j) && Math.abs(sec - t.seen) < FACE_HOLD) out.push(t);
+    if (match.includes(j)) return;
+    const missed = Math.abs(sec - t.seen);
+    if (missed >= FACE_HOLD) return;
+    if (missed <= FACE_COAST && dt > 0 && t.vel && (t.vel[0] !== 0 || t.vel[1] !== 0)) {
+      const damp = Math.max(0, 1 - missed / FACE_COAST);
+      const sx = t.vel[0] * dt * damp;
+      const sy = t.vel[1] * dt * damp;
+      const coasted = new Float32Array(t.pts.length);
+      for (let k = 0; k < t.pts.length; k += 2) {
+        coasted[k] = t.pts[k] + sx;
+        coasted[k + 1] = t.pts[k + 1] + sy;
+      }
+      out.push({ ...t, pts: coasted, vel: [t.vel[0] * damp, t.vel[1] * damp] });
+    } else {
+      out.push(t);
+    }
   });
   return out;
 }
@@ -570,5 +651,5 @@ export function spotStrength(v, w, h, x, y, r, { lo = 0.012, hi = 0.045, phase =
   return smoothstep(lo, hi, mn - c);
 }
 
-/** Search radius (source pixels) of the spot test for faces of width fw. */
-export const spotRadius = (fw) => clamp(fw * 0.012, 1.5, 10);
+/** Search radius (source pixels) of the spot test for faces of width fw (scales proportionally for 4K parity). */
+export const spotRadius = (fw) => clamp(fw * 0.012, 1.5, Math.max(1.5, fw * 0.03));

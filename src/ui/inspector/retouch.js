@@ -520,6 +520,125 @@ const SEGMENTS = [
 /** The segment shown, kept across selections like the sub-tabs. */
 let shown = 'face';
 
+/** Instant Before / After retouch comparison bar (hold-to-peek or click / '\\' to toggle). */
+const HOLD_MS = 220;
+
+function compareBar(view, root) {
+  const player = view.ctx?.player;
+  const label = h('span.retouch-compare-label', 'Before / After');
+  const kbd = h('kbd.retouch-compare-key', '\\');
+  const btn = h('button.btn.small.ghost.retouch-compare-btn', {
+    type: 'button',
+    'aria-pressed': 'false',
+    'aria-label': 'Compare before and after retouch (\\)',
+    'data-tip': 'Hold to peek original, or click / press \\ to toggle Before / After',
+  }, icon('eye', 14), label, kbd);
+
+  const sync = () => {
+    const on = Boolean(player?.bypassRetouch);
+    btn.disabled = !player;
+    btn.setAttribute('aria-pressed', String(on));
+    btn.classList.toggle('is-before', on);
+    label.textContent = on ? 'Before' : 'Before / After';
+  };
+
+  const setBypass = (on) => {
+    if (!player) return;
+    player.bypassRetouch = on;
+    sync();
+  };
+
+  let downAt = 0;
+  let wasBypass = false;
+  let pointerActive = false;
+  let skipNextClick = false;
+
+  btn.addEventListener('pointerdown', (e) => {
+    if (!player || e.button !== 0) return;
+    pointerActive = true;
+    downAt = performance.now();
+    wasBypass = Boolean(player.bypassRetouch);
+    if (!wasBypass) setBypass(true);
+    btn.setPointerCapture?.(e.pointerId);
+  });
+
+  const finishPointer = () => {
+    if (!pointerActive) return;
+    pointerActive = false;
+    skipNextClick = true;
+    const held = performance.now() - downAt >= HOLD_MS;
+    const next = held ? false : !wasBypass;
+    setBypass(next);
+    announce(next ? 'Showing before retouch' : 'Showing after retouch');
+  };
+
+  btn.addEventListener('pointerup', finishPointer);
+  btn.addEventListener('pointercancel', () => {
+    if (!pointerActive) return;
+    pointerActive = false;
+    skipNextClick = true;
+    setBypass(wasBypass);
+  });
+
+  btn.addEventListener('click', () => {
+    if (skipNextClick) {
+      skipNextClick = false;
+      return;
+    }
+    if (!player) return;
+    const next = !player.bypassRetouch;
+    setBypass(next);
+    announce(next ? 'Showing before retouch' : 'Showing after retouch');
+  });
+
+  const isTyping = (t) => t?.matches?.('input:not([type=range]):not([type=checkbox]):not([type=color]), textarea, select, [contenteditable="true"]');
+  let keyDownAt = 0;
+  let keyWasBypass = false;
+  let keyActive = false;
+
+  const onKeyDown = (e) => {
+    if (!root.isConnected) {
+      cleanup();
+      return;
+    }
+    if (!player || e.repeat || e.key !== '\\' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    if (document.querySelector('dialog[open]') || isTyping(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    keyActive = true;
+    keyDownAt = performance.now();
+    keyWasBypass = Boolean(player.bypassRetouch);
+    if (!keyWasBypass) setBypass(true);
+  };
+
+  const onKeyUp = (e) => {
+    if (!root.isConnected) {
+      cleanup();
+      return;
+    }
+    if (!keyActive || e.key !== '\\') return;
+    keyActive = false;
+    const held = performance.now() - keyDownAt >= HOLD_MS;
+    const next = held ? false : !keyWasBypass;
+    setBypass(next);
+    announce(next ? 'Showing before retouch' : 'Showing after retouch');
+  };
+
+  const offPlayer = player?.on?.('retouchCompare', sync);
+  document.addEventListener('keydown', onKeyDown);
+  document.addEventListener('keyup', onKeyUp);
+
+  function cleanup() {
+    document.removeEventListener('keydown', onKeyDown);
+    document.removeEventListener('keyup', onKeyUp);
+    offPlayer?.();
+    if (player?.bypassRetouch) player.bypassRetouch = false;
+  }
+
+  sync();
+  return { el: h('div.retouch-compare-bar', btn), sync, cleanup };
+}
+
 export function retouchTab(view) {
   const segs = tabSet({
     label: 'Retouch',
@@ -549,12 +668,17 @@ export function retouchTab(view) {
       dots[i].sr.textContent = on ? ' (in use)' : '';
     });
   };
+  const root = h('div.retouch-tab', segs.list, segs.panel);
+  const compare = compareBar(view, root);
+  root.prepend(compare.el);
   const show = (id) => {
     view.resetScope();
     view.bind(mark);
+    view.bind(compare.sync);
     segs.panel.replaceChildren(...SEGMENTS.find((s) => s.id === id).make(view));
     mark();
+    compare.sync();
   };
   show(segs.current);
-  return h('div.retouch-tab', segs.list, segs.panel);
+  return root;
 }

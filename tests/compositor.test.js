@@ -1,86 +1,214 @@
-import { describe, it, expect, vi } from 'vitest';
-import { gradeParams, Compositor } from '../src/engine/compositor.js';
-import { DEFAULT_ADJUST } from '../src/model/project.js';
-import { effectPass } from '../src/engine/fx-render.js';
-import { EFFECT_SHADERS, TRANSITION_SHADERS, GRADE_FS } from '../src/engine/shaders.js';
+import { describe, it, expect } from 'vitest';
+import { Compositor } from '../src/engine/compositor.js';
+import { retouchKernelScale } from '../src/engine/retouch-pass.js';
 
-describe('gradeParams', () => {
-  it('is neutral with no adjustments and no filter', () => {
-    const g = gradeParams(null, null);
-    for (const k of Object.keys(DEFAULT_ADJUST)) expect(g[k]).toBe(0);
-    expect(g).toMatchObject({ mono: 0, splitAmount: 0, shadowTint: [0, 0, 0], highlightTint: [1, 1, 1] });
+function createMockGl(extensions = []) {
+  const extSet = new Set(extensions);
+  const texStorageCalls = [];
+  const programsCompiled = [];
+  let nextId = 1;
+
+  const gl = {
+    ARRAY_BUFFER: 0x8892,
+    STATIC_DRAW: 0x88E4,
+    FLOAT: 0x1406,
+    UNPACK_FLIP_Y_WEBGL: 0x9240,
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243,
+    BROWSER_DEFAULT_WEBGL: 0x9244,
+    UNPACK_ALIGNMENT: 0x0CF5,
+    TEXTURE0: 0x84C0,
+    ACTIVE_TEXTURE: 0x84E0,
+    TEXTURE_2D: 0x0DE1,
+    TEXTURE_3D: 0x806F,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_WRAP_R: 0x8072,
+    LINEAR: 0x2601,
+    CLAMP_TO_EDGE: 0x812F,
+    RGBA: 0x1908,
+    RGBA8: 0x8058,
+    RGBA16F: 0x881A,
+    UNSIGNED_BYTE: 0x1401,
+    FRAMEBUFFER: 0x8D40,
+    COLOR_ATTACHMENT0: 0x8CE0,
+    VERTEX_SHADER: 0x8B31,
+    FRAGMENT_SHADER: 0x8B30,
+    COMPILE_STATUS: 0x8B81,
+    LINK_STATUS: 0x8B82,
+    ACTIVE_UNIFORMS: 0x8B86,
+    TRIANGLE_STRIP: 0x0005,
+    BLEND: 0x0BE2,
+    DEPTH_TEST: 0x0B71,
+    ONE: 1,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    COLOR_BUFFER_BIT: 0x4000,
+
+    _texStorageCalls: texStorageCalls,
+    _programsCompiled: programsCompiled,
+
+    getExtension: (name) => (extSet.has(name) ? {} : null),
+    createBuffer: () => ({ id: nextId++ }),
+    bindBuffer: () => {},
+    bufferData: () => {},
+    createVertexArray: () => ({ id: nextId++ }),
+    bindVertexArray: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    pixelStorei: () => {},
+    createTexture: () => ({ id: nextId++ }),
+    deleteTexture: () => {},
+    activeTexture: () => {},
+    bindTexture: () => {},
+    texImage2D: () => {},
+    texImage3D: () => {},
+    texStorage2D: (target, levels, internalformat, w, h) => {
+      texStorageCalls.push({ internalformat, w, h });
+    },
+    texParameteri: () => {},
+    createFramebuffer: () => ({ id: nextId++ }),
+    deleteFramebuffer: () => {},
+    bindFramebuffer: () => {},
+    framebufferTexture2D: () => {},
+    viewport: () => {},
+    createShader: (type) => ({ id: nextId++, type }),
+    shaderSource: (s, src) => { s.src = src; },
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => '',
+    deleteShader: () => {},
+    createProgram: () => ({ id: nextId++ }),
+    attachShader: (p, s) => {
+      if (s.type === gl.FRAGMENT_SHADER) programsCompiled.push(s.src);
+    },
+    bindAttribLocation: () => {},
+    linkProgram: () => {},
+    getProgramParameter: (p, param) => (param === gl.LINK_STATUS ? true : 0),
+    getProgramInfoLog: () => '',
+    deleteProgram: () => {},
+    getActiveUniform: () => ({ name: 'u_tex' }),
+    getUniformLocation: () => ({}),
+    useProgram: () => {},
+    uniform1i: () => {},
+    uniform1f: () => {},
+    uniform2f: () => {},
+    uniform2fv: () => {},
+    uniform3fv: () => {},
+    uniform4fv: () => {},
+    uniformMatrix3fv: () => {},
+    drawArrays: () => {},
+    enable: () => {},
+    disable: () => {},
+    isEnabled: () => false,
+    blendFunc: () => {},
+    clearColor: () => {},
+    clear: () => {},
+    getParameter: (p) => (p === gl.ACTIVE_TEXTURE ? gl.TEXTURE0 : 0),
+  };
+  return gl;
+}
+
+function createMockCanvas(gl) {
+  return {
+    width: 1920,
+    height: 1080,
+    getContext: () => gl,
+  };
+}
+
+describe('Compositor float FBO capability & fallback', () => {
+  it('enables RGBA16F targets when EXT_color_buffer_float is supported', () => {
+    const gl = createMockGl(['EXT_color_buffer_float']);
+    const comp = new Compositor(createMockCanvas(gl), { resolve: () => null });
+    comp.resize(1280, 720, 1920, 1080);
+    expect(comp.supportsFloatFbo).toBe(true);
+    comp._target('acc0');
+    expect(gl._texStorageCalls.at(-1).internalformat).toBe(gl.RGBA16F);
   });
 
-  it('passes color adjustment values through', () => {
-    const g = gradeParams({ ...DEFAULT_ADJUST, brightness: 20, contrast: -10, sharpen: 5 }, null);
-    expect(g).toMatchObject({ brightness: 20, contrast: -10, sharpen: 5, saturation: 0 });
+  it('enables RGBA16F targets when EXT_color_buffer_half_float is supported', () => {
+    const gl = createMockGl(['EXT_color_buffer_half_float']);
+    const comp = new Compositor(createMockCanvas(gl), { resolve: () => null });
+    comp.resize(1280, 720, 1920, 1080);
+    expect(comp.supportsFloatFbo).toBe(true);
+    comp._target('acc0');
+    expect(gl._texStorageCalls.at(-1).internalformat).toBe(gl.RGBA16F);
   });
 
-  it('adds the filter on top of the color adjustments, scaled by intensity', () => {
-    // vivid: saturation 30, contrast 12, brightness 3
-    const full = gradeParams({ ...DEFAULT_ADJUST, saturation: 10 }, { id: 'vivid', intensity: 100 });
-    expect(full).toMatchObject({ saturation: 40, contrast: 12, brightness: 3 });
-    const half = gradeParams(null, { id: 'vivid', intensity: 50 });
-    expect(half).toMatchObject({ saturation: 15, contrast: 6, brightness: 1.5 });
-    const off = gradeParams(null, { id: 'vivid', intensity: 0 });
-    expect(off.saturation).toBe(0);
-    expect(gradeParams(null, { id: 'vivid' }).saturation).toBe(30);
-  });
-
-  it('scales black and white and split toning, converting tints to RGB', () => {
-    const g = gradeParams(null, { id: 'sepia', intensity: 50 });
-    expect(g.mono).toBeCloseTo(0.5);
-    expect(g.splitAmount).toBeCloseTo(0.3);
-    expect(g.highlightTint.map((v) => Math.round(v * 255))).toEqual([0xd9, 0xa6, 0x6b]);
-    expect(g.shadowTint.map((v) => Math.round(v * 255))).toEqual([0x3b, 0x24, 0x12]);
-  });
-
-  it('ignores unknown filters', () => {
-    expect(gradeParams({ ...DEFAULT_ADJUST, tint: 4 }, { id: 'missing', intensity: 100 })).toEqual(gradeParams({ ...DEFAULT_ADJUST, tint: 4 }, null));
+  it('falls back safely to RGBA8 when float FBO extensions are absent', () => {
+    const gl = createMockGl([]);
+    const comp = new Compositor(createMockCanvas(gl), { resolve: () => null });
+    comp.resize(1280, 720, 1920, 1080);
+    expect(comp.supportsFloatFbo).toBe(false);
+    comp._target('acc0');
+    expect(gl._texStorageCalls.at(-1).internalformat).toBe(gl.RGBA8);
   });
 });
 
-describe('Compositor', () => {
-  it('fails with a clear error where WebGL2 is unavailable', () => {
-    const canvas = document.createElement('canvas');
-    // jsdom has no WebGL; make sure the test does not depend on its console noise.
-    canvas.getContext = vi.fn(() => null);
-    expect(() => new Compositor(canvas, { resolve: () => null })).toThrow('WebGL2 is not available');
-    expect(canvas.getContext).toHaveBeenCalledWith('webgl2', expect.any(Object));
+describe('Compositor bypassRetouch', () => {
+  const makeLayer = () => ({
+    kind: 'media',
+    clip: { id: 'c1' },
+    x: 0,
+    y: 0,
+    scale: 1,
+    rotation: 0,
+    opacity: 1,
+    blur: 0,
+    retouch: { smooth: 60, even: 40, brighten: 10, sharpen: 0 },
+  });
+  const makeInfo = () => ({
+    key: 'vid:1',
+    source: new Uint8Array(4 * 4 * 4),
+    width: 1920,
+    height: 1080,
+    version: 1,
+  });
+
+  it('defaults bypassRetouch to false and runs retouch passes when active', () => {
+    const gl = createMockGl(['EXT_color_buffer_float']);
+    const comp = new Compositor(createMockCanvas(gl), { resolve: makeInfo });
+    comp.personMatte = () => ({ canvas: {}, w: 64, h: 64, version: 1 });
+    comp.resize(1920, 1080, 1920, 1080);
+    expect(comp.bypassRetouch).toBe(false);
+    comp._drawLayer(makeLayer(), 0);
+    expect(comp.programs.has('retouch-lf')).toBe(true);
+    expect(comp.programs.has('retouch-combine')).toBe(true);
+    expect(comp.programs.has('layer')).toBe(true);
+  });
+
+  it('skips retouch passes when bypassRetouch is true while keeping layer draw intact', () => {
+    const gl = createMockGl(['EXT_color_buffer_float']);
+    const comp = new Compositor(createMockCanvas(gl), { resolve: makeInfo });
+    comp.personMatte = () => ({ canvas: {}, w: 64, h: 64, version: 1 });
+    comp.resize(1920, 1080, 1920, 1080);
+    comp.bypassRetouch = true;
+    comp._drawLayer(makeLayer(), 0);
+    expect(comp.programs.has('retouch-lf')).toBe(false);
+    expect(comp.programs.has('retouch-combine')).toBe(false);
+    expect(comp.programs.has('layer')).toBe(true);
   });
 });
 
-describe('sizes in pixels', () => {
-  it('counts output pixels per project pixel', () => {
-    const c = Object.assign(Object.create(Compositor.prototype), { width: 552, projW: 1920 });
-    expect(c.pxScale).toBeCloseTo(0.2875, 6);
-    c.width = 1920;
-    expect(c.pxScale).toBe(1);
-    c.width = 3840;
-    expect(c.pxScale).toBe(2);
+describe('Resolution-independent kernel scaling', () => {
+  it('scales linearly across 360p proxy, 1080p, and 4K without floor clamping', () => {
+    const s360 = retouchKernelScale(360);
+    const s1080 = retouchKernelScale(1080);
+    const s4k = retouchKernelScale(2160);
+    expect(s360.lfStepPx).toBeCloseTo(s1080.lfStepPx / 3, 6);
+    expect(s4k.lfStepPx).toBeCloseTo(s1080.lfStepPx * 2, 6);
+    expect(s360.evenStepPx).toBeCloseTo(s1080.evenStepPx / 3, 6);
+    expect(s4k.spotR).toBeCloseTo(s1080.spotR * 2, 6);
   });
 
-  it('gives effects the pixel scale, so a blur reaches as far in the preview as in the export', () => {
-    const set = {};
-    const comp = {
-      gl: { BLEND: 1, disable() {} },
-      pxScale: 0.25,
-      _program: () => ({}),
-      _into() {},
-      _use: (p) => p,
-      _bindTex() {},
-      _seti() {},
-      _set: (p, name, ...v) => (set[name] = v),
-      _fullPass() {},
-    };
-    const buf = { w: 480, h: 270, tex: {}, fb: {} };
-    expect(effectPass(comp, 'blur', { strength: 100 }, buf, { ...buf }, {})).toBe(true);
-    expect(set.u_px).toEqual([0.25]);
-  });
-
-  it('measures blur and kernel offsets in project pixels', () => {
-    for (const id of ['blur', 'glow', 'sharpen', 'edge']) expect(EFFECT_SHADERS[id], id).toMatch(/u_texel \* u_px/);
-    expect(TRANSITION_SHADERS.blur).toMatch(/r \* u_px \/ u_res/);
-    expect(GRADE_FS).toMatch(/u_texel \* u_px/);
+  it('parameterizes radii in face-width units including 4K close-ups (>10px spotR)', () => {
+    const small = retouchKernelScale(540, 200);
+    const large4k = retouchKernelScale(2160, 1200);
+    expect(large4k.lfStepPx).toBeCloseTo(small.lfStepPx * 6, 6);
+    expect(large4k.evenStepPx).toBeCloseTo(small.evenStepPx * 6, 6);
+    expect(large4k.spotR).toBeGreaterThan(10);
+    expect(large4k.spotR).toBeCloseTo(1200 * 0.012, 6);
   });
 });

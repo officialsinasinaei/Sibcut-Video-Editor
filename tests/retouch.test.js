@@ -50,6 +50,7 @@ import { normalizeClip, makeClip, createProject } from '../src/model/project.js'
 import { usesCutout, ensureCutout } from '../src/engine/cutout.js';
 import { evaluate } from '../src/engine/scene.js';
 import { LAYER_FS } from '../src/engine/shaders.js';
+import { RETOUCH_COMBINE_FS, RETOUCH_FACE_FS } from '../src/engine/retouch-shaders.js';
 import { attributeGroupsFor, captureAttributes, applyAttributes } from '../src/ui/organize-actions.js';
 import { EditorStore } from '../src/model/store.js';
 import { createActions } from '../src/ui/actions.js';
@@ -81,7 +82,8 @@ describe('retouch model', () => {
     expect(usesCutout(p)).toBe(true);
     expect(evaluate(p, US / 2).find((l) => l.clip?.id === c.id).retouch).toEqual(c.retouch);
     expect(attributeGroupsFor(c).map((g) => g.id)).toContain('retouch');
-    expect(LAYER_FS).toMatch(/if \(u_retouchOn == 1\) c\.rgb = retouch\(uv, c\.rgb\)/);
+    expect(RETOUCH_COMBINE_FS).toMatch(/uniform vec4 u_retouch;/);
+    expect(RETOUCH_COMBINE_FS).toMatch(/poreRetention/);
   });
 
   it('keeps skin fixes only when set, with a lip color once lips are tinted', () => {
@@ -148,8 +150,8 @@ describe('retouch model', () => {
     expect(d.hairColor).toEqual(c.hairColor);
     expect(LAYER_FS).toMatch(/vec2 uv = warped\(v_uv\);/);
     expect(LAYER_FS).toMatch(/return u_warpFaces > 0 \? warpUv\(uv\) : uv;/);
-    expect(LAYER_FS).toMatch(/if \(u_faceFixOn == 1\) c\.rgb = faceFix\(uv, c\.rgb\)/);
-    expect(LAYER_FS).toMatch(/if \(u_hairOn == 1\) c\.rgb = hairRecolor\(uv, c\.rgb\)/);
+    expect(RETOUCH_FACE_FS).toMatch(/if \(u_faceFixOn == 1\) c = faceFix\(v_uv, c\);/);
+    expect(RETOUCH_FACE_FS).toMatch(/if \(u_hairOn == 1\) c = hairRecolor\(v_uv, c\);/);
   });
 });
 
@@ -204,7 +206,7 @@ describe('body shape and makeup model', () => {
     expect(d.bodyShape).toEqual(c.bodyShape);
     expect(d.makeup).toEqual(c.makeup);
     expect(LAYER_FS).toMatch(/if \(u_bodyOn == 1\) uv = pxUv\(bodyWarpPx\(srcPx\(uv\)\)\);/);
-    expect(LAYER_FS).toMatch(/if \(u_makeupOn == 1\) c\.rgb = makeup\(uv, c\.rgb\);/);
+    expect(RETOUCH_FACE_FS).toMatch(/if \(u_makeupOn == 1\) c = makeup\(v_uv, c\);/);
   });
 });
 
@@ -417,5 +419,86 @@ describe('retouch panel', () => {
     [...confirm.querySelectorAll('button')].find((b) => b.textContent === 'Delete').click();
     await vi.waitFor(() => expect(userLooks()).toEqual([]));
     await vi.waitFor(() => expect(env.el.querySelector('.look-apply')).toBeNull());
+  });
+});
+
+describe('retouch backward compatibility & Before/After compare', () => {
+  it('preserves backward-compatible normalizeRetouch and EditorStore undo/redo', () => {
+    const legacy = normalizeRetouch({ smooth: 45, even: 15, brighten: 5, sharpen: 10, blemishes: 25, lips: 30, lipColor: '#B8434E', unknownFutureField: 99 });
+    expect(legacy).toEqual({ smooth: 45, even: 15, brighten: 5, sharpen: 10, blemishes: 25, lips: 30, lipColor: '#b8434e' });
+    expect(normalizeRetouch(undefined)).toEqual({ smooth: 0, even: 0, brighten: 0, sharpen: 0 });
+    expect(normalizeRetouch(null)).toEqual({ smooth: 0, even: 0, brighten: 0, sharpen: 0 });
+
+    const p = createProject();
+    p.assets.a = { id: 'a', kind: 'image', name: 'p.jpg', duration: 0, width: 800, height: 1000, fps: 0, hasVideo: false, hasAudio: false };
+    const c = makeClip('image', { assetId: 'a', duration: 2 * US });
+    c.retouch = normalizeRetouch({ smooth: 40, blemishes: 20 });
+    T.mainTrack(p).clips.push(c);
+
+    const store = new EditorStore(p);
+    store.update('Edit retouch', (proj) => {
+      T.findClip(proj, c.id).clip.retouch = normalizeRetouch({ ...T.findClip(proj, c.id).clip.retouch, smooth: 80 });
+    });
+    expect(T.findClip(store.project, c.id).clip.retouch.smooth).toBe(80);
+    store.undo();
+    expect(T.findClip(store.project, c.id).clip.retouch.smooth).toBe(40);
+    store.redo();
+    expect(T.findClip(store.project, c.id).clip.retouch.smooth).toBe(80);
+  });
+
+  it('toggles Before/After compare via button and \\ shortcut without dirtying store or showOriginal', () => {
+    const p = createProject();
+    p.assets.a = { id: 'a', kind: 'image', name: 'p.jpg', duration: 0, width: 800, height: 1000, fps: 0, hasVideo: false, hasAudio: false };
+    const c = makeClip('image', { assetId: 'a', duration: 2 * US });
+    c.retouch = normalizeRetouch({ smooth: 50 });
+    T.mainTrack(p).clips.push(c);
+    const store = new EditorStore(p);
+    const listeners = new Set();
+    const player = {
+      _bypass: false,
+      showOriginal: false,
+      get bypassRetouch() { return this._bypass; },
+      set bypassRetouch(v) {
+        this._bypass = Boolean(v);
+        listeners.forEach((fn) => fn({ bypass: this._bypass }));
+      },
+      on(ev, fn) {
+        if (ev === 'retouchCompare') listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    };
+    const ctx = { store, player };
+    ctx.actions = createActions(ctx);
+    const insp = createInspector(ctx);
+    document.body.append(insp.el);
+    store.select(c.id);
+    insp.showVideoSub('retouch');
+
+    const btn = insp.el.querySelector('.retouch-compare-btn');
+    expect(btn).toBeTruthy();
+    expect(btn.disabled).toBe(false);
+    expect(btn.getAttribute('aria-pressed')).toBe('false');
+
+    // Click toggles Before / After without creating undo history.
+    btn.click();
+    expect(player.bypassRetouch).toBe(true);
+    expect(player.showOriginal).toBe(false);
+    expect(store.history.canUndo()).toBe(false);
+    expect(btn.getAttribute('aria-pressed')).toBe('true');
+
+    btn.click();
+    expect(player.bypassRetouch).toBe(false);
+    expect(btn.getAttribute('aria-pressed')).toBe('false');
+
+    // Backslash keyboard shortcut toggles Before / After when not typing.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '\\', bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent('keyup', { key: '\\', bubbles: true }));
+    expect(player.bypassRetouch).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '\\', bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent('keyup', { key: '\\', bubbles: true }));
+    expect(player.bypassRetouch).toBe(false);
+
+    insp.el.remove();
   });
 });

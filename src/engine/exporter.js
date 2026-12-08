@@ -19,6 +19,7 @@ import { projectDuration } from '../model/timeline.js';
 import { Compositor } from './compositor.js';
 import { ensureLuts } from './luts.js';
 import { ensureCutout, ensurePersonMatte } from './cutout.js';
+import { ensureFaceData } from './face-render.js';
 import { TextCache, fontString } from './text.js';
 import { expandProject } from './compound.js';
 import { evaluate, audibleClips } from './scene.js';
@@ -482,9 +483,12 @@ class FrameRenderer {
     const layers = evaluate(this.project, t);
     await this.media.prepare(layers);
     for (const l of layers) {
-      if (l.kind === 'media' && l.clip && (l.cutout || l.retouch || l.colorTarget)) {
+      if (l.kind === 'media' && l.clip) {
         const info = this.media.resolved.get(l.clip.id);
-        if (info) await ensurePersonMatte(this.compositor, l, info);
+        if (info) {
+          if (l.cutout || l.retouch || l.colorTarget) await ensurePersonMatte(this.compositor, l, info);
+          if (l.retouch || l.faceShape || l.makeup || l.hairColor) await ensureFaceData(this.compositor, l, info);
+        }
       }
     }
     if (!this.compositor.render(layers, { settings: this.project.settings, time: t / US })) throw new Error('WebGL context lost while rendering');

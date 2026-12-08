@@ -5,6 +5,7 @@
  */
 import { FX_LIB, TR_LIB, EXTRA_EFFECT_SHADERS, EXTRA_TRANSITION_SHADERS } from './effects-extra.js';
 import { BODY_EFFECT_SHADERS } from './body-effects.js';
+import { SKIN_W_GLSL, TPDF_DITHER_GLSL } from './retouch-shaders.js';
 
 export const QUAD_VS = `#version 300 es
 in vec2 a_pos;
@@ -191,38 +192,17 @@ uniform int u_cutOn;         // background removal keeps only the person
 uniform sampler2D u_matteTex;
 uniform int u_maskColor;     // 1: the clip's masks limit its color instead of cutting it
 uniform int u_colorTarget;   // color only on: 0 everything, 1 the person, 2 the background
-uniform int u_retouchOn;     // skin retouch (model/retouch.js)
-uniform vec4 u_retouch;      // smooth, even, brighten, sharpen (0..1)
 uniform vec2 u_matteTexel;
 uniform vec2 u_matteWin;
 uniform float u_fgDecontaminate;
 uniform int u_premultiplied;
-uniform vec2 u_srcSize;      // source size in pixels (face tools work in source pixels, y down)
+uniform vec2 u_srcSize;      // source size in pixels (warps work in source pixels, y down)
 uniform int u_warpFaces;     // face shape (engine/face-render.js): faces with warp handles, 0 = off
 uniform highp sampler2D u_warpTex; // handles, one column each: (center, move), shape matrix, (scale)
 uniform vec4 u_warpFace[3];  // per face: center, reach, first handle
 uniform vec3 u_warpEnd;      // per face: one past its last handle
-uniform int u_faceFixOn;     // skin fixes placed by face landmarks
-uniform sampler2D u_faceMask; // R spot-free skin, G under the eyes, B lips, A inside the mouth
-uniform vec4 u_faceMaskRect; // where the masks sit in source pixels
-uniform vec4 u_faceFix;      // blemishes, dark circles, teeth, lips (0..1)
-uniform vec3 u_lipColor;
-uniform float u_spotR;       // spot search radius in source pixels
-uniform int u_hairOn;        // hair color
-uniform sampler2D u_hairTex; // hair matte (R) of the square u_hairRect (source pixels), rows top first
-uniform vec4 u_hairRect;
-uniform vec2 u_hairTexel;
-uniform vec3 u_hairColor;
-uniform float u_hairAmount, u_hairLuma;
 uniform int u_bodyOn;        // body shape (engine/body-render.js)
 uniform highp sampler2D u_bodyTex; // offset field on a grid over the source (source px, RG float, rows top first)
-uniform int u_makeupOn;      // makeup placed by face landmarks
-uniform sampler2D u_makeupMask; // R blush, G eyeshadow, B eyeliner, A brows
-uniform sampler2D u_sculptMask; // R contour, G highlight
-uniform vec4 u_makeupRect;   // where the makeup masks sit in source pixels
-uniform vec4 u_makeup;       // blush, eyeshadow, eyeliner, brows (0..1)
-uniform vec2 u_sculpt;       // contour, highlight (0..1)
-uniform vec3 u_blushColor, u_shadowColor, u_linerColor, u_browColor, u_contourColor, u_glowColor;
 out vec4 outColor;
 ${COLOR_FN}
 vec4 tap(vec2 uv) {
@@ -233,15 +213,8 @@ vec4 tap(vec2 uv) {
 vec3 tapRgb(vec2 uv) { return tap(uv).rgb; }
 ${localLumaFn('tapRgb')}
 vec2 rgb2uv(vec3 c) { return vec2(-0.169 * c.r - 0.331 * c.g + 0.5 * c.b, 0.5 * c.r - 0.419 * c.g - 0.081 * c.b); }
-// Soft skin-tone membership from chroma (YCbCr), fading out in deep shadow.
-float skinW(vec3 c) {
-  float cb = 0.5 - 0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b;
-  float cr = 0.5 + 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b;
-  float y = dot(c, vec3(0.299, 0.587, 0.114));
-  return smoothstep(0.26, 0.31, cb) * (1.0 - smoothstep(0.49, 0.54, cb))
-       * smoothstep(0.515, 0.55, cr) * (1.0 - smoothstep(0.67, 0.71, cr))
-       * smoothstep(0.08, 0.2, y);
-}
+// Soft skin-tone membership from chroma (YCbCr), used by matteRefined.
+${SKIN_W_GLSL}
 // Masks are drawn on the picture, so they are sampled at the source uv (crop and flip included).
 float maskAlpha(vec2 uv) {
   if (u_maskOn == 0) return 1.0;
@@ -388,49 +361,6 @@ float colorRegion(vec2 uv, vec3 rgb, float mask) {
   }
   return r;
 }
-// Skin retouch in source space: an edge-preserving average of nearby skin
-// (smooth), a wide average of its color (even), a lift (brighten), and an
-// unsharp mask on everything that is not skin (sharpen).
-vec3 retouch(vec2 uv, vec3 c) {
-  float person = u_matteOn == 1 ? smoothstep(0.25, 0.6, texture(u_matteTex, uv).a) : u_matteOn == 2 ? 0.0 : 1.0;
-  float w0 = skinW(c) * person;
-  vec2 st = u_texel * (1.0 + 2.5 * u_retouch.x) * max(1.0, 0.75 / (u_texel.y * 1080.0));
-  vec3 acc = vec3(0.0);
-  float wa = 0.0;
-  vec3 wide = vec3(0.0);
-  float ww = 0.0;
-  vec3 near = vec3(0.0);
-  for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) {
-    vec2 o = vec2(float(i), float(j));
-    vec3 s = tap(uv + o * st).rgb;
-    vec3 d = s - c;
-    float sk = skinW(s);
-    float w = exp(-dot(o, o) * 0.18 - dot(d, d) * 90.0) * sk;
-    acc += s * w;
-    wa += w;
-    wide += s * sk;
-    ww += sk;
-    near += s;
-  }
-  vec3 outc = c;
-  if (w0 > 0.0) {
-    vec3 sm = wa > 1e-4 ? acc / wa : c;
-    outc = mix(outc, sm, clamp(u_retouch.x * 1.15, 0.0, 1.0) * w0);
-    if (ww > 1e-4 && u_retouch.y > 0.0) {
-      vec3 avg = wide / ww;
-      float l = luma(outc);
-      vec3 chroma = mix(outc - l, avg - luma(avg), u_retouch.y * 0.7 * w0);
-      outc = l + chroma;
-    }
-    float l = luma(outc);
-    outc *= 1.0 + u_retouch.z * 0.35 * w0 * (1.0 - l);
-  }
-  if (u_retouch.w > 0.0) {
-    vec3 blur = near / 25.0;
-    outc += (c - blur) * u_retouch.w * 1.6 * (1.0 - w0) * person;
-  }
-  return clamp(outc, 0.0, 1.0);
-}
 // Source pixel (y down) of a source uv, and back.
 vec2 srcPx(vec2 uv) { return vec2(uv.x, 1.0 - uv.y) * u_srcSize; }
 vec2 pxUv(vec2 p) { vec2 q = p / u_srcSize; return vec2(q.x, 1.0 - q.y); }
@@ -478,132 +408,6 @@ vec2 warped(vec2 uv) {
   if (u_bodyOn == 1) uv = pxUv(bodyWarpPx(srcPx(uv)));
   return u_warpFaces > 0 ? warpUv(uv) : uv;
 }
-vec4 faceMaskAt(vec2 uv) {
-  vec2 m = (srcPx(uv) - u_faceMaskRect.xy) / u_faceMaskRect.zw;
-  if (m.x <= 0.0 || m.y <= 0.0 || m.x >= 1.0 || m.y >= 1.0) return vec4(0.0);
-  return texture(u_faceMask, m);
-}
-// Red spots count as darker, so the test below finds them too.
-float spotV(vec3 s) { return luma(s) - 0.5 * max(s.r - s.g - 0.1, 0.0); }
-// Blemishes: a pixel darker than every sample on a ring around it is part of
-// a small spot (edges, shadows and lines reach the ring and are left alone);
-// it takes the ring's average color. Two ring sizes catch larger spots.
-// Mirrors spotStrength in face-geometry.js.
-vec3 clearSpots(vec2 uv, vec3 c, float amt) {
-  float v = spotV(c);
-  vec3 fill = c;
-  float best = 0.0;
-  for (int sc = 1; sc <= 2; sc++) {
-    vec2 r = vec2(u_spotR * float(sc)) / u_srcSize;
-    vec3 avg = vec3(0.0);
-    float mn = 9.0;
-    for (int k = 0; k < 10; k++) {
-      float a = float(k) * 0.6283185 + float(sc) * 0.3;
-      vec3 s = tap(uv + vec2(cos(a), sin(a)) * r).rgb;
-      avg += s;
-      mn = min(mn, spotV(s));
-    }
-    float w = smoothstep(0.012, 0.045, mn - v);
-    if (w > best) {
-      best = w;
-      fill = avg / 10.0;
-    }
-  }
-  return mix(c, fill, best * amt * skinW(fill));
-}
-// Skin fixes in the regions drawn from the face landmarks.
-vec3 faceFix(vec2 uv, vec3 c) {
-  vec4 m = faceMaskAt(uv);
-  if (m.r + m.g + m.b + m.a <= 0.0) return c;
-  if (u_faceFix.x > 0.0 && m.r > 0.0) c = clearSpots(uv, c, u_faceFix.x * m.r);
-  if (u_faceFix.y > 0.0 && m.g > 0.0) {
-    // Dark circles: lift the shadow (more where darker) and take out some of its blue.
-    float k = u_faceFix.y * m.g;
-    c = pow(c, vec3(1.0 - 0.42 * k));
-    c *= vec3(1.0 + 0.03 * k, 1.0 + 0.01 * k, 1.0 - 0.06 * k);
-  }
-  if (u_faceFix.z > 0.0 && m.a > 0.0) {
-    // Teeth: bright, not red (lips, gums and tongue are) inside the mouth.
-    float l = luma(c);
-    float red = c.r - 0.5 * (c.g + c.b);
-    float k = u_faceFix.z * m.a * smoothstep(0.16, 0.38, l) * (1.0 - smoothstep(0.07, 0.17, red));
-    float yellow = max(0.5 * (c.r + c.g) - c.b, 0.0);
-    c = mix(c, vec3(l), k * clamp(0.35 + yellow * 4.0, 0.0, 0.85));
-    c += (1.0 - c) * 0.22 * k;
-  }
-  if (u_faceFix.w > 0.0 && m.b > 0.0) {
-    // Lips: the chosen color, keeping most of the lips' own light and shade.
-    float l = luma(c);
-    float tl = max(luma(u_lipColor), 0.04);
-    vec3 tint = clamp(u_lipColor * (l / tl), 0.0, 1.0);
-    c = mix(c, tint, u_faceFix.w * m.b * 0.7);
-  }
-  return clamp(c, 0.0, 1.0);
-}
-vec3 softLight(vec3 b, vec3 s) {
-  vec3 d = mix(((16.0 * b - 12.0) * b + 4.0) * b, sqrt(b), step(0.25, b));
-  return mix(b - (1.0 - 2.0 * s) * b * (1.0 - b), b + (2.0 * s - 1.0) * (d - b), step(0.5, s));
-}
-// A color's hue at about full light, so tints keep the skin's own light.
-vec3 hueOf(vec3 col) { return min(col / max(luma(col), 0.05), vec3(1.8)); }
-// Makeup in the regions drawn from the face landmarks, each laid down the
-// way the real thing sits on skin: contour shades, highlight lifts like a
-// sheen, blush flushes, eyeshadow deepens the lid, liner is nearly opaque
-// and brow tint only darkens. Cheek products stay mostly off hair over the face.
-vec3 makeup(vec2 uv, vec3 c) {
-  vec2 m = (srcPx(uv) - u_makeupRect.xy) / u_makeupRect.zw;
-  if (m.x <= 0.0 || m.y <= 0.0 || m.x >= 1.0 || m.y >= 1.0) return c;
-  vec4 k = texture(u_makeupMask, m) * u_makeup;
-  vec2 s = texture(u_sculptMask, m).rg * u_sculpt;
-  if (k.r + k.g + k.b + k.a + s.x + s.y <= 0.0) return c;
-  float skin = mix(0.35, 1.0, skinW(c));
-  if (s.x > 0.0) {
-    vec3 shade = u_contourColor / max(max(u_contourColor.r, max(u_contourColor.g, u_contourColor.b)), 0.05);
-    c = mix(c, c * mix(vec3(1.0), shade, 0.55) * 0.82, s.x * skin * 0.7);
-  }
-  if (s.y > 0.0) c = mix(c, 1.0 - (1.0 - c) * (1.0 - u_glowColor * 0.5), s.y * skin * 0.75);
-  if (k.r > 0.0) c = mix(c, mix(softLight(c, u_blushColor), min(c * hueOf(u_blushColor), vec3(1.0)), 0.2), k.r * skin * 0.85);
-  if (k.g > 0.0) c = mix(c, c * u_shadowColor * 1.35, k.g * 0.8);
-  if (k.a > 0.0) {
-    vec3 pigment = u_browColor * (0.75 + 0.5 * luma(c));
-    c = mix(c, min(c, mix(c * hueOf(u_browColor) * 0.75, pigment, 0.5)), k.a * 0.75);
-  }
-  if (k.b > 0.0) c = mix(c, u_linerColor * (0.8 + 0.4 * luma(c)), k.b * 0.92);
-  return clamp(c, 0.0, 1.0);
-}
-// Hair matte refined against the full picture, like matteRefined. h is the
-// position in the matte's square; one matte texel is st in source uv.
-float hairAt(vec2 uv, vec2 h, vec3 rgb) {
-  vec2 st = u_hairRect.zw * u_hairTexel / u_srcSize * vec2(1.0, -1.0);
-  float acc = 0.0;
-  float wsum = 0.0;
-  for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) {
-    vec2 o = vec2(float(i), float(j));
-    vec3 d = tap(uv + o * st).rgb - rgb;
-    float w = exp(-dot(o, o) * 0.4 - dot(d, d) * 40.0);
-    acc += texture(u_hairTex, h + o * u_hairTexel).r * w;
-    wsum += w;
-  }
-  return smoothstep(0.35, 0.85, acc / max(wsum, 1e-5));
-}
-// Hair color: the chosen color scaled by how light each pixel is next to the
-// hair's mean, so strands, shine and shadow survive the change. Scaling
-// would flatten dark colors, so those keep the detail as differences.
-vec3 hairRecolor(vec2 uv, vec3 c) {
-  vec2 hp = (srcPx(uv) - u_hairRect.xy) / u_hairRect.zw;
-  if (hp.x <= 0.0 || hp.y <= 0.0 || hp.x >= 1.0 || hp.y >= 1.0) return c;
-  if (texture(u_hairTex, hp).r < 0.02) return c;
-  float h = hairAt(uv, hp, c);
-  if (h <= 0.0) return c;
-  float l = luma(c);
-  float rel = pow(l / max(u_hairLuma, 0.03), 0.85);
-  vec3 scaled = u_hairColor * rel;
-  float over = max(max(scaled.r, max(scaled.g, scaled.b)) - 1.0, 0.0);
-  scaled += over * 0.6;
-  vec3 shifted = u_hairColor + (l - u_hairLuma) * 0.7;
-  vec3 tgt = clamp(mix(shifted, scaled, smoothstep(0.06, 0.3, luma(u_hairColor))), 0.0, 1.0);
-  return mix(c, tgt, u_hairAmount * h);
-}
 void main() {
   vec2 uv = warped(v_uv);
   vec4 c;
@@ -630,10 +434,6 @@ void main() {
     float spill = (1.0 - k) * u_keySpill * 0.01;
     c.rgb = mix(c.rgb, vec3(luma(c.rgb)), spill);
   }
-  if (u_retouchOn == 1) c.rgb = retouch(uv, c.rgb);
-  if (u_faceFixOn == 1) c.rgb = faceFix(uv, c.rgb);
-  if (u_makeupOn == 1) c.rgb = makeup(uv, c.rgb);
-  if (u_hairOn == 1) c.rgb = hairRecolor(uv, c.rgb);
   float cut = matteAlpha(uv, c.rgb);
   c.rgb = foregroundDecontaminate(uv, c.rgb, cut);
   float mk = maskAlpha(v_uv);
@@ -651,8 +451,14 @@ precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform float u_opacity;
+uniform int u_dither;
 out vec4 outColor;
-void main() { outColor = texture(u_tex, v_uv) * u_opacity; }`;
+${TPDF_DITHER_GLSL}
+void main() {
+  vec4 c = texture(u_tex, v_uv) * u_opacity;
+  if (u_dither == 1 && c.a > 0.001) c.rgb = tpdfDither(c.rgb, gl_FragCoord.xy);
+  outColor = c;
+}`;
 
 /** Separable 9-tap Gaussian, used for the blurred background and blur effects. */
 export const BLUR_FS = `#version 300 es

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
-  LM, faceWidth, faceFrame, matchFaces, smoothLandmarks, trackFaces, FACE_HOLD, faceHandles, warpPlan, warpOffset,
-  packHandles, fillPolygon, blurMask, faceMasks, spotStrength, spotRadius, hairRegion,
+  LM, faceWidth, faceFrame, matchFaces, smoothLandmarks, trackFaces, FACE_HOLD, FACE_COAST, FACE_CUT_DT,
+  faceHandles, warpPlan, warpOffset, packHandles, fillPolygon, blurMask, faceMasks, spotStrength, spotRadius, hairRegion,
 } from '../src/engine/face-geometry.js';
 import { meanLuma } from '../src/engine/face-render.js';
 import { makeupRegions, makeupMasks } from '../src/engine/makeup-geometry.js';
@@ -119,6 +119,66 @@ describe('steadying landmarks', () => {
     expect(tracks).toHaveLength(1);
     tracks = trackFaces(tracks, [], FACE_HOLD + 0.05, 0.1);
     expect(tracks).toHaveLength(0);
+  });
+
+  it('uses per-region One-Euro parameters (steadier contour, faster expressive response)', () => {
+    const base = syntheticFace();
+    // Static jitter: contour (chin) is damped more strongly than expressive (upper lip / eye).
+    const contourOut = [];
+    const exprOut = [];
+    let prev = null;
+    for (let k = 0; k < 40; k++) {
+      const next = jitter(base, 2, k + 10);
+      prev = smoothLandmarks(prev, next, 1 / 30);
+      contourOut.push(prev[LM.chin * 2]);
+      exprOut.push(prev[LM.eyeA[0] * 2]);
+    }
+    const std = (arr) => {
+      const m = arr.reduce((a, b) => a + b, 0) / arr.length;
+      return Math.sqrt(arr.reduce((a, b) => a + (b - m) ** 2, 0) / arr.length);
+    };
+    expect(std(contourOut.slice(10))).toBeLessThan(std(exprOut.slice(10)));
+
+    // Moderate expression motion: expressive landmark tracks closer to target than contour landmark.
+    const moved = Float32Array.from(base);
+    moved[LM.chin * 2] += 12;
+    moved[LM.eyeA[0] * 2] += 12;
+    const dxOut = new Float32Array(base.length);
+    const s = smoothLandmarks(base, moved, 1 / 30, { dxPrev: new Float32Array(base.length), dxOut });
+    expect(s[LM.eyeA[0] * 2] - base[LM.eyeA[0] * 2]).toBeGreaterThan(s[LM.chin * 2] - base[LM.chin * 2]);
+  });
+
+  it('resets One-Euro filter and tracks on cuts/seeks (|dt| > 0.25s)', () => {
+    const a = syntheticFace(300, 500, 1);
+    const b = syntheticFace(700, 500, 1);
+    let tracks = trackFaces(null, [a], 0, 0);
+    // Jump > FACE_CUT_DT resets tracks even if a face was lost.
+    tracks = trackFaces(tracks, [], FACE_CUT_DT + 0.05, FACE_CUT_DT + 0.05);
+    expect(tracks).toHaveLength(0);
+    // Negative dt (backward scrub) also resets smoothLandmarks.
+    expect([...smoothLandmarks(a, b, -0.05)]).toEqual([...b]);
+    expect([...smoothLandmarks(a, b, 0.3)]).toEqual([...b]);
+  });
+
+  it('coasts with damped rigid face-center velocity up to 0.15s on missed detections', () => {
+    const dt = 1 / 30;
+    let tracks = null;
+    for (let k = 0; k < 5; k++) {
+      tracks = trackFaces(tracks, [syntheticFace(400 + k * 10, 500, 1)], k * dt, dt);
+    }
+    const beforeCoastX = tracks[0].pts[LM.noseTip * 2];
+    // Missed detection within FACE_COAST (0.15s): face coasts forward.
+    tracks = trackFaces(tracks, [], 4 * dt + 0.05, dt);
+    expect(tracks).toHaveLength(1);
+    const afterCoastX = tracks[0].pts[LM.noseTip * 2];
+    expect(afterCoastX).toBeGreaterThan(beforeCoastX + 1);
+
+    // Missed detection past FACE_COAST (0.15s) but before FACE_HOLD (0.3s): holds without coasting further.
+    tracks = trackFaces(tracks, [], 4 * dt + FACE_COAST + 0.02, dt);
+    expect(tracks).toHaveLength(1);
+    const heldX = tracks[0].pts[LM.noseTip * 2];
+    tracks = trackFaces(tracks, [], 4 * dt + FACE_COAST + 0.05, dt);
+    expect(tracks[0].pts[LM.noseTip * 2]).toBe(heldX);
   });
 });
 
@@ -321,10 +381,11 @@ describe('blemish spots', () => {
     expect(spotStrength(v, w, w, 20, 20, r * 3)).toBe(1);
   });
 
-  it('scales the ring with the face', () => {
+  it('scales the ring proportionally with the face for 4K parity', () => {
     expect(spotRadius(100)).toBe(1.5);
     expect(spotRadius(500)).toBeCloseTo(6);
-    expect(spotRadius(5000)).toBe(10);
+    expect(spotRadius(5000)).toBeCloseTo(60);
+    expect(spotRadius(2500)).toBeCloseTo(30);
   });
 });
 

@@ -28,6 +28,7 @@ export class Player extends Emitter {
     this.library = library;
     this.proxies = proxies;
     this.showOriginal = false; // compare: show the original media even where a proxy is ready
+    this._bypassRetouch = false; // transient Before/After retouch compare (never persisted)
     this._views = new WeakMap(); // asset -> its proxy stand-in
     this._sources = new Map(); // assetId -> 'proxy' | 'original', held steady while playing
     this._decode = new Map(); // assetId -> { frames, stalls } while playing, to notice slow decoding
@@ -104,6 +105,20 @@ export class Player extends Emitter {
     this._sources.clear();
     this.invalidate();
     this.emit('proxy', { original: this.showOriginal });
+  }
+
+  /** Transient Before/After retouch comparison: bypass retouch passes in preview only. */
+  get bypassRetouch() {
+    return this._bypassRetouch;
+  }
+
+  set bypassRetouch(on) {
+    const next = Boolean(on);
+    if (this._bypassRetouch === next) return;
+    this._bypassRetouch = next;
+    if (this.compositor) this.compositor.bypassRetouch = next;
+    this.invalidate();
+    this.emit('retouchCompare', { bypass: next });
   }
 
   /** Close elements and decoders of deleted proxies (all of them when hash is not given). */

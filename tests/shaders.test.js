@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import * as S from '../src/engine/shaders.js';
+import * as RS from '../src/engine/retouch-shaders.js';
 import { EFFECTS, TRANSITIONS, FILTERS, ANIMATIONS, BLEND_MODES } from '../src/model/catalog.js';
 import { DEFAULT_ADJUST } from '../src/model/project.js';
 
@@ -11,6 +12,7 @@ function allSources() {
   const out = {
     QUAD_VS: S.QUAD_VS, FULL_VS: S.FULL_VS, LAYER_FS: S.LAYER_FS, COPY_FS: S.COPY_FS,
     BLUR_FS: S.BLUR_FS, GRADE_FS: S.GRADE_FS, BLEND_FS: S.BLEND_FS,
+    RETOUCH_LF_FS: RS.RETOUCH_LF_FS, RETOUCH_COMBINE_FS: RS.RETOUCH_COMBINE_FS, RETOUCH_FACE_FS: RS.RETOUCH_FACE_FS,
   };
   for (const id of Object.keys(S.EFFECT_SHADERS)) out[`effect:${id}`] = S.effectShader(id);
   for (const id of Object.keys(S.TRANSITION_SHADERS)) out[`transition:${id}`] = S.transitionShader(id);
@@ -84,5 +86,32 @@ describe('shader sources', () => {
       }
       expect(depth, `${name} ${open}${close}`).toBe(0);
     }
+  });
+});
+
+describe('retouch shader architecture', () => {
+  it('keeps LAYER_FS lean by extracting retouch/face/makeup/hair passes', () => {
+    const c = code(S.LAYER_FS);
+    expect(c).not.toMatch(/\bretouch\s*\(/);
+    expect(c).not.toMatch(/\bclearSpots\s*\(/);
+    expect(c).not.toMatch(/\bfaceFix\s*\(/);
+    expect(c).not.toMatch(/\bmakeup\s*\(/);
+    expect(c).not.toMatch(/\bhairRecolor\s*\(/);
+  });
+
+  it('implements dual-scale frequency separation and ordered dithering in retouch shaders', () => {
+    expect(code(RS.RETOUCH_LF_FS)).toMatch(/u_dir/);
+    expect(code(RS.RETOUCH_LF_FS)).toMatch(/u_sigmaR/);
+    const comb = code(RS.RETOUCH_COMBINE_FS);
+    expect(comb).toMatch(/poreRetention/);
+    expect(comb).toMatch(/u_evenStep/);
+    expect(comb).toMatch(/tpdfDither/);
+  });
+
+  it('implements 3-scale blemish reconstruction and inclusive rotated elliptical skinW', () => {
+    const face = code(RS.RETOUCH_FACE_FS);
+    expect(face).toMatch(/sc\s*<=\s*3/);
+    expect(face).toMatch(/tpdfDither/);
+    expect(RS.SKIN_W_GLSL).toMatch(/smoothstep\s*\(\s*0\.025\s*,\s*0\.10\s*,\s*y\s*\)/);
   });
 });
