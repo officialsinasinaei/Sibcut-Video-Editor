@@ -70,7 +70,14 @@ export async function exportWithFfmpeg(project, library, settings, { kind = 'vid
   if (kind === 'audio') {
     return exportAudioWithFfmpeg(bridge, snap, library, s, duration, outputPath, { onProgress, signal });
   }
+  if (kind === 'gif') {
+    return exportGifSessionWithFfmpeg(bridge, snap, library, s, duration, outputPath, { onProgress, signal });
+  }
   return exportVideoWithFfmpeg(bridge, snap, library, s, duration, outputPath, { onProgress, signal });
+}
+
+export function exportGifWithFfmpeg(project, library, settings, { outputPath, onProgress, signal } = {}) {
+  return exportWithFfmpeg(project, library, settings, { kind: 'gif', outputPath, onProgress, signal });
 }
 
 async function exportAudioWithFfmpeg(bridge, project, library, s, duration, outputPath, { onProgress, signal }) {
@@ -140,6 +147,149 @@ async function exportAudioWithFfmpeg(bridge, project, library, s, duration, outp
   }
 }
 
+async function prepareFrameRenderer(project, library, width, height, signal) {
+  const renderer = new FrameRenderer(project, library, width, height, { signal });
+  const gl = renderer.compositor?.gl;
+  if (!gl) {
+    await renderer.dispose().catch(() => {});
+    throw new Error('WebGL2 is unavailable, so frames could not be rendered.');
+  }
+  try {
+    await abortable(() => preloadFonts(project), signal);
+    await abortable(() => ensureLuts(project, library).catch(() => {}), signal);
+    if (!(await abortable(() => ensureCutout(project, { retry: true }), signal))) {
+      throw new Error(PEOPLE_TOOLS_FAILED);
+    }
+    return { renderer, gl };
+  } catch (err) {
+    await renderer.dispose().catch(() => {});
+    throw err;
+  }
+}
+
+async function streamFramesToFfmpeg({ bridge, sessionId, renderer, gl, width, height, fps, total, phase, started, onProgress, signal }) {
+  const pixelBuffer = new Uint8Array(width * height * 4);
+  let lastPreview = 0;
+  let lastYield = performance.now();
+  let lastReport = 0;
+
+  for (let i = 0; i < total; i++) {
+    checkAbort(signal);
+    const t = frameTime(i, fps);
+    await renderer.render(t);
+    checkAbort(signal);
+
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixelBuffer);
+    const fraction = (i + 1) / total;
+    await bridge.writeVideo(sessionId, pixelBuffer, fraction);
+
+    const now = performance.now();
+    if (onProgress && (now - lastReport > 100 || i === total - 1)) {
+      lastReport = now;
+      const elapsed = (now - started) / 1000;
+      const done = i + 1;
+      const progress = {
+        phase,
+        done,
+        total,
+        fraction: done / total,
+        elapsed,
+        remaining: (elapsed / done) * (total - done),
+        fps: done / Math.max(0.001, elapsed),
+      };
+      if (now - lastPreview > 500 || i === 0) {
+        lastPreview = now;
+        progress.preview = await thumbnail(renderer.canvas);
+      }
+      onProgress(progress);
+    }
+
+    if (now - lastYield > 12) {
+      await yieldToEventLoop();
+      lastYield = performance.now();
+    }
+  }
+}
+
+async function exportGifSessionWithFfmpeg(bridge, project, library, s, duration, outputPath, { onProgress, signal }) {
+  const { width: pw, height: ph } = project.settings;
+  const width = Math.min(Number(s.gifWidth) || 480, pw);
+  const height = Math.max(2, Math.round((ph * width) / pw / 2) * 2);
+  const fps = Math.max(1, Number(s.gifFps) || 12);
+  const loop = s.gifLoop === false ? -1 : 0;
+  const total = frameCount(duration, fps);
+
+  checkAbort(signal);
+  const { sessionId } = await bridge.start({
+    kind: 'gif',
+    outputPath,
+    width,
+    height,
+    fps,
+    loop,
+    pixelFormat: 'rgba',
+    flipY: true,
+    title: s.name || project.name,
+  });
+
+  const onAbort = () => {
+    bridge.cancel(sessionId).catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  let renderer = null;
+  const started = performance.now();
+
+  try {
+    checkAbort(signal);
+    const prepared = await prepareFrameRenderer(project, library, width, height, signal);
+    renderer = prepared.renderer;
+
+    await streamFramesToFfmpeg({
+      bridge,
+      sessionId,
+      renderer,
+      gl: prepared.gl,
+      width,
+      height,
+      fps,
+      total,
+      phase: 'gif',
+      started,
+      onProgress,
+      signal,
+    });
+
+    checkAbort(signal);
+    onProgress?.({ phase: 'finalizing', done: total, total, fraction: 1, elapsed: (performance.now() - started) / 1000, remaining: 0 });
+    checkAbort(signal);
+    const res = await bridge.finish(sessionId);
+    checkAbort(signal);
+
+    const elapsed = (performance.now() - started) / 1000;
+    const base = safeFileName(s.name || project.name);
+    return {
+      kind: 'gif',
+      filePath: res.outputPath,
+      size: res.size,
+      fileName: `${base}.gif`,
+      mimeType: 'image/gif',
+      width,
+      height,
+      frames: total,
+      duration,
+      elapsed,
+      fps: total / Math.max(0.001, elapsed),
+    };
+  } catch (err) {
+    await bridge.cancel(sessionId).catch(() => {});
+    throw err;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    await renderer?.dispose().catch(() => {});
+  }
+}
+
 async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outputPath, { onProgress, signal }) {
   const container = CONTAINERS[s.format];
   if (!container) throw new Error(`Unknown format ${s.format}`);
@@ -188,15 +338,8 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
 
   try {
     checkAbort(signal);
-    renderer = new FrameRenderer(project, library, width, height, { signal });
-    const gl = renderer.compositor?.gl;
-    if (!gl) throw new Error('WebGL2 is unavailable, so frames could not be rendered.');
-
-    await abortable(() => preloadFonts(project), signal);
-    await abortable(() => ensureLuts(project, library).catch(() => {}), signal);
-    if (!(await abortable(() => ensureCutout(project, { retry: true }), signal))) {
-      throw new Error(PEOPLE_TOOLS_FAILED);
-    }
+    const prepared = await prepareFrameRenderer(project, library, width, height, signal);
+    renderer = prepared.renderer;
 
     if (hasAudio) {
       let lastAudioYield = performance.now();
@@ -232,47 +375,20 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
       }
     }
 
-    const pixelBuffer = new Uint8Array(width * height * 4);
-    let lastPreview = 0;
-    let lastYield = performance.now();
-    let lastReport = 0;
-
-    for (let i = 0; i < total; i++) {
-      checkAbort(signal);
-      const t = frameTime(i, fps);
-      await renderer.render(t);
-      checkAbort(signal);
-
-      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixelBuffer);
-      const fraction = (i + 1) / total;
-      await bridge.writeVideo(sessionId, pixelBuffer, fraction);
-
-      const now = performance.now();
-      if (onProgress && (now - lastReport > 100 || i === total - 1)) {
-        lastReport = now;
-        const elapsed = (now - started) / 1000;
-        const done = i + 1;
-        const progress = {
-          phase: 'video',
-          done,
-          total,
-          fraction: done / total,
-          elapsed,
-          remaining: (elapsed / done) * (total - done),
-          fps: done / Math.max(0.001, elapsed),
-        };
-        if (now - lastPreview > 500 || i === 0) {
-          lastPreview = now;
-          progress.preview = await thumbnail(renderer.canvas);
-        }
-        onProgress(progress);
-      }
-
-      if (now - lastYield > 12) {
-        await yieldToEventLoop();
-        lastYield = performance.now();
-      }
-    }
+    await streamFramesToFfmpeg({
+      bridge,
+      sessionId,
+      renderer,
+      gl: prepared.gl,
+      width,
+      height,
+      fps,
+      total,
+      phase: 'video',
+      started,
+      onProgress,
+      signal,
+    });
 
     checkAbort(signal);
     onProgress?.({ phase: 'finalizing', done: total, total, fraction: 1, elapsed: (performance.now() - started) / 1000, remaining: 0 });

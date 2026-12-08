@@ -45,6 +45,7 @@ const VIDEO_FORMAT_FILTERS = {
   mov: { name: 'QuickTime Movie', extensions: ['mov'] },
   webm: { name: 'WebM Video', extensions: ['webm'] },
   mkv: { name: 'Matroska Video', extensions: ['mkv'] },
+  gif: { name: 'Animated GIF', extensions: ['gif'] },
 };
 
 function isHardwareEncoder(encoder) {
@@ -197,10 +198,33 @@ function buildFfmpegArgs(options) {
     availableEncoders = null,
     tenBitEncoders = null,
     encoder: forcedEncoder = null,
+    loop = 0,
     title = '',
   } = options || {};
 
   if (!outputPath) throw new Error('outputPath is required');
+
+  if (kind === 'gif') {
+    const gifFps = Math.max(1, Number(fps) || 12);
+    const loopVal = loop === false || loop === null || Number(loop) < 0
+      ? -1
+      : (Number.isFinite(Number(loop)) && Number(loop) > 0 ? Math.round(Number(loop)) : 0);
+    const vf = `${flipY ? 'vflip,' : ''}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle`;
+    return [
+      '-y',
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-f', 'rawvideo',
+      '-pix_fmt', pixelFormat,
+      '-s', `${width}x${height}`,
+      '-r', String(gifFps),
+      '-i', 'pipe:0',
+      '-vf', vf,
+      '-loop', String(loopVal),
+      '-an',
+      outputPath,
+    ];
+  }
 
   if (kind === 'audio') {
     const args = [
@@ -503,12 +527,14 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const { kind = 'video', format = 'mp4', audioFormat = 'wav', defaultName = 'Untitled' } = options;
     const filter = kind === 'audio'
       ? (AUDIO_FORMAT_FILTERS[audioFormat] || AUDIO_FORMAT_FILTERS.wav)
-      : (VIDEO_FORMAT_FILTERS[format] || VIDEO_FORMAT_FILTERS.mp4);
+      : kind === 'gif'
+        ? VIDEO_FORMAT_FILTERS.gif
+        : (VIDEO_FORMAT_FILTERS[format] || VIDEO_FORMAT_FILTERS.mp4);
     const ext = filter.extensions[0];
     const baseDir = app?.getPath ? app.getPath('videos') : process.cwd();
     const defaultPath = path.join(baseDir, `${defaultName}.${ext}`);
     const result = await dialog.showSaveDialog(win || undefined, {
-      title: kind === 'audio' ? 'Save Audio Export' : 'Save Video Export',
+      title: kind === 'audio' ? 'Save Audio Export' : kind === 'gif' ? 'Save GIF Export' : 'Save Video Export',
       defaultPath,
       filters: [filter, { name: 'All Files', extensions: ['*'] }],
     });
@@ -521,16 +547,18 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
       throw new Error(`FFmpeg binary not found or failed to run (${caps.ffmpegPath})`);
     }
     const sessionId = `ff-${++seq}-${Date.now()}`;
-    const hasTempWav = options.kind !== 'audio' && Boolean(options.hasAudio);
+    const hasTempWav = options.kind !== 'audio' && options.kind !== 'gif' && Boolean(options.hasAudio);
     const sampleRate = options.sampleRate || 48000;
     const channels = options.channels || 2;
     const selected = options.kind === 'audio'
       ? { encoder: options.audioFormat || 'wav', hardware: false }
-      : selectVideoEncoder(options.codec || 'avc', caps.encoders, {
-        bitDepth: options.bitDepth,
-        tenBitEncoders: caps.tenBitEncoders,
-        encoderBackend: options.encoderBackend,
-      });
+      : options.kind === 'gif'
+        ? { encoder: 'gif', hardware: false }
+        : selectVideoEncoder(options.codec || 'avc', caps.encoders, {
+          bitDepth: options.bitDepth,
+          tenBitEncoders: caps.tenBitEncoders,
+          encoderBackend: options.encoderBackend,
+        });
 
     let tempWavPath = null;
     let tempWavFd = null;
@@ -591,7 +619,7 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
       audioInput: session.tempWavPath,
       availableEncoders: session.caps.encoders,
       tenBitEncoders: session.caps.tenBitEncoders,
-      encoder: session.options.kind === 'audio' ? undefined : session.selected.encoder,
+      encoder: (session.options.kind === 'audio' || session.options.kind === 'gif') ? undefined : session.selected.encoder,
     });
 
     const child = spawnFn(session.caps.ffmpegPath, args, {
@@ -737,6 +765,7 @@ module.exports = {
   HARDWARE_PROBE_ORDER,
   SOFTWARE_VIDEO_ENCODERS,
   CODEC_PREFERENCES,
+  VIDEO_FORMAT_FILTERS,
   isHardwareEncoder,
   resolveFfmpegPath,
   selectVideoEncoder,
