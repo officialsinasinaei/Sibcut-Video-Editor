@@ -1,0 +1,217 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { app, dialog, BrowserWindow } = require('electron');
+
+function getLocalAppData() {
+  if (process.env.LOCALAPPDATA) return process.env.LOCALAPPDATA;
+  if (process.platform === 'win32') return path.join(os.homedir(), 'AppData', 'Local');
+  return app.getPath('userData');
+}
+
+function resolveSibcutPaths(customPaths) {
+  if (customPaths?.libraryDir && customPaths?.cacheDir) {
+    return {
+      libraryDir: path.resolve(customPaths.libraryDir),
+      cacheDir: path.resolve(customPaths.cacheDir),
+    };
+  }
+  const sibcutRoot = path.join(getLocalAppData(), 'Sibcut');
+  return {
+    libraryDir: path.join(sibcutRoot, 'Library'),
+    cacheDir: path.join(sibcutRoot, 'Cache'),
+  };
+}
+
+function resolveScopedPath(baseDir, relPath) {
+  const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const baseResolved = path.resolve(baseDir);
+  const resolved = clean ? path.resolve(baseResolved, clean) : baseResolved;
+  if (resolved !== baseResolved && !resolved.startsWith(baseResolved + path.sep)) {
+    throw new Error(`Invalid storage path: ${relPath}`);
+  }
+  return resolved;
+}
+
+function isNotFound(err) {
+  return err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
+}
+
+async function atomicWriteFile(filePath, data) {
+  const dir = path.dirname(filePath);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await fs.promises.writeFile(tmpPath, data);
+    await fs.promises.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function createStorageHandlers(deps = {}) {
+  const dlg = deps.dialog || dialog;
+  const getWindow = deps.getWindow || ((event) => (event?.sender ? BrowserWindow.fromWebContents(event.sender) : null));
+  const paths = () => resolveSibcutPaths(deps.paths);
+
+  const scopeRoot = (scope) => {
+    const p = paths();
+    if (scope === 'cache') return p.cacheDir;
+    if (!scope || scope === 'library') return p.libraryDir;
+    throw new Error(`Unknown storage scope: ${scope}`);
+  };
+
+  return {
+    getPaths: () => paths(),
+
+    async readText(_event, scope, relPath) {
+      const target = resolveScopedPath(scopeRoot(scope), relPath);
+      try {
+        return await fs.promises.readFile(target, 'utf8');
+      } catch (err) {
+        if (isNotFound(err) || err?.code === 'EISDIR') return null;
+        throw err;
+      }
+    },
+
+    async writeText(_event, scope, relPath, text) {
+      const target = resolveScopedPath(scopeRoot(scope), relPath);
+      await atomicWriteFile(target, String(text ?? ''), 'utf8');
+    },
+
+    async readBytes(_event, scope, relPath) {
+      const target = resolveScopedPath(scopeRoot(scope), relPath);
+      try {
+        const buf = await fs.promises.readFile(target);
+        return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      } catch (err) {
+        if (isNotFound(err) || err?.code === 'EISDIR') return null;
+        throw err;
+      }
+    },
+
+    async writeBytes(_event, scope, relPath, bytes) {
+      const target = resolveScopedPath(scopeRoot(scope), relPath);
+      const buf = Buffer.isBuffer(bytes)
+        ? bytes
+        : ArrayBuffer.isView(bytes)
+          ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+          : Buffer.from(bytes);
+      await atomicWriteFile(target, buf);
+    },
+
+    async remove(_event, scope, relPath) {
+      const target = resolveScopedPath(scopeRoot(scope), relPath);
+      if (target === scopeRoot(scope)) throw new Error('Cannot remove storage root');
+      await fs.promises.rm(target, { recursive: true, force: true });
+    },
+
+    async list(_event, scope, relDir) {
+      const target = resolveScopedPath(scopeRoot(scope), relDir);
+      let entries;
+      try {
+        entries = await fs.promises.readdir(target, { withFileTypes: true });
+      } catch (err) {
+        if (isNotFound(err) || err?.code === 'ENOTDIR') return [];
+        throw err;
+      }
+      const out = [];
+      for (const entry of entries) {
+        const isDir = entry.isDirectory();
+        let modified = 0;
+        let size = 0;
+        if (!isDir) {
+          try {
+            const st = await fs.promises.stat(path.join(target, entry.name));
+            modified = Math.round(st.mtimeMs);
+            size = st.size;
+          } catch {
+            continue;
+          }
+        }
+        out.push({ name: entry.name, isDir, modified, size });
+      }
+      return out;
+    },
+
+    async openProjectDialog(event) {
+      const win = getWindow(event);
+      const res = await dlg.showOpenDialog(win, {
+        title: 'Open Sibcut Project',
+        filters: [
+          { name: 'Sibcut Project', extensions: ['sibcut'] },
+          { name: 'All Files', extensions: ['*'] },
+        ],
+        properties: ['openFile'],
+      });
+      if (res.canceled || !res.filePaths?.length) {
+        return { canceled: true };
+      }
+      const filePath = res.filePaths[0];
+      const content = await fs.promises.readFile(filePath, 'utf8');
+      return { canceled: false, filePath, content };
+    },
+
+    async saveProjectDialog(event, opts = {}) {
+      const win = getWindow(event);
+      const defaultPath = opts.defaultPath || opts.suggestedName || 'Untitled.sibcut';
+      const res = await dlg.showSaveDialog(win, {
+        title: 'Save Sibcut Project',
+        defaultPath,
+        filters: [{ name: 'Sibcut Project', extensions: ['sibcut'] }],
+      });
+      if (res.canceled || !res.filePath) {
+        return { canceled: true };
+      }
+      let filePath = res.filePath;
+      if (!filePath.toLowerCase().endsWith('.sibcut')) {
+        filePath = `${filePath}.sibcut`;
+      }
+      return { canceled: false, filePath };
+    },
+
+    async writeProjectFile(_event, filePath, content) {
+      if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
+        throw new Error('Project file path must be an absolute path.');
+      }
+      await atomicWriteFile(filePath, String(content ?? ''));
+      return { filePath };
+    },
+
+    async readProjectFile(_event, filePath) {
+      if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
+        throw new Error('Project file path must be an absolute path.');
+      }
+      try {
+        return await fs.promises.readFile(filePath, 'utf8');
+      } catch (err) {
+        if (isNotFound(err)) return null;
+        throw err;
+      }
+    },
+  };
+}
+
+function registerStorageIpc(ipcMain, deps = {}) {
+  const h = createStorageHandlers(deps);
+  ipcMain.handle('sibcut:storage-paths', () => h.getPaths());
+  ipcMain.handle('sibcut:storage-read-text', h.readText);
+  ipcMain.handle('sibcut:storage-write-text', h.writeText);
+  ipcMain.handle('sibcut:storage-read-bytes', h.readBytes);
+  ipcMain.handle('sibcut:storage-write-bytes', h.writeBytes);
+  ipcMain.handle('sibcut:storage-remove', h.remove);
+  ipcMain.handle('sibcut:storage-list', h.list);
+  ipcMain.handle('sibcut:project-open-dialog', h.openProjectDialog);
+  ipcMain.handle('sibcut:project-save-dialog', h.saveProjectDialog);
+  ipcMain.handle('sibcut:project-write-file', h.writeProjectFile);
+  ipcMain.handle('sibcut:project-read-file', h.readProjectFile);
+  return h;
+}
+
+module.exports = {
+  resolveSibcutPaths,
+  resolveScopedPath,
+  createStorageHandlers,
+  registerStorageIpc,
+};

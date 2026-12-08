@@ -157,6 +157,8 @@ export function createCommands(ctx) {
     { id: 'shareReview', label: 'Share for review', group: 'File', keys: [], run: () => ctx.openShareReview?.() },
     { id: 'reviewComments', label: 'Show review comments', group: 'File', keys: [], run: () => ctx.review?.toggle() },
     { id: 'save', label: 'Save now', group: 'File', keys: ['Mod+S'], run: () => ctx.saveNow?.(), typing: 'anywhere' },
+    { id: 'openProjectFile', label: 'Open .sibcut project', group: 'File', keys: ['Mod+O'], run: () => ctx.openProjectFile?.(), enabled: () => Boolean(ctx.openProjectFile) },
+    { id: 'saveAs', label: 'Save .sibcut as', group: 'File', keys: ['Mod+Shift+S'], run: () => ctx.saveProjectAs?.(), enabled: () => Boolean(ctx.saveProjectAs), typing: 'anywhere' },
 
     { id: 'preferences', label: 'Preferences', group: 'File', keys: ['Mod+Comma'], run: () => ctx.openPreferences?.(), typing: 'fields' },
 

@@ -1,3 +1,5 @@
+import { getDesktopBridge } from '../desktop/bridge.js';
+
 /**
  * Storage backends share one small interface:
  *   readJSON(path) -> object | null      (null when missing)
@@ -202,4 +204,51 @@ export function memoryBackend(seed = {}) {
     },
   };
   return backend;
+}
+
+export function desktopStorageAvailable() {
+  const bridge = getDesktopBridge();
+  return Boolean(bridge?.storage && typeof bridge.storage.readText === 'function');
+}
+
+/**
+ * Windows Local Filesystem backend over Electron `sibcutDesktop` IPC.
+ * `scope` is `'library'` (projects, index, media, LUTs) or `'cache'` (%LocalAppData%\Sibcut\Cache).
+ */
+export function desktopBackend(bridge = getDesktopBridge(), scope = 'library') {
+  if (!bridge?.storage) throw new Error('Desktop storage bridge is unavailable.');
+  const { storage } = bridge;
+  return {
+    kind: 'local',
+    scope,
+    isDesktop: true,
+    async readJSON(path) {
+      const text = await storage.readText(scope, path);
+      return text ? JSON.parse(text) : null;
+    },
+    async writeJSON(path, value) {
+      await storage.writeText(scope, path, JSON.stringify(value));
+    },
+    async readBlob(path) {
+      const bytes = await storage.readBytes(scope, path);
+      if (bytes == null) return null;
+      return new Blob([bytes]);
+    },
+    async writeBlob(path, blob, opts) {
+      let bytes;
+      if (blob instanceof Uint8Array) bytes = blob;
+      else if (blob instanceof ArrayBuffer) bytes = new Uint8Array(blob);
+      else if (typeof blob?.arrayBuffer === 'function') bytes = new Uint8Array(await blob.arrayBuffer());
+      else bytes = new Uint8Array(await new Blob([blob]).arrayBuffer());
+      await storage.writeBytes(scope, path, bytes);
+      opts?.onProgress?.(1);
+    },
+    async remove(path) {
+      await storage.remove(scope, path);
+    },
+    async list(dir) {
+      const items = await storage.list(scope, dir);
+      return Array.isArray(items) ? items : [];
+    },
+  };
 }

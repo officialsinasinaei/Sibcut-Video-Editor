@@ -24,7 +24,8 @@ import { settingsButton, userMenu } from './user-menu.js';
 import { prefs, setPref } from './prefs.js';
 import { templateCard, templatesView, openTemplateDialog } from './home-templates.js';
 import { TemplatePreview } from './template-preview.js';
-import { appTitle } from '../desktop/bridge.js';
+import { appTitle, isDesktop, getDesktopProjectFiles } from '../desktop/bridge.js';
+import { openSibcutProjectFile } from '../storage/desktop-project.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 /** "a, b, c and 2 more" for toasts. */
@@ -202,7 +203,7 @@ export class Home {
     const where = backend === 'puter'
       ? [icon('cloudCheck', 16), 'Saved to your Puter cloud']
       : backend === 'local'
-        ? [icon('drive', 16), 'Saved in this browser only']
+        ? [icon('drive', 16), isDesktop() ? 'Saved locally on this PC' : 'Saved in this browser only']
         : [icon('alert', 16), 'Not saved: temporary storage'];
     const user = this.account?.user;
     const signIn = !user && this.account?.onSignIn
@@ -294,8 +295,19 @@ export class Home {
     importCard.addEventListener('click', () => this.importInput.click());
     const fileCard = h('button.quick-card.wide', { type: 'button' },
       h('span.quick-icon', lucide(PackageOpen, 20)),
-      h('span.quick-text', h('strong', 'Open project file'), h('span', 'Restore a project exported from Video Studio')));
-    fileCard.addEventListener('click', () => this.bundleInput.click());
+      h('span.quick-text', h('strong', 'Open project file'), h('span', isDesktop() ? 'Open a .sibcut project from this PC' : 'Restore a project exported from Video Studio')));
+    fileCard.addEventListener('click', async () => {
+      if (isDesktop() && getDesktopProjectFiles()?.openDialog) {
+        try {
+          const opened = await openSibcutProjectFile(this.library);
+          if (opened) this.onOpen(opened.project.id);
+        } catch (err) {
+          toast(err?.message || "Couldn't open the .sibcut project file.", { kind: 'error' });
+        }
+        return;
+      }
+      this.bundleInput.click();
+    });
     const tplCard = h('button.quick-card.wide', { type: 'button' },
       h('span.quick-icon', lucide(LayoutTemplate, 20)),
       h('span.quick-text', h('strong', 'Browse templates'), h('span', `${TEMPLATES.length} ready-made projects to make your own`)));

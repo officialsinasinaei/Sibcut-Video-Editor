@@ -15,3 +15,13 @@ export function isDesktop() {
 export function appTitle() {
   return isDesktop() ? 'Sibcut' : 'Video Studio';
 }
+
+export function getDesktopStorage() {
+  const bridge = getDesktopBridge();
+  return bridge?.storage || null;
+}
+
+export function getDesktopProjectFiles() {
+  const bridge = getDesktopBridge();
+  return bridge?.projectFiles || null;
+}

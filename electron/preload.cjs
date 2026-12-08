@@ -24,4 +24,19 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
   app: Object.freeze({
     getInfo: () => ipcRenderer.invoke('sibcut:app-info'),
   }),
+  storage: Object.freeze({
+    readText: (scope, relPath) => ipcRenderer.invoke('sibcut:storage-read-text', scope, relPath),
+    writeText: (scope, relPath, text) => ipcRenderer.invoke('sibcut:storage-write-text', scope, relPath, text),
+    readBytes: (scope, relPath) => ipcRenderer.invoke('sibcut:storage-read-bytes', scope, relPath),
+    writeBytes: (scope, relPath, bytes) => ipcRenderer.invoke('sibcut:storage-write-bytes', scope, relPath, bytes),
+    remove: (scope, relPath) => ipcRenderer.invoke('sibcut:storage-remove', scope, relPath),
+    list: (scope, relDir) => ipcRenderer.invoke('sibcut:storage-list', scope, relDir),
+    getPaths: () => ipcRenderer.invoke('sibcut:storage-paths'),
+  }),
+  projectFiles: Object.freeze({
+    openDialog: () => ipcRenderer.invoke('sibcut:project-open-dialog'),
+    saveDialog: (opts) => ipcRenderer.invoke('sibcut:project-save-dialog', opts),
+    writeFile: (filePath, content) => ipcRenderer.invoke('sibcut:project-write-file', filePath, content),
+    readFile: (filePath) => ipcRenderer.invoke('sibcut:project-read-file', filePath),
+  }),
 }));

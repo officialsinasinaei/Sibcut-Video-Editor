@@ -22,6 +22,7 @@ import { createProject, normalizeProject, normalizeAsset, projectSummary } from 
 import { projectDuration } from '../model/timeline.js';
 import { parseCube, lutName } from '../model/cube.js';
 import { opfsBackend, opfsAvailable } from './backends.js';
+import { getDesktopBridge } from '../desktop/bridge.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 /** A failed media upload is tried again after 5 s, then less and less often, up to every 2 minutes. */
@@ -34,10 +35,11 @@ const INDEX_TURN = 15_000;
 export const TRASH_DAYS = 30;
 
 export class Library extends Emitter {
-  constructor(backend, { cache } = {}) {
+  constructor(backend, { cache, coverCache } = {}) {
     super();
     this.backend = backend;
     this.cache = cache !== undefined ? cache : backend.kind === 'puter' && opfsAvailable() ? opfsBackend('video-studio-cache') : null;
+    this.coverStore = coverCache || backend;
     this.mediaGeneration = 0; // releaseMedia invalidates requests from the previous editor
     this.urls = new Map(); // hash -> object URL
     this.blobs = new Map(); // hash -> Blob (recent imports and reads)
@@ -183,8 +185,14 @@ export class Library extends Emitter {
     return project;
   }
 
-  async saveProject(project) {
+  async saveProject(project, { syncFile = true } = {}) {
     await this.backend.writeJSON(`projects/${project.id}.json`, project);
+    if (syncFile && project.filePath) {
+      const bridge = getDesktopBridge();
+      if (bridge?.projectFiles?.writeFile) {
+        await bridge.projectFiles.writeFile(project.filePath, JSON.stringify(project, null, 2));
+      }
+    }
     const summary = projectSummary(project, projectDuration(project));
     await this._updateIndex((list) => [summary, ...list.filter((p) => p.id !== project.id)]);
   }
@@ -207,10 +215,11 @@ export class Library extends Emitter {
     copy.name = base;
     for (let n = 2; used.has(copy.name.toLowerCase()); n++) copy.name = `${base} ${n}`;
     delete copy.deletedAt;
+    delete copy.filePath;
     copy.created = copy.modified = Date.now();
     await this.saveProject(copy);
-    const cover = await this.backend.readBlob(`covers/${id}.jpg`).catch(() => null);
-    if (cover) await this.backend.writeBlob(`covers/${copy.id}.jpg`, cover).catch(() => {});
+    const cover = await this.coverStore.readBlob(`covers/${id}.jpg`).catch(() => null);
+    if (cover) await this.coverStore.writeBlob(`covers/${copy.id}.jpg`, cover).catch(() => {});
     return copy;
   }
 
@@ -290,7 +299,7 @@ export class Library extends Emitter {
       // What it used, to let go of cached copies afterwards.
       if (this.cache) gone.push(await this.openProject(id).catch(() => null));
       await this.backend.remove(`projects/${id}.json`);
-      await this.backend.remove(`covers/${id}.jpg`).catch(() => {});
+      await this.coverStore.remove(`covers/${id}.jpg`).catch(() => {});
       await this._updateIndex((list) => list.filter((p) => p.id !== id));
     }
     if (gone.some(Boolean)) this.cacheCleanup = this._dropCached(gone.filter(Boolean)).catch(() => {});
@@ -340,7 +349,7 @@ export class Library extends Emitter {
   async saveCover(id, blob) {
     const previous = this.coverWrites.get(id);
     const write = (previous || Promise.resolve()).catch(() => {}).then(async () => {
-      await this.backend.writeBlob(`covers/${id}.jpg`, blob);
+      await this.coverStore.writeBlob(`covers/${id}.jpg`, blob);
       this.emit('cover', { id });
     });
     this.coverWrites.set(id, write);
@@ -352,7 +361,7 @@ export class Library extends Emitter {
   }
 
   async coverBlob(id) {
-    return this.backend.readBlob(`covers/${id}.jpg`).catch(() => null);
+    return this.coverStore.readBlob(`covers/${id}.jpg`).catch(() => null);
   }
 
   /**

@@ -9,6 +9,7 @@ import { menuButton } from './menu.js';
 import { getTheme, setTheme, prefs } from './prefs.js';
 import { promptDialog, toast } from './dialog.js';
 import { userMenu } from './user-menu.js';
+import { isDesktop } from '../desktop/bridge.js';
 
 export function themeMenuItems() {
   const t = getTheme();
@@ -84,6 +85,7 @@ export function createTopbar(ctx) {
   menuButton(menuBtn, () => [
     { label: 'Back to projects', icon: 'home', onSelect: () => ctx.exitToHome() },
     { label: 'New project', icon: 'plus', onSelect: () => ctx.newProject() },
+    ctx.openProjectFile ? cmd('openProjectFile', { icon: 'folderOpen', label: 'Open .sibcut...' }) : null,
     'separator',
     cmd('import', { icon: 'import', label: 'Import media...' }),
     cmd('scriptToVideo', { icon: 'script', label: 'Script to video...' }),
@@ -93,6 +95,7 @@ export function createTopbar(ctx) {
     cmd('shareReview', { icon: 'shareReview', label: 'Share for review...' }),
     cmd('reviewComments', { icon: 'comment', label: 'Review comments' }),
     cmd('save', { icon: 'cloudCheck' }),
+    ctx.saveProjectAs ? cmd('saveAs', { icon: 'saveLocal', label: 'Save .sibcut as...' }) : null,
     'separator',
     cmd('undo', { icon: 'undo' }),
     cmd('redo', { icon: 'redo' }),
@@ -109,6 +112,7 @@ export function createTopbar(ctx) {
   const menus = {
     File: () => [
       { label: 'New project', icon: 'plus', onSelect: () => ctx.newProject() },
+      ctx.openProjectFile ? cmd('openProjectFile', { icon: 'folderOpen', label: 'Open .sibcut...' }) : null,
       { label: 'Back to projects', icon: 'home', onSelect: () => ctx.exitToHome() },
       'separator',
       cmd('import', { icon: 'import', label: 'Import media...' }),
@@ -123,6 +127,7 @@ export function createTopbar(ctx) {
       cmd('reviewComments', { icon: 'comment', label: 'Review comments', checked: Boolean(ctx.review?.open) }),
       ctx.exportStill ? { label: 'Export frame as image', icon: 'image', onSelect: () => ctx.exportStill() } : null,
       cmd('save', { icon: 'cloudCheck' }),
+      ctx.saveProjectAs ? cmd('saveAs', { icon: 'saveLocal', label: 'Save .sibcut as...' }) : null,
       'separator',
       { label: 'Project settings...', icon: 'settings', onSelect: () => ctx.openProjectSettings() },
     ].filter(Boolean),
@@ -264,7 +269,7 @@ export function createTopbar(ctx) {
     else if (s === 'error') statusText = status.textContent = full ? 'Storage is full. Free up space to save.' : "Couldn't save. Retrying...";
     else if (s === 'pending') statusText = status.textContent = 'Unsaved changes';
     else {
-      const where = local ? 'Saved in this browser' : 'Auto saved';
+      const where = local ? (isDesktop() ? 'Saved locally' : 'Saved in this browser') : 'Auto saved';
       statusText = `${where}: ${fmt(at)}`;
       status.replaceChildren(h('span.save-status-long', `${where}: `), h('span.save-status-short', { 'aria-hidden': 'true' }, 'Saved '), fmt(at));
     }

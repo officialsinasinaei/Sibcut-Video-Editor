@@ -3,7 +3,8 @@
  * timeline, with resizable splits, global shortcuts and autosave.
  */
 import { h, announce, clamp } from '../lib/dom.js';
-import { appTitle } from '../desktop/bridge.js';
+import { appTitle, getDesktopProjectFiles } from '../desktop/bridge.js';
+import { openSibcutProjectFile, saveSibcutProjectFileAs, fileBaseName } from '../storage/desktop-project.js';
 import { appIcon } from '../lib/icons.js';
 import { shortcutLabel } from '../lib/platform.js';
 import { timecode } from '../lib/time.js';
@@ -135,6 +136,22 @@ export class Editor {
         if (this.saver.status === 'error') toast("Couldn't save. Retrying...", { kind: 'error' });
         else announce('Saved');
       },
+      openProjectFile: getDesktopProjectFiles()?.openDialog ? async () => {
+        try {
+          const opened = await openSibcutProjectFile(library);
+          if (opened) this.exit({ open: opened.project.id });
+        } catch (err) {
+          toast(err?.message || "Couldn't open the .sibcut project file.", { kind: 'error' });
+        }
+      } : null,
+      saveProjectAs: getDesktopProjectFiles()?.saveDialog ? async () => {
+        try {
+          const filePath = await saveSibcutProjectFileAs(library, store.project);
+          if (filePath) toast(`Saved to ${fileBaseName(filePath)}`, { kind: 'success' });
+        } catch (err) {
+          toast(err?.message || "Couldn't save the .sibcut project file.", { kind: 'error' });
+        }
+      } : null,
     };
     this.ctx = ctx;
     this.onExit = onExit;

@@ -2,6 +2,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, protocol, net, shell } = require('electron');
+const { registerStorageIpc } = require('./storage-ipc.cjs');
 
 const APP_SCHEME = 'sibcut';
 const APP_HOST = 'app';
@@ -192,6 +193,8 @@ function registerIpcHandlers() {
     platform: process.platform,
     arch: process.arch,
   }));
+
+  registerStorageIpc(ipcMain);
 }
 
 const gotLock = app.requestSingleInstanceLock();

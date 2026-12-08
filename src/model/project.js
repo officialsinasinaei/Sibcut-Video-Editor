@@ -730,6 +730,7 @@ export function normalizeProject(raw) {
     cover: raw.cover && Number.isFinite(Number(raw.cover.time)) ? { time: Math.max(0, int(raw.cover.time)) } : null,
     // Set while the project is in the Trash (time it was moved there).
     ...(num(raw.deletedAt) > 0 ? { deletedAt: int(raw.deletedAt) } : {}),
+    ...(str(raw.filePath).trim() ? { filePath: str(raw.filePath).trim().slice(0, 1024) } : {}),
     ...(bins.length ? { bins } : {}),
     ...normFonts(raw.fonts),
     ...normTimelines(raw),

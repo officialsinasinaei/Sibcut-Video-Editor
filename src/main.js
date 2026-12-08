@@ -9,7 +9,7 @@ import { h } from './lib/dom.js';
 import { icon, appIcon } from './lib/icons.js';
 import { applyTheme } from './ui/prefs.js';
 import { Library } from './storage/library.js';
-import { puterBackend, opfsBackend, opfsAvailable, memoryBackend } from './storage/backends.js';
+import { puterBackend, opfsBackend, opfsAvailable, memoryBackend, desktopBackend, desktopStorageAvailable } from './storage/backends.js';
 import { Home } from './ui/home.js';
 import { importProjectBundle } from './storage/bundle.js';
 import { toast, confirmDialog } from './ui/dialog.js';
@@ -17,7 +17,7 @@ import { loadDsp } from './media/dsp.js';
 import { parseReviewHash } from './review/protocol.js';
 import { confirmLeave, finishUploads } from './ui/leave.js';
 import { installLaunchOpen, isBundleName } from './ui/launch.js';
-import { isDesktop } from './desktop/bridge.js';
+import { isDesktop, getDesktopBridge } from './desktop/bridge.js';
 import { mountDesktopTitlebar } from './ui/desktop-titlebar.js';
 
 const root = document.getElementById('app');
@@ -312,6 +312,23 @@ async function leavePage() {
   return true;
 }
 
+function startDesktop() {
+  const bridge = getDesktopBridge();
+  const useDesktopFs = desktopStorageAvailable();
+  library = new Library(
+    useDesktopFs ? desktopBackend(bridge, 'library') : (opfsAvailable() ? opfsBackend() : memoryBackend()),
+    useDesktopFs ? { coverCache: desktopBackend(bridge, 'cache') } : {},
+  );
+  account = {
+    user: null,
+    env: 'desktop',
+    picture: null,
+    onSignIn: null,
+    onSessionChange: sessionChanged,
+  };
+  route();
+}
+
 function startLocal(env) {
   library = new Library(opfsAvailable() ? opfsBackend() : memoryBackend());
   account = {
@@ -407,7 +424,7 @@ async function boot() {
   if (isDesktop()) {
     document.title = 'Sibcut';
     mountDesktopTitlebar('Sibcut');
-    startLocal('desktop');
+    startDesktop();
     return;
   }
   if (import.meta.env.DEV && new URLSearchParams(location.search).has('local')) {

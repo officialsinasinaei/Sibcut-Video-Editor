@@ -17,7 +17,8 @@
  *   slow  hashes the preview struggled to decode (auto makes a proxy)
  */
 import { Emitter } from '../lib/emitter.js';
-import { opfsAvailable, opfsBackend, memoryBackend } from '../storage/backends.js';
+import { opfsAvailable, opfsBackend, memoryBackend, desktopStorageAvailable, desktopBackend } from '../storage/backends.js';
+import { getDesktopBridge } from '../desktop/bridge.js';
 import { PROXY_DIR, PROXY_VERSION, PROXY_SHORT, proxyMode, proxyPlan, wantsProxy, canProxy, isCurrentProxy, parseProxyName, durationTolerance } from '../model/proxy.js';
 
 /** OPFS folder shared with the cloud media cache (storage/library.js). */
@@ -94,8 +95,9 @@ export class ProxyManager extends Emitter {
   constructor({ library, cache, generate, memory } = {}) {
     super();
     this.library = library;
-    this.cache = cache || (opfsAvailable() ? opfsBackend(PROXY_ROOT) : memoryBackend());
-    this.generate = generate || (typeof Worker === 'function' ? workerGenerator() : mainThreadGenerator());
+    const useDesktopCache = !cache && desktopStorageAvailable();
+    this.cache = cache || (useDesktopCache ? desktopBackend(getDesktopBridge(), 'cache') : opfsAvailable() ? opfsBackend(PROXY_ROOT) : memoryBackend());
+    this.generate = generate || (typeof Worker === 'function' ? workerGenerator({ root: useDesktopCache ? null : PROXY_ROOT }) : mainThreadGenerator());
     this.memory = memory || inMemory();
     this.entries = new Map(); // hash -> { state, progress, name, size, error, manual, ctrl }
     this.assets = new Map(); // hash -> asset, the latest seen
