@@ -1,0 +1,221 @@
+const path = require('node:path');
+const fs = require('node:fs');
+const { pathToFileURL } = require('node:url');
+const { app, BrowserWindow, ipcMain, protocol, net, shell } = require('electron');
+
+const APP_SCHEME = 'sibcut';
+const APP_HOST = 'app';
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
+const DEV_URL = process.env.ELECTRON_RENDERER_URL || '';
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: APP_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
+
+function resolveAppIcon() {
+  const candidates = [
+    path.join(DIST_DIR, 'icon-512.png'),
+    path.join(ROOT_DIR, 'public', 'icon-512.png'),
+    path.join(ROOT_DIR, 'icon.png'),
+  ];
+  return candidates.find((p) => fs.existsSync(p));
+}
+
+function registerAppProtocol() {
+  protocol.handle(APP_SCHEME, (request) => {
+    const url = new URL(request.url);
+    let relPath = decodeURIComponent(url.pathname || '/').replace(/^\/+/, '');
+    if (!relPath) relPath = 'index.html';
+
+    let resolved = path.resolve(DIST_DIR, relPath);
+    if (resolved !== DIST_DIR && !resolved.startsWith(DIST_DIR + path.sep)) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+      resolved = path.join(DIST_DIR, 'index.html');
+    }
+    return net.fetch(pathToFileURL(resolved).toString());
+  });
+}
+
+function isAllowedNavigation(targetUrl) {
+  try {
+    const parsed = new URL(targetUrl);
+    if (DEV_URL) {
+      const devOrigin = new URL(DEV_URL).origin;
+      return parsed.origin === devOrigin;
+    }
+    return parsed.protocol === `${APP_SCHEME}:` && parsed.hostname === APP_HOST;
+  } catch {
+    return false;
+  }
+}
+
+let mainWindow = null;
+
+function createMainWindow() {
+  const win = new BrowserWindow({
+    width: 1400,
+    height: 900,
+    minWidth: 960,
+    minHeight: 600,
+    title: 'Sibcut',
+    icon: resolveAppIcon(),
+    frame: false,
+    backgroundColor: '#121212',
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
+  });
+
+  win.once('ready-to-show', () => {
+    if (process.env.SIBCUT_SMOKE_CHECK !== '1') win.show();
+  });
+
+  if (process.env.SIBCUT_SMOKE_CHECK === '1') {
+    win.webContents.on('did-finish-load', async () => {
+      try {
+        await new Promise((r) => setTimeout(r, 1200));
+        const report = await win.webContents.executeJavaScript(`(() => {
+          const canvas = document.createElement('canvas');
+          const gl = canvas.getContext('webgl2');
+          const resources = performance.getEntriesByType('resource').map((r) => r.name);
+          return {
+            title: document.title,
+            hasBridge: Boolean(window.sibcutDesktop && window.sibcutDesktop.isDesktop),
+            platform: window.sibcutDesktop?.platform,
+            arch: window.sibcutDesktop?.arch,
+            noNodeIntegration: typeof window.require === 'undefined' && typeof window.process === 'undefined',
+            webgl2: Boolean(gl),
+            webcodecs: typeof VideoDecoder === 'function' && typeof VideoEncoder === 'function',
+            moduleWorker: typeof Worker === 'function',
+            hasTitlebar: Boolean(document.querySelector('.desktop-titlebar')),
+            hasDspWasm: resources.some((n) => /dsp.*\\.wasm/i.test(n)),
+            homeMounted: Boolean(document.querySelector('.home')),
+          };
+        })()`);
+        console.log('SIBCUT_SMOKE_REPORT=' + JSON.stringify(report));
+        const ok = report.title === 'Sibcut'
+          && report.hasBridge
+          && report.noNodeIntegration
+          && report.webgl2
+          && report.webcodecs
+          && report.moduleWorker
+          && report.hasTitlebar
+          && report.hasDspWasm
+          && report.homeMounted;
+        app.exit(ok ? 0 : 1);
+      } catch (err) {
+        console.error('SIBCUT_SMOKE_ERROR=', err);
+        app.exit(1);
+      }
+    });
+  }
+
+  win.on('maximize', () => {
+    if (!win.isDestroyed()) win.webContents.send('sibcut:window-maximized', true);
+  });
+
+  win.on('unmaximize', () => {
+    if (!win.isDestroyed()) win.webContents.send('sibcut:window-maximized', false);
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedNavigation(url)) {
+      event.preventDefault();
+    }
+  });
+
+  if (DEV_URL) {
+    win.loadURL(DEV_URL);
+  } else {
+    win.loadURL(`${APP_SCHEME}://${APP_HOST}/index.html`);
+  }
+
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+
+  mainWindow = win;
+  return win;
+}
+
+function registerIpcHandlers() {
+  const windowFrom = (event) => BrowserWindow.fromWebContents(event.sender);
+
+  ipcMain.handle('sibcut:window-minimize', (event) => {
+    windowFrom(event)?.minimize();
+  });
+
+  ipcMain.handle('sibcut:window-toggle-maximize', (event) => {
+    const win = windowFrom(event);
+    if (!win) return false;
+    if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+    return win.isMaximized();
+  });
+
+  ipcMain.handle('sibcut:window-close', (event) => {
+    windowFrom(event)?.close();
+  });
+
+  ipcMain.handle('sibcut:window-is-maximized', (event) => {
+    return Boolean(windowFrom(event)?.isMaximized());
+  });
+
+  ipcMain.handle('sibcut:app-info', () => ({
+    name: 'Sibcut',
+    version: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+  }));
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  });
+
+  app.whenReady().then(() => {
+    app.setName('Sibcut');
+    if (!DEV_URL) registerAppProtocol();
+    registerIpcHandlers();
+    createMainWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+}

@@ -1,0 +1,6 @@
+.dev-media
+dist
+release
+node_modules
+wasm/target
+public/worker
