@@ -1,5 +1,5 @@
 const fs = require('node:fs');
-const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 
@@ -134,12 +134,7 @@ function buildFfmpegArgs(options) {
   ];
 
   if (hasAudio && audioInput) {
-    args.push(
-      '-f', 's16le',
-      '-ar', String(sampleRate),
-      '-ac', String(channels),
-      '-i', audioInput,
-    );
+    args.push('-i', audioInput);
   }
 
   if (flipY) {
@@ -289,6 +284,25 @@ function writeWithBackpressure(stream, chunk) {
   });
 }
 
+function buildWavHeader(dataBytes, sampleRate = 48000, channels = 2) {
+  const buf = Buffer.alloc(44);
+  const blockAlign = channels * 2;
+  const byteRate = sampleRate * blockAlign;
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVEfmt ', 8, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataBytes, 40);
+  return buf;
+}
+
 function endStream(stream) {
   return new Promise((resolve) => {
     if (!stream || stream.destroyed || stream.writableEnded) {
@@ -343,78 +357,43 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
       throw new Error(`FFmpeg binary not found or failed to run (${caps.ffmpegPath})`);
     }
     const sessionId = `ff-${++seq}-${Date.now()}`;
-    const hasAudioPipe = options.kind !== 'audio' && Boolean(options.hasAudio);
-    const audioPipeName = hasAudioPipe ? `\\\\.\\pipe\\sibcut-audio-${process.pid}-${sessionId}` : null;
-
-    let audioSocket = null;
-    let audioServer = null;
-    let audioConnectPromise = null;
-    const pendingAudioChunks = [];
-
-    if (audioPipeName) {
-      let resolveSocket;
-      let rejectSocket;
-      audioConnectPromise = new Promise((res, rej) => {
-        resolveSocket = res;
-        rejectSocket = rej;
-      });
-      audioServer = net.createServer((sock) => {
-        audioSocket = sock;
-        for (const chunk of pendingAudioChunks) {
-          sock.write(chunk);
-        }
-        pendingAudioChunks.length = 0;
-        resolveSocket(sock);
-      });
-      audioServer.once('error', (err) => rejectSocket(err));
-      await new Promise((res, rej) => {
-        audioServer.once('error', rej);
-        audioServer.listen(audioPipeName, () => {
-          audioServer.removeListener('error', rej);
-          res();
-        });
-      });
-    }
-
+    const hasTempWav = options.kind !== 'audio' && Boolean(options.hasAudio);
+    const sampleRate = options.sampleRate || 48000;
+    const channels = options.channels || 2;
     const selected = options.kind === 'audio'
       ? { encoder: options.audioFormat || 'wav', hardware: false }
       : selectVideoEncoder(options.codec || 'avc', caps.encoders);
 
-    const args = buildFfmpegArgs({
-      ...options,
-      audioInput: audioPipeName,
-      availableEncoders: caps.encoders,
-      encoder: options.kind === 'audio' ? undefined : selected.encoder,
-    });
-
-    const child = spawnFn(caps.ffmpegPath, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-
-    let stderr = '';
-    child.stderr?.on('data', (d) => {
-      if (stderr.length < 16_384) stderr += d.toString();
-    });
-
-    const exitPromise = new Promise((resolve, reject) => {
-      child.once('error', reject);
-      child.once('exit', (code, signal) => resolve({ code, signal }));
-    });
+    let tempWavPath = null;
+    let tempWavFd = null;
+    if (hasTempWav) {
+      tempWavPath = path.join(os.tmpdir(), `sibcut-audio-${process.pid}-${sessionId}.wav`);
+      tempWavFd = fs.openSync(tempWavPath, 'w');
+      fs.writeSync(tempWavFd, buildWavHeader(0, sampleRate, channels));
+    }
 
     const session = {
       id: sessionId,
       win,
+      options,
+      caps,
+      selected,
       outputPath: options.outputPath,
-      child,
-      audioServer,
-      audioConnectPromise,
-      pendingAudioChunks,
-      get audioSocket() { return audioSocket; },
-      exitPromise,
-      get stderr() { return stderr; },
+      sampleRate,
+      channels,
+      tempWavPath,
+      tempWavFd,
+      audioBytesWritten: 0,
+      child: null,
+      exitPromise: null,
+      stderr: '',
       canceled: false,
     };
+
+    if (!hasTempWav) {
+      spawnSessionProcess(session);
+    }
+
     sessions.set(sessionId, session);
     safeSetProgress(win, 0);
 
@@ -425,10 +404,62 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     };
   }
 
+  function spawnSessionProcess(session) {
+    if (session.child) return;
+    if (session.tempWavFd !== null) {
+      fs.writeSync(
+        session.tempWavFd,
+        buildWavHeader(session.audioBytesWritten, session.sampleRate, session.channels),
+        0,
+        44,
+        0,
+      );
+      fs.closeSync(session.tempWavFd);
+      session.tempWavFd = null;
+    }
+
+    const args = buildFfmpegArgs({
+      ...session.options,
+      audioInput: session.tempWavPath,
+      availableEncoders: session.caps.encoders,
+      encoder: session.options.kind === 'audio' ? undefined : session.selected.encoder,
+    });
+
+    const child = spawnFn(session.caps.ffmpegPath, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    child.stderr?.on('data', (d) => {
+      if (session.stderr.length < 16_384) session.stderr += d.toString();
+    });
+
+    session.exitPromise = new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    session.child = child;
+  }
+
+  function cleanupTempWav(session) {
+    if (session.tempWavFd !== null) {
+      try { fs.closeSync(session.tempWavFd); } catch {}
+      session.tempWavFd = null;
+    }
+    if (session.tempWavPath) {
+      try {
+        if (fs.existsSync(session.tempWavPath)) fs.unlinkSync(session.tempWavPath);
+      } catch {}
+    }
+  }
+
   async function writeVideo(sessionId, chunk, progress) {
     const session = sessions.get(sessionId);
     if (!session) throw new Error(`Unknown export session ${sessionId}`);
     if (session.canceled) throw new Error('Export canceled');
+    if (!session.child) {
+      spawnSessionProcess(session);
+    }
     await writeWithBackpressure(session.child.stdin, chunk);
     if (typeof progress === 'number' && Number.isFinite(progress)) {
       safeSetProgress(session.win, Math.max(0, Math.min(1, progress)));
@@ -439,13 +470,13 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const session = sessions.get(sessionId);
     if (!session) throw new Error(`Unknown export session ${sessionId}`);
     if (session.canceled) throw new Error('Export canceled');
-    if (session.audioConnectPromise) {
-      if (session.audioSocket) {
-        await writeWithBackpressure(session.audioSocket, chunk);
-      } else {
-        const buf = Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        session.pendingAudioChunks.push(buf);
+    if (session.tempWavPath) {
+      if (session.child || session.tempWavFd === null) {
+        throw new Error('Audio must be written before video frames');
       }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      fs.writeSync(session.tempWavFd, buf);
+      session.audioBytesWritten += buf.length;
     } else {
       await writeWithBackpressure(session.child.stdin, chunk);
     }
@@ -458,15 +489,10 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const session = sessions.get(sessionId);
     if (!session) throw new Error(`Unknown export session ${sessionId}`);
     try {
-      await endStream(session.child.stdin);
-      if (session.audioConnectPromise) {
-        const sock = await Promise.race([
-          session.audioConnectPromise.catch(() => null),
-          new Promise((r) => setTimeout(() => r(null), 1000)),
-        ]);
-        if (sock) await endStream(sock);
-        session.audioServer?.close();
+      if (!session.child) {
+        spawnSessionProcess(session);
       }
+      await endStream(session.child.stdin);
       const { code, signal } = await session.exitPromise;
       if (session.canceled) {
         throw new Error('Export canceled');
@@ -478,6 +504,7 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
       const stat = fs.statSync(session.outputPath);
       return { outputPath: session.outputPath, size: stat.size };
     } finally {
+      cleanupTempWav(session);
       safeSetProgress(session.win, -1);
       sessions.delete(sessionId);
     }
@@ -487,11 +514,12 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const session = sessions.get(sessionId);
     if (!session) return;
     session.canceled = true;
-    try { session.child.stdin?.destroy(); } catch {}
-    try { session.audioSocket?.destroy(); } catch {}
-    try { session.audioServer?.close(); } catch {}
-    try { session.child.kill('SIGKILL'); } catch {}
-    await session.exitPromise.catch(() => {});
+    if (session.child) {
+      try { session.child.stdin?.destroy(); } catch {}
+      try { session.child.kill('SIGKILL'); } catch {}
+      await session.exitPromise?.catch(() => {});
+    }
+    cleanupTempWav(session);
     try {
       if (session.outputPath && fs.existsSync(session.outputPath)) {
         fs.unlinkSync(session.outputPath);

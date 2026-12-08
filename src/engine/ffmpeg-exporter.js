@@ -1,10 +1,9 @@
 /**
  * Renderer-side native FFmpeg Export Engine driver.
- * Renders Timeline frames on WebGL2 via FrameRenderer, mixes PCM audio via
- * mixChunks/pcm16, and streams raw RGBA frames + s16le PCM to the Electron
- * main-process FFmpeg sidecar.
+ * Renders Timeline frames on WebGL2 via FrameRenderer, pre-mixes PCM audio via
+ * mixChunks/pcm16 into the Electron sidecar's temporary WAV file, and streams
+ * raw RGBA video frames over a single stdin pipe to FFmpeg.
  */
-import { US } from '../lib/time.js';
 import { abortable } from '../lib/abort.js';
 import { projectDuration } from '../model/timeline.js';
 import { ensureLuts } from './luts.js';
@@ -175,7 +174,6 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
   signal?.addEventListener('abort', onAbort, { once: true });
 
   let renderer = null;
-  let audioGen = null;
   const started = performance.now();
 
   try {
@@ -190,28 +188,39 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
       throw new Error(PEOPLE_TOOLS_FAILED);
     }
 
-    let audioAt = 0;
-    let audioDone = !hasAudio;
     if (hasAudio) {
-      audioGen = mixChunks(project, library, { end: duration, sampleRate, channels, signal, onSkip: rejectSkippedAudio });
-    }
+      let lastAudioYield = performance.now();
+      const reportAudio = ({ done, total: audioTotal }) => {
+        const elapsed = (performance.now() - started) / 1000;
+        onProgress?.({
+          phase: 'audio',
+          done,
+          total: audioTotal,
+          fraction: audioTotal ? done / audioTotal : 1,
+          elapsed,
+          remaining: done ? (elapsed / done) * (audioTotal - done) : 0,
+        });
+      };
 
-    const pumpAudio = async (untilSec) => {
-      while (!audioDone && audioAt < untilSec) {
+      for await (const chunk of mixChunks(project, library, {
+        end: duration,
+        sampleRate,
+        channels,
+        signal,
+        onProgress: reportAudio,
+        onSkip: rejectSkippedAudio,
+      })) {
         checkAbort(signal);
-        const r = await audioGen.next();
-        checkAbort(signal);
-        if (r.done) {
-          audioDone = true;
-          break;
-        }
-        const { channels: ch, frames } = r.value;
-        const pcm = pcm16(ch);
+        const pcm = pcm16(chunk.channels);
         const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
         await bridge.writeAudio(sessionId, bytes);
-        audioAt += frames / sampleRate;
+        const now = performance.now();
+        if (now - lastAudioYield > 12) {
+          await yieldToEventLoop();
+          lastAudioYield = performance.now();
+        }
       }
-    };
+    }
 
     const pixelBuffer = new Uint8Array(width * height * 4);
     let lastPreview = 0;
@@ -221,8 +230,6 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
     for (let i = 0; i < total; i++) {
       checkAbort(signal);
       const t = frameTime(i, fps);
-      await pumpAudio(t / US + 1);
-      checkAbort(signal);
       await renderer.render(t);
       checkAbort(signal);
 
@@ -257,7 +264,6 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
       }
     }
 
-    await pumpAudio(Infinity);
     checkAbort(signal);
     onProgress?.({ phase: 'finalizing', done: total, total, fraction: 1, elapsed: (performance.now() - started) / 1000, remaining: 0 });
     checkAbort(signal);
@@ -288,7 +294,6 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
     throw err;
   } finally {
     signal?.removeEventListener('abort', onAbort);
-    await audioGen?.return?.().catch(() => {});
     await renderer?.dispose().catch(() => {});
   }
 }

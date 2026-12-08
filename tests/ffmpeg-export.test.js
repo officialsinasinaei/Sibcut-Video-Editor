@@ -81,7 +81,7 @@ describe('probeEncoders', () => {
 });
 
 describe('buildFfmpegArgs', () => {
-  it('builds MP4 video+audio args with vflip, hardware encoder, and faststart', () => {
+  it('builds MP4 video+audio args with temp WAV file input, vflip, hardware encoder, and faststart', () => {
     const args = buildFfmpegArgs({
       kind: 'video',
       outputPath: 'C:\\out\\video.mp4',
@@ -92,7 +92,7 @@ describe('buildFfmpegArgs', () => {
       format: 'mp4',
       bitrate: 10_000_000,
       hasAudio: true,
-      audioInput: '\\\\.\\pipe\\sibcut-audio-1',
+      audioInput: 'C:\\tmp\\sibcut-audio-1.wav',
       availableEncoders: ['h264_nvenc', 'libx264'],
       title: 'My Project',
     });
@@ -100,7 +100,9 @@ describe('buildFfmpegArgs', () => {
     expect(args).toContain('rawvideo');
     expect(args).toContain('1920x1080');
     expect(args).toContain('pipe:0');
-    expect(args).toContain('\\\\.\\pipe\\sibcut-audio-1');
+    expect(args).toContain('C:\\tmp\\sibcut-audio-1.wav');
+    expect(args).not.toContain('s16le');
+    expect(args.join(' ')).not.toContain('\\\\.\\pipe\\');
     expect(args).toContain('vflip,format=yuv420p');
     expect(args).toContain('h264_nvenc');
     expect(args).toContain('aac');
@@ -252,5 +254,308 @@ describe('createExportManager pipe lifecycle & cancellation', () => {
     expect(win.setProgressBar).toHaveBeenLastCalledWith(-1);
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('pre-mixes audio into a temp WAV file before spawning single-pipe ffmpeg, then deletes temp WAV on finish', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-ff-wav-'));
+    const outPath = path.join(tmpDir, 'av.mp4');
+    let capturedArgs = null;
+    let wavBytesAtSpawn = null;
+
+    const spawnFn = vi.fn((_bin, args) => {
+      capturedArgs = args;
+      const wavArgIdx = args.lastIndexOf('-i');
+      const wavPath = args[wavArgIdx + 1];
+      wavBytesAtSpawn = fs.readFileSync(wavPath);
+
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = vi.fn();
+      child.stdin.on('finish', () => {
+        queueMicrotask(() => child.emit('exit', 0, null));
+      });
+      return child;
+    });
+
+    const win = { isDestroyed: () => false, setProgressBar: vi.fn() };
+    const manager = createExportManager({ spawnFn, execFn: okExec });
+
+    const { sessionId } = await manager.startSession(win, {
+      kind: 'video',
+      outputPath: outPath,
+      width: 32,
+      height: 32,
+      fps: 30,
+      hasAudio: true,
+      sampleRate: 48000,
+      channels: 2,
+    });
+
+    expect(spawnFn).not.toHaveBeenCalled();
+
+    const pcmChunk1 = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const pcmChunk2 = new Uint8Array([9, 10, 11, 12]);
+    await manager.writeAudio(sessionId, pcmChunk1, 0.25);
+    await manager.writeAudio(sessionId, pcmChunk2, 0.5);
+    expect(spawnFn).not.toHaveBeenCalled();
+
+    await manager.writeVideo(sessionId, new Uint8Array(32 * 32 * 4), 1);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+
+    const wavArgIdx = capturedArgs.lastIndexOf('-i');
+    const wavPath = capturedArgs[wavArgIdx + 1];
+    expect(wavPath).toMatch(/\.wav$/);
+    expect(capturedArgs.join(' ')).not.toContain('\\\\.\\pipe\\');
+
+    // Verify 44-byte RIFF/WAVE header + 12 bytes of PCM data
+    expect(wavBytesAtSpawn.length).toBe(44 + 12);
+    expect(wavBytesAtSpawn.subarray(0, 4).toString('ascii')).toBe('RIFF');
+    expect(wavBytesAtSpawn.readUInt32LE(4)).toBe(36 + 12);
+    expect(wavBytesAtSpawn.subarray(8, 16).toString('ascii')).toBe('WAVEfmt ');
+    expect(wavBytesAtSpawn.readUInt16LE(22)).toBe(2); // channels
+    expect(wavBytesAtSpawn.readUInt32LE(24)).toBe(48000); // sampleRate
+    expect(wavBytesAtSpawn.subarray(36, 40).toString('ascii')).toBe('data');
+    expect(wavBytesAtSpawn.readUInt32LE(40)).toBe(12);
+    expect([...wavBytesAtSpawn.subarray(44)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+    fs.writeFileSync(outPath, Buffer.from('mp4-ok'));
+    const res = await manager.finishSession(sessionId);
+    expect(res).toEqual({ outputPath: outPath, size: 6 });
+    expect(fs.existsSync(wavPath)).toBe(false);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('deletes temp WAV and partial output when canceled during audio pre-mix before spawn', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-ff-wav-cancel-'));
+    const outPath = path.join(tmpDir, 'canceled.mp4');
+    fs.writeFileSync(outPath, Buffer.from('partial'));
+
+    const { spawnFn } = makeMockSpawn({ exitCode: 0 });
+    const win = { isDestroyed: () => false, setProgressBar: vi.fn() };
+    const manager = createExportManager({ spawnFn, execFn: okExec });
+
+    const { sessionId } = await manager.startSession(win, {
+      kind: 'video',
+      outputPath: outPath,
+      width: 32,
+      height: 32,
+      fps: 30,
+      hasAudio: true,
+    });
+
+    await manager.writeAudio(sessionId, new Uint8Array([1, 2, 3, 4]));
+    const wavFilesBefore = fs.readdirSync(os.tmpdir()).filter((f) => f.includes(sessionId) && f.endsWith('.wav'));
+    expect(wavFilesBefore.length).toBe(1);
+
+    await manager.cancelSession(sessionId);
+
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(fs.existsSync(outPath)).toBe(false);
+    expect(fs.existsSync(path.join(os.tmpdir(), wavFilesBefore[0]))).toBe(false);
+    expect(win.setProgressBar).toHaveBeenLastCalledWith(-1);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('deletes temp WAV and partial output when ffmpeg exits non-zero with audio', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-ff-wav-err-'));
+    const outPath = path.join(tmpDir, 'broken-av.mp4');
+    fs.writeFileSync(outPath, Buffer.from('broken'));
+
+    let wavPath = null;
+    const spawnFn = vi.fn((_bin, args) => {
+      wavPath = args[args.lastIndexOf('-i') + 1];
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = vi.fn();
+      child.stdin.on('finish', () => {
+        child.stderr.emit('data', Buffer.from('mux failed'));
+        queueMicrotask(() => child.emit('exit', 1, null));
+      });
+      return child;
+    });
+
+    const win = { isDestroyed: () => false, setProgressBar: vi.fn() };
+    const manager = createExportManager({ spawnFn, execFn: okExec });
+
+    const { sessionId } = await manager.startSession(win, {
+      kind: 'video',
+      outputPath: outPath,
+      width: 32,
+      height: 32,
+      fps: 30,
+      hasAudio: true,
+    });
+
+    await manager.writeAudio(sessionId, new Uint8Array([1, 2, 3, 4]));
+    await manager.writeVideo(sessionId, new Uint8Array(32 * 32 * 4));
+    expect(fs.existsSync(wavPath)).toBe(true);
+
+    await expect(manager.finishSession(sessionId)).rejects.toThrow(/mux failed/);
+    expect(fs.existsSync(wavPath)).toBe(false);
+    expect(fs.existsSync(outPath)).toBe(false);
+    expect(win.setProgressBar).toHaveBeenLastCalledWith(-1);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('waits for stdin drain backpressure when writing video frames', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-ff-bp-'));
+    const outPath = path.join(tmpDir, 'bp.mp4');
+    let childStdin = null;
+    const spawnFn = vi.fn(() => {
+      const child = new EventEmitter();
+      childStdin = new EventEmitter();
+      childStdin.destroyed = false;
+      childStdin.writableEnded = false;
+      childStdin.write = vi.fn(() => false);
+      childStdin.end = vi.fn((cb) => {
+        childStdin.writableEnded = true;
+        cb?.();
+        queueMicrotask(() => child.emit('exit', 0, null));
+      });
+      child.stdin = childStdin;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = vi.fn();
+      return child;
+    });
+
+    const win = { isDestroyed: () => false, setProgressBar: vi.fn() };
+    const manager = createExportManager({ spawnFn, execFn: okExec });
+    const { sessionId } = await manager.startSession(win, {
+      kind: 'video',
+      outputPath: outPath,
+      width: 16,
+      height: 16,
+      fps: 30,
+      hasAudio: false,
+    });
+
+    let resolved = false;
+    const writePromise = manager.writeVideo(sessionId, new Uint8Array(16 * 16 * 4), 0.5).then(() => {
+      resolved = true;
+    });
+
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    childStdin.emit('drain');
+    await writePromise;
+    expect(resolved).toBe(true);
+
+    fs.writeFileSync(outPath, Buffer.from('ok'));
+    await manager.finishSession(sessionId);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe('exportWithFfmpeg renderer pre-mix ordering', () => {
+  it('pre-mixes all audio chunks before writing any video frames', async () => {
+    vi.resetModules();
+    const callOrder = [];
+    const bridgeMock = {
+      start: vi.fn(async () => {
+        callOrder.push('start');
+        return { sessionId: 'sess-1', encoder: 'libx264', hardware: false };
+      }),
+      writeAudio: vi.fn(async () => {
+        callOrder.push('writeAudio');
+      }),
+      writeVideo: vi.fn(async () => {
+        callOrder.push('writeVideo');
+      }),
+      finish: vi.fn(async () => {
+        callOrder.push('finish');
+        return { outputPath: 'C:\\out\\test.mp4', size: 1234 };
+      }),
+      cancel: vi.fn(async () => {
+        callOrder.push('cancel');
+      }),
+    };
+
+    vi.doMock('../src/desktop/bridge.js', () => ({
+      getFfmpegExportBridge: () => bridgeMock,
+    }));
+    vi.doMock('../src/engine/scene.js', () => ({
+      audibleClips: () => [{ id: 'clip-1' }],
+    }));
+    vi.doMock('../src/engine/luts.js', () => ({
+      ensureLuts: async () => {},
+    }));
+    vi.doMock('../src/engine/cutout.js', () => ({
+      ensureCutout: async () => true,
+    }));
+    vi.doMock('../src/engine/audio-mix.js', () => ({
+      mixChunks: async function* (_proj, _lib, opts) {
+        opts?.onProgress?.({ done: 1, total: 2 });
+        yield { channels: [new Float32Array(48000), new Float32Array(48000)], frames: 48000 };
+        opts?.onProgress?.({ done: 2, total: 2 });
+        yield { channels: [new Float32Array(48000), new Float32Array(48000)], frames: 48000 };
+      },
+      pcm16: (ch) => new Int16Array(ch[0].length * ch.length),
+    }));
+    vi.doMock('../src/engine/exporter.js', async (importOriginal) => {
+      const actual = await importOriginal();
+      return {
+        ...actual,
+        preloadFonts: async () => {},
+        thumbnail: async () => null,
+        yieldToEventLoop: async () => {},
+        FrameRenderer: class {
+          constructor() {
+            this.canvas = {};
+            this.compositor = { gl: { RGBA: 0x1908, UNSIGNED_BYTE: 0x1401, readPixels: () => {} } };
+          }
+          async render() {}
+          async dispose() {}
+        },
+      };
+    });
+
+    const { exportWithFfmpeg } = await import('../src/engine/ffmpeg-exporter.js');
+    const phases = [];
+    const project = {
+      name: 'Test',
+      settings: { width: 64, height: 64, fps: 30 },
+      tracks: [
+        {
+          id: 't1',
+          type: 'video',
+          clips: [{ id: 'c1', start: 0, duration: 100_000 }],
+        },
+      ],
+    };
+
+    const res = await exportWithFfmpeg(project, {}, { fps: 30, resolution: 'source', includeAudio: true }, {
+      kind: 'video',
+      outputPath: 'C:\\out\\test.mp4',
+      onProgress: (p) => phases.push(p.phase),
+    });
+
+    expect(res.filePath).toBe('C:\\out\\test.mp4');
+    expect(callOrder).toEqual([
+      'start',
+      'writeAudio',
+      'writeAudio',
+      'writeVideo',
+      'writeVideo',
+      'writeVideo',
+      'finish',
+    ]);
+    expect(phases[0]).toBe('audio');
+    expect(phases).toContain('video');
+    expect(phases[phases.length - 1]).toBe('finalizing');
+
+    vi.doUnmock('../src/desktop/bridge.js');
+    vi.doUnmock('../src/engine/scene.js');
+    vi.doUnmock('../src/engine/luts.js');
+    vi.doUnmock('../src/engine/cutout.js');
+    vi.doUnmock('../src/engine/audio-mix.js');
+    vi.doUnmock('../src/engine/exporter.js');
   });
 });
