@@ -169,8 +169,9 @@ describe('Desktop export stream IPC (electron/export-stream.cjs)', () => {
 
     await handlers.write(null, { streamId, data: new Uint8Array([1, 2, 3, 4]), position: 0 });
     await handlers.write(null, { streamId, data: new Uint8Array([9, 8]), position: 2 });
-    await handlers.close(null, { streamId });
+    const closed = await handlers.close(null, { streamId });
 
+    expect(closed).toEqual({ outputPath: outPath, size: 4 });
     const written = await fs.promises.readFile(outPath);
     expect(Array.from(written)).toEqual([1, 2, 9, 8]);
     await expect(handlers.write(null, { streamId, data: new Uint8Array([5]), position: 0 })).rejects.toThrow(/closed|not found/i);
@@ -262,7 +263,9 @@ describe('Desktop StreamTarget in exporter.js', () => {
       outputPath: outPath,
     });
     expect(result.blob).toBeNull();
+    expect(result.filePath).toBe(outPath);
     expect(result.outputPath).toBe(outPath);
+    expect(result.size).toBe(44 + 480 * 4);
     expect(exportStream.open).toHaveBeenCalledWith({ outputPath: outPath });
     expect(exportStream.close).toHaveBeenCalledTimes(1);
     const written = await fs.promises.readFile(outPath);
@@ -344,7 +347,9 @@ describe('Desktop StreamTarget in exporter.js', () => {
     expect(seen.formats[0]).toBe(format);
     expect(seen.fastStarts[0]).toBe(expectedFastStart);
     expect(result.blob).toBeNull();
+    expect(result.filePath).toBe(outPath);
     expect(result.outputPath).toBe(outPath);
+    expect(result.size).toBe(8);
     expect(exportStream.open).toHaveBeenCalledWith({ outputPath: outPath });
     expect(exportStream.close).toHaveBeenCalledTimes(1);
     const onDisk = await fs.promises.readFile(outPath);

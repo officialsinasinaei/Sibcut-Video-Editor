@@ -725,4 +725,58 @@ describe('preset-first export UX and Advanced controls', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('probes WebCodecs capabilities alongside native FFmpeg in refreshCaps and pauses ctx.player for GIF exports', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage() {} });
+    setPref('exportSettings', { video: false, audio: false, gif: true });
+    isNativeFfmpegAvailable.mockReturnValue(true);
+    detectFfmpegCapabilities.mockResolvedValue({
+      video: ['avc', 'hevc'],
+      audio: ['aac'],
+      audioFormats: ['wav', 'm4a'],
+      hardware: ['h264_nvenc'],
+    });
+    detectCapabilities.mockResolvedValue({ video: [], audio: ['aac'], audioFormats: ['wav', 'm4a'] });
+    const showSaveDialog = vi.fn(async () => ({ canceled: false, filePath: 'C:/exports/demo.gif' }));
+    window.sibcutDesktop = { isDesktop: true, ffmpegExport: { showSaveDialog } };
+    exportWithFfmpeg.mockResolvedValue({
+      kind: 'gif',
+      filePath: 'C:/exports/demo.gif',
+      size: 1024,
+      fileName: 'demo.gif',
+      width: 480,
+      height: 270,
+      duration: 2 * US,
+      elapsed: 1.0,
+      fps: 24,
+      encoder: 'gif',
+    });
+
+    const player = { playing: true, pause: vi.fn(() => { player.playing = false; }) };
+    const p = createProject({ name: 'GifPause' });
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 2 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+    const d = openExportDialog({ ...ctxWith(p), player });
+    try {
+      await flush();
+      expect(detectCapabilities).toHaveBeenCalled();
+      expect(detectFfmpegCapabilities).toHaveBeenCalled();
+
+      [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export').click();
+      await flush();
+      await flush();
+
+      expect(player.pause).toHaveBeenCalledTimes(1);
+      expect(player.playing).toBe(false);
+    } finally {
+      delete window.sibcutDesktop;
+      isNativeFfmpegAvailable.mockReturnValue(false);
+      detectFfmpegCapabilities.mockResolvedValue(null);
+      detectCapabilities.mockImplementation(async () => ({ video: ['avc', 'vp9'], audio: ['aac', 'opus'], audioFormats: ['wav', 'm4a', 'ogg'] }));
+      exportWithFfmpeg.mockReset();
+      setPref('exportSettings', null);
+      d.close();
+      vi.restoreAllMocks();
+    }
+  });
 });

@@ -91,19 +91,95 @@ function selectVideoEncoder(codec, availableEncoders, { bitDepth = 8, tenBitEnco
   return { encoder, hardware: isHardwareEncoder(encoder) };
 }
 
-const SPEED_PRESET_MAP = {
-  x264_x265: { fastest: 'veryfast', balanced: 'medium', max: 'slow' },
-  svtav1: { fastest: '10', balanced: '6', max: '4' },
-  aom: { fastest: '8', balanced: '4', max: '2' },
-  vp9: {
-    fastest: ['-deadline', 'realtime', '-cpu-used', '4', '-row-mt', '1'],
-    balanced: ['-deadline', 'good', '-cpu-used', '2', '-row-mt', '1'],
-    max: ['-deadline', 'good', '-cpu-used', '0', '-row-mt', '1'],
+const ENCODER_FAMILY_ARGS = {
+  x264_x265: {
+    lossless: () => ['-crf', '0'],
+    crf: (q) => ['-crf', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-preset', 'veryfast'],
+      balanced: ['-preset', 'medium'],
+      max: ['-preset', 'slow'],
+    },
   },
-  nvenc: { fastest: 'p1', balanced: 'p4', max: 'p7' },
-  qsv: { fastest: 'veryfast', balanced: 'medium', max: 'veryslow' },
-  amf: { fastest: 'speed', balanced: 'balanced', max: 'quality' },
+  svtav1: {
+    lossless: () => ['-crf', '0'],
+    crf: (q) => ['-crf', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-preset', '10'],
+      balanced: ['-preset', '6'],
+      max: ['-preset', '4'],
+    },
+  },
+  aom: {
+    lossless: () => ['-crf', '0'],
+    crf: (q) => ['-crf', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-cpu-used', '8'],
+      balanced: ['-cpu-used', '4'],
+      max: ['-cpu-used', '2'],
+    },
+  },
+  vp9: {
+    lossless: () => ['-lossless', '1', '-crf', '0', '-b:v', '0'],
+    crf: (q) => ['-crf', String(q), '-b:v', '0'],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-deadline', 'realtime', '-cpu-used', '4', '-row-mt', '1'],
+      balanced: ['-deadline', 'good', '-cpu-used', '2', '-row-mt', '1'],
+      max: ['-deadline', 'good', '-cpu-used', '0', '-row-mt', '1'],
+    },
+  },
+  nvenc: {
+    lossless: () => ['-rc', 'constqp', '-qp', '0'],
+    crf: (q) => ['-rc', 'vbr', '-cq', String(q), '-b:v', '0'],
+    bitrate: (b) => ['-b:v', String(Math.round(b)), '-rc', 'vbr'],
+    preset: {
+      fastest: ['-preset', 'p1'],
+      balanced: ['-preset', 'p4'],
+      max: ['-preset', 'p7'],
+    },
+  },
+  qsv: {
+    lossless: () => ['-qp', '0'],
+    crf: (q) => ['-global_quality', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-preset', 'veryfast'],
+      balanced: ['-preset', 'medium'],
+      max: ['-preset', 'veryslow'],
+    },
+  },
+  amf: {
+    lossless: () => ['-rc', 'cqp', '-qp_i', '0', '-qp_p', '0'],
+    crf: (q) => ['-rc', 'cqp', '-qp_i', String(q), '-qp_p', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-quality', 'speed'],
+      balanced: ['-quality', 'balanced'],
+      max: ['-quality', 'quality'],
+    },
+  },
+  default: {
+    lossless: () => ['-crf', '0'],
+    crf: (q) => ['-crf', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: null,
+  },
 };
+
+function resolveEncoderFamily(encoder) {
+  if (encoder === 'libx264' || encoder === 'libx265') return 'x264_x265';
+  if (encoder === 'libsvtav1') return 'svtav1';
+  if (encoder === 'libaom-av1') return 'aom';
+  if (encoder === 'libvpx-vp9') return 'vp9';
+  if (/_nvenc$/i.test(encoder)) return 'nvenc';
+  if (/_qsv$/i.test(encoder)) return 'qsv';
+  if (/_amf$/i.test(encoder)) return 'amf';
+  return 'default';
+}
 
 function resolveOutputPixelFormat(codec, encoder, bitDepth) {
   if (codec === 'prores' || codec === 'prores_hq' || encoder === 'prores_ks') {
@@ -116,61 +192,25 @@ function resolveOutputPixelFormat(codec, encoder, bitDepth) {
 }
 
 function appendEncoderRateAndPresetArgs(args, { encoder, codec, bitrate, qualityMode, crf, speedPreset }) {
-  const presetKey = ['fastest', 'balanced', 'max'].includes(speedPreset) ? speedPreset : 'balanced';
-
   if (codec === 'prores' || codec === 'prores_hq' || encoder === 'prores_ks') {
     args.push('-profile:v', codec === 'prores_hq' ? '3' : '2');
     return;
   }
 
+  const family = ENCODER_FAMILY_ARGS[resolveEncoderFamily(encoder)] || ENCODER_FAMILY_ARGS.default;
+  const presetKey = ['fastest', 'balanced', 'max'].includes(speedPreset) ? speedPreset : 'balanced';
   const q = Number.isFinite(Number(crf)) ? Math.round(Number(crf)) : 20;
 
   if (qualityMode === 'lossless') {
-    if (/_nvenc$/i.test(encoder)) {
-      args.push('-rc', 'constqp', '-qp', '0');
-    } else if (/_qsv$/i.test(encoder)) {
-      args.push('-qp', '0');
-    } else if (/_amf$/i.test(encoder)) {
-      args.push('-rc', 'cqp', '-qp_i', '0', '-qp_p', '0');
-    } else if (encoder === 'libvpx-vp9') {
-      args.push('-lossless', '1', '-crf', '0', '-b:v', '0');
-    } else {
-      args.push('-crf', '0');
-    }
+    args.push(...family.lossless());
   } else if (qualityMode === 'crf') {
-    if (/_nvenc$/i.test(encoder)) {
-      args.push('-rc', 'vbr', '-cq', String(q), '-b:v', '0');
-    } else if (/_qsv$/i.test(encoder)) {
-      args.push('-global_quality', String(q));
-    } else if (/_amf$/i.test(encoder)) {
-      args.push('-rc', 'cqp', '-qp_i', String(q), '-qp_p', String(q));
-    } else if (encoder === 'libvpx-vp9') {
-      args.push('-crf', String(q), '-b:v', '0');
-    } else {
-      args.push('-crf', String(q));
-    }
+    args.push(...family.crf(q));
   } else {
-    args.push('-b:v', String(Math.round(bitrate)));
-    if (/_nvenc$/i.test(encoder)) {
-      args.push('-rc', 'vbr');
-    }
+    args.push(...family.bitrate(bitrate));
   }
 
-  if (encoder === 'libx264' || encoder === 'libx265') {
-    args.push('-preset', SPEED_PRESET_MAP.x264_x265[presetKey]);
-  } else if (encoder === 'libsvtav1') {
-    args.push('-preset', SPEED_PRESET_MAP.svtav1[presetKey]);
-  } else if (encoder === 'libaom-av1') {
-    args.push('-cpu-used', SPEED_PRESET_MAP.aom[presetKey]);
-  } else if (encoder === 'libvpx-vp9') {
-    args.push(...SPEED_PRESET_MAP.vp9[presetKey]);
-  } else if (/_nvenc$/i.test(encoder)) {
-    args.push('-preset', SPEED_PRESET_MAP.nvenc[presetKey]);
-  } else if (/_qsv$/i.test(encoder)) {
-    args.push('-preset', SPEED_PRESET_MAP.qsv[presetKey]);
-  } else if (/_amf$/i.test(encoder)) {
-    args.push('-quality', SPEED_PRESET_MAP.amf[presetKey]);
-  }
+  const presetArgs = family.preset?.[presetKey];
+  if (presetArgs) args.push(...presetArgs);
 }
 
 function buildFfmpegArgs(options) {
@@ -271,7 +311,13 @@ function buildFfmpegArgs(options) {
     args.push('-i', audioInput);
   }
 
-  const outPixFmt = resolveOutputPixelFormat(codec, selected.encoder, bitDepth);
+  const effectiveBitDepth = (
+    Number(bitDepth) === 10 &&
+    Array.isArray(tenBitEncoders) &&
+    !tenBitEncoders.includes(selected.encoder)
+  ) ? 8 : bitDepth;
+
+  const outPixFmt = resolveOutputPixelFormat(codec, selected.encoder, effectiveBitDepth);
   if (flipY) {
     args.push('-vf', `vflip,format=${outPixFmt}`);
   } else {

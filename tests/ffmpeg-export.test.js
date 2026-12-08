@@ -274,6 +274,30 @@ describe('buildFfmpegArgs', () => {
     });
     expect(hw10).toContain('hevc_nvenc');
     expect(hw10).toContain('vflip,format=p010le');
+
+    const fallbackHw8 = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\fallback-8bit-hw.mp4',
+      codec: 'avc',
+      format: 'mp4',
+      bitDepth: 10,
+      availableEncoders: ['h264_nvenc', 'libx264'],
+      tenBitEncoders: ['hevc_nvenc', 'libx265'],
+    });
+    expect(fallbackHw8).toContain('h264_nvenc');
+    expect(fallbackHw8).toContain('vflip,format=yuv420p');
+
+    const fallbackSw8 = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\fallback-8bit-sw.mp4',
+      codec: 'avc',
+      format: 'mp4',
+      bitDepth: 10,
+      availableEncoders: ['libx264'],
+      tenBitEncoders: [],
+    });
+    expect(fallbackSw8).toContain('libx264');
+    expect(fallbackSw8).toContain('vflip,format=yuv420p');
   });
 
   it('builds CRF/CQ qualityMode and speedPreset args across software and hardware encoders', () => {

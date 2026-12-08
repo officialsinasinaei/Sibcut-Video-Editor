@@ -86,7 +86,10 @@ describe('exportHybrid', () => {
     const player = createFakePlayer(true);
     mocks.exportProject.mockResolvedValue({
       kind: 'video',
+      blob: null,
+      filePath: 'C:/exports/out.mp4',
       outputPath: 'C:/exports/out.mp4',
+      size: 123456,
       codec: 'avc',
       hardware: true,
     });
@@ -107,6 +110,8 @@ describe('exportHybrid', () => {
     expect(mocks.exportWithFfmpeg).not.toHaveBeenCalled();
     expect(res.backend).toBe('webcodecs');
     expect(res.encoder).toBeTruthy();
+    expect(res.filePath).toBe('C:/exports/out.mp4');
+    expect(res.size).toBe(123456);
   });
 
   it('routes CRF/10-bit/ProRes/MKV to FFmpeg and leaves player idle even if export fails', async () => {

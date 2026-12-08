@@ -211,26 +211,23 @@ async function streamFramesToFfmpeg({ bridge, sessionId, renderer, gl, width, he
   }
 }
 
-async function exportGifSessionWithFfmpeg(bridge, project, library, s, duration, outputPath, { onProgress, signal }) {
-  const { width: pw, height: ph } = project.settings;
-  const width = Math.min(Number(s.gifWidth) || 480, pw);
-  const height = Math.max(2, Math.round((ph * width) / pw / 2) * 2);
-  const fps = Math.max(1, Number(s.gifFps) || 12);
-  const loop = s.gifLoop === false ? -1 : 0;
-  const total = frameCount(duration, fps);
-
+async function runFfmpegFrameSession({
+  bridge,
+  project,
+  library,
+  width,
+  height,
+  fps,
+  total,
+  phase,
+  startOptions,
+  beforeFrames,
+  onProgress,
+  signal,
+}) {
   checkAbort(signal);
-  const { sessionId } = await bridge.start({
-    kind: 'gif',
-    outputPath,
-    width,
-    height,
-    fps,
-    loop,
-    pixelFormat: 'rgba',
-    flipY: true,
-    title: s.name || project.name,
-  });
+  const startResult = await bridge.start(startOptions);
+  const { sessionId } = startResult;
 
   const onAbort = () => {
     bridge.cancel(sessionId).catch(() => {});
@@ -245,6 +242,10 @@ async function exportGifSessionWithFfmpeg(bridge, project, library, s, duration,
     const prepared = await prepareFrameRenderer(project, library, width, height, signal);
     renderer = prepared.renderer;
 
+    if (beforeFrames) {
+      await beforeFrames({ sessionId, started });
+    }
+
     await streamFramesToFfmpeg({
       bridge,
       sessionId,
@@ -254,7 +255,7 @@ async function exportGifSessionWithFfmpeg(bridge, project, library, s, duration,
       height,
       fps,
       total,
-      phase: 'gif',
+      phase,
       started,
       onProgress,
       signal,
@@ -266,20 +267,10 @@ async function exportGifSessionWithFfmpeg(bridge, project, library, s, duration,
     const res = await bridge.finish(sessionId);
     checkAbort(signal);
 
-    const elapsed = (performance.now() - started) / 1000;
-    const base = safeFileName(s.name || project.name);
     return {
-      kind: 'gif',
-      filePath: res.outputPath,
-      size: res.size,
-      fileName: `${base}.gif`,
-      mimeType: 'image/gif',
-      width,
-      height,
-      frames: total,
-      duration,
-      elapsed,
-      fps: total / Math.max(0.001, elapsed),
+      res,
+      elapsed: (performance.now() - started) / 1000,
+      startResult,
     };
   } catch (err) {
     await bridge.cancel(sessionId).catch(() => {});
@@ -288,6 +279,54 @@ async function exportGifSessionWithFfmpeg(bridge, project, library, s, duration,
     signal?.removeEventListener('abort', onAbort);
     await renderer?.dispose().catch(() => {});
   }
+}
+
+async function exportGifSessionWithFfmpeg(bridge, project, library, s, duration, outputPath, { onProgress, signal }) {
+  const { width: pw, height: ph } = project.settings;
+  const width = Math.min(Number(s.gifWidth) || 480, pw);
+  const height = Math.max(2, Math.round((ph * width) / pw / 2) * 2);
+  const fps = Math.max(1, Number(s.gifFps) || 12);
+  const loop = s.gifLoop === false ? -1 : 0;
+  const total = frameCount(duration, fps);
+
+  const { res, elapsed } = await runFfmpegFrameSession({
+    bridge,
+    project,
+    library,
+    width,
+    height,
+    fps,
+    total,
+    phase: 'gif',
+    startOptions: {
+      kind: 'gif',
+      outputPath,
+      width,
+      height,
+      fps,
+      loop,
+      pixelFormat: 'rgba',
+      flipY: true,
+      title: s.name || project.name,
+    },
+    onProgress,
+    signal,
+  });
+
+  const base = safeFileName(s.name || project.name);
+  return {
+    kind: 'gif',
+    filePath: res.outputPath,
+    size: res.size,
+    fileName: `${base}.gif`,
+    mimeType: 'image/gif',
+    width,
+    height,
+    frames: total,
+    duration,
+    elapsed,
+    fps: total / Math.max(0.001, elapsed),
+  };
 }
 
 async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outputPath, { onProgress, signal }) {
@@ -302,124 +341,93 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
   const sampleRate = 48000;
   const channels = 2;
   const hasAudio = Boolean(s.includeAudio && audibleClips(project).length);
-
   const bitDepth = (s.codec === 'prores' || s.codec === 'prores_hq' || Number(s.bitDepth) === 10) ? 10 : 8;
 
-  checkAbort(signal);
-  const { sessionId, encoder, hardware } = await bridge.start({
-    kind: 'video',
-    outputPath,
+  const { res, elapsed, startResult } = await runFfmpegFrameSession({
+    bridge,
+    project,
+    library,
     width,
     height,
     fps,
-    codec: s.codec,
-    format: s.format,
-    bitrate,
-    qualityMode: s.qualityMode || 'bitrate',
-    crf: s.crf ?? 20,
-    speedPreset: s.speedPreset || 'balanced',
-    bitDepth,
-    encoderBackend: s.encoderBackend || 'auto',
-    pixelFormat: 'rgba',
-    flipY: true,
-    hasAudio,
-    sampleRate,
-    channels,
-    title: s.name || project.name,
-  });
-
-  const onAbort = () => {
-    bridge.cancel(sessionId).catch(() => {});
-  };
-  signal?.addEventListener('abort', onAbort, { once: true });
-
-  let renderer = null;
-  const started = performance.now();
-
-  try {
-    checkAbort(signal);
-    const prepared = await prepareFrameRenderer(project, library, width, height, signal);
-    renderer = prepared.renderer;
-
-    if (hasAudio) {
-      let lastAudioYield = performance.now();
-      const reportAudio = ({ done, total: audioTotal }) => {
-        const elapsed = (performance.now() - started) / 1000;
-        onProgress?.({
-          phase: 'audio',
-          done,
-          total: audioTotal,
-          fraction: audioTotal ? done / audioTotal : 1,
-          elapsed,
-          remaining: done ? (elapsed / done) * (audioTotal - done) : 0,
-        });
-      };
-
-      for await (const chunk of mixChunks(project, library, {
-        end: duration,
-        sampleRate,
-        channels,
-        signal,
-        onProgress: reportAudio,
-        onSkip: rejectSkippedAudio,
-      })) {
-        checkAbort(signal);
-        const pcm = pcm16(chunk.channels);
-        const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-        await bridge.writeAudio(sessionId, bytes);
-        const now = performance.now();
-        if (now - lastAudioYield > 12) {
-          await yieldToEventLoop();
-          lastAudioYield = performance.now();
-        }
-      }
-    }
-
-    await streamFramesToFfmpeg({
-      bridge,
-      sessionId,
-      renderer,
-      gl: prepared.gl,
+    total,
+    phase: 'video',
+    startOptions: {
+      kind: 'video',
+      outputPath,
       width,
       height,
       fps,
-      total,
-      phase: 'video',
-      started,
-      onProgress,
-      signal,
-    });
-
-    checkAbort(signal);
-    onProgress?.({ phase: 'finalizing', done: total, total, fraction: 1, elapsed: (performance.now() - started) / 1000, remaining: 0 });
-    checkAbort(signal);
-    const res = await bridge.finish(sessionId);
-    checkAbort(signal);
-
-    const elapsed = (performance.now() - started) / 1000;
-    const base = safeFileName(s.name || project.name);
-    return {
-      kind: 'video',
-      filePath: res.outputPath,
-      size: res.size,
-      fileName: `${base}.${container.ext}`,
-      mimeType: container.mime,
-      width,
-      height,
-      frames: total,
-      duration,
-      elapsed,
-      fps: total / Math.max(0.001, elapsed),
       codec: s.codec,
+      format: s.format,
       bitrate,
-      encoder,
-      hardware,
-    };
-  } catch (err) {
-    await bridge.cancel(sessionId).catch(() => {});
-    throw err;
-  } finally {
-    signal?.removeEventListener('abort', onAbort);
-    await renderer?.dispose().catch(() => {});
-  }
+      qualityMode: s.qualityMode || 'bitrate',
+      crf: s.crf ?? 20,
+      speedPreset: s.speedPreset || 'balanced',
+      bitDepth,
+      encoderBackend: s.encoderBackend || 'auto',
+      pixelFormat: 'rgba',
+      flipY: true,
+      hasAudio,
+      sampleRate,
+      channels,
+      title: s.name || project.name,
+    },
+    beforeFrames: hasAudio
+      ? async ({ sessionId, started }) => {
+        let lastAudioYield = performance.now();
+        const reportAudio = ({ done, total: audioTotal }) => {
+          const audioElapsed = (performance.now() - started) / 1000;
+          onProgress?.({
+            phase: 'audio',
+            done,
+            total: audioTotal,
+            fraction: audioTotal ? done / audioTotal : 1,
+            elapsed: audioElapsed,
+            remaining: done ? (audioElapsed / done) * (audioTotal - done) : 0,
+          });
+        };
+
+        for await (const chunk of mixChunks(project, library, {
+          end: duration,
+          sampleRate,
+          channels,
+          signal,
+          onProgress: reportAudio,
+          onSkip: rejectSkippedAudio,
+        })) {
+          checkAbort(signal);
+          const pcm = pcm16(chunk.channels);
+          const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+          await bridge.writeAudio(sessionId, bytes);
+          const now = performance.now();
+          if (now - lastAudioYield > 12) {
+            await yieldToEventLoop();
+            lastAudioYield = performance.now();
+          }
+        }
+      }
+      : null,
+    onProgress,
+    signal,
+  });
+
+  const base = safeFileName(s.name || project.name);
+  return {
+    kind: 'video',
+    filePath: res.outputPath,
+    size: res.size,
+    fileName: `${base}.${container.ext}`,
+    mimeType: container.mime,
+    width,
+    height,
+    frames: total,
+    duration,
+    elapsed,
+    fps: total / Math.max(0.001, elapsed),
+    codec: s.codec,
+    bitrate,
+    encoder: startResult.encoder,
+    hardware: startResult.hardware,
+  };
 }

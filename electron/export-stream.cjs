@@ -94,6 +94,8 @@ function createExportStreamHandlers(deps = {}) {
       active.delete(streamId);
       rememberClosed(streamId, entry.outputPath);
       await entry.handle.close();
+      const stat = await fs.promises.stat(entry.outputPath);
+      return { outputPath: entry.outputPath, size: stat.size };
     },
 
     async abort(_event, payload = {}) {

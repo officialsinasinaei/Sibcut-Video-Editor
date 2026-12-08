@@ -790,7 +790,7 @@ async function abandoned(name) {
   return !Number.isFinite(made) || Date.now() - made > 24 * 3600 * 1000;
 }
 
-function createWritableSink(writable, { raw = false, outputPath = null, onAbort = null } = {}) {
+function createWritableSink(writable, { raw = false, outputPath = null, onAbort = null, getStats = null } = {}) {
   const writeRaw = async (data) => {
     const writer = writable.getWriter();
     try {
@@ -805,6 +805,7 @@ function createWritableSink(writable, { raw = false, outputPath = null, onAbort 
     target: raw ? null : new StreamTarget(writable, { chunked: true }),
     write: raw ? writeRaw : null,
     finish: raw ? () => writable.close() : null,
+    stats: () => getStats?.() || null,
     async result() {
       return null;
     },
@@ -821,6 +822,7 @@ async function openDesktopStreamTarget(outputPath, { raw = false } = {}) {
     throw new Error('Desktop export stream bridge is unavailable.');
   }
   const { streamId, outputPath: resolvedPath } = await bridge.open({ outputPath });
+  let closedStats = null;
   const writable = new WritableStream({
     async write(chunk) {
       if (chunk && typeof chunk === 'object' && 'data' in chunk) {
@@ -830,7 +832,7 @@ async function openDesktopStreamTarget(outputPath, { raw = false } = {}) {
       }
     },
     async close() {
-      await bridge.close(streamId);
+      closedStats = (await bridge.close(streamId)) || null;
     },
     async abort() {
       await bridge.abort(streamId);
@@ -840,6 +842,7 @@ async function openDesktopStreamTarget(outputPath, { raw = false } = {}) {
     raw,
     outputPath: resolvedPath || outputPath,
     onAbort: () => bridge.abort(streamId),
+    getStats: () => closedStats,
   });
 }
 
@@ -1071,10 +1074,16 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
     const blob = await sink.result(mimeType);
     checkAbort(signal);
     const elapsed = (performance.now() - started) / 1000;
+    const stats = sink.stats?.();
+    const savedPath = stats?.outputPath || sink.outputPath;
     return {
       kind: 'video',
       blob,
-      ...(sink.outputPath ? { outputPath: sink.outputPath } : {}),
+      ...(savedPath ? {
+        filePath: savedPath,
+        outputPath: savedPath,
+        ...(stats?.size != null ? { size: stats.size } : {}),
+      } : {}),
       release: () => sink.discard(),
       fileName: `${base}.${container.ext}`,
       mimeType,
@@ -1113,10 +1122,16 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
   const result = (blob) => {
     checkAbort(signal);
     const elapsed = (performance.now() - started) / 1000;
+    const stats = sink?.stats?.();
+    const savedPath = stats?.outputPath || sink?.outputPath;
     return {
       kind: 'audio',
       blob,
-      ...(sink?.outputPath ? { outputPath: sink.outputPath } : {}),
+      ...(savedPath ? {
+        filePath: savedPath,
+        outputPath: savedPath,
+        ...(stats?.size != null ? { size: stats.size } : {}),
+      } : {}),
       release: () => sink?.discard(),
       fileName: `${base}.${f.ext}`,
       mimeType: f.mime,
