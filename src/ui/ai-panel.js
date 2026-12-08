@@ -321,6 +321,11 @@ export function createAiPanel(ctx, { chat = null, services = {}, readFile = read
       if (!agent.busy) renderEmpty();
     }),
     store.on('history', () => refreshUndos()),
+    ctx.account?.onChange?.(() => {
+      if (destroyed) return;
+      renderAvailability();
+      if (isOpen && available()) renderEmpty();
+    }),
   ];
 
   /* ---------- Messages ---------- */

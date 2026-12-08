@@ -26,7 +26,10 @@ export function appBase(href = location.href) {
 }
 
 export function reviewAvailable(ctx) {
-  return ctx.library?.backend?.kind === 'puter' && Boolean(ctx.puter || (typeof puter !== 'undefined' && puter));
+  const hasPuter = Boolean(ctx.puter || (typeof puter !== 'undefined' && puter));
+  if (!hasPuter) return false;
+  if (ctx.library?.backend?.kind === 'puter') return true;
+  return Boolean(ctx.account?.env === 'desktop' && ctx.account?.user);
 }
 
 function dateLabel(ts) {
@@ -75,7 +78,18 @@ export function openShareDialog(ctx, { deps = {} } = {}) {
 
   if (!reviewAvailable(ctx)) {
     const signIn = ctx.account?.onSignIn ? h('button.btn.primary', { type: 'button' }, 'Sign in to Puter') : null;
-    signIn?.addEventListener('click', () => ctx.account.onSignIn());
+    signIn?.addEventListener('click', async () => {
+      signIn.disabled = true;
+      try {
+        const user = await ctx.account.onSignIn();
+        if (user && reviewAvailable(ctx)) {
+          dlg.close();
+          openShareDialog(ctx, { deps });
+        }
+      } finally {
+        signIn.disabled = false;
+      }
+    });
     body.replaceChildren(h('div.rv-share-message', icon('cloudOff', 28), h('p', 'Sharing for review needs a Puter account: the review copy is saved in your Puter files and reviewers sign in with theirs.')));
     footerButtons.replaceChildren(...[closeBtn, signIn].filter(Boolean));
     return dlg;

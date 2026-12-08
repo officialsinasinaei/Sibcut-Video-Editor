@@ -37,7 +37,7 @@ export function aiReady(env) {
 }
 
 /** Explain that a tool needs a Puter account, with a sign-in button when possible. */
-export function needAiDialog(account, what, { signal } = {}) {
+export function needAiDialog(account, what, { signal, onResume } = {}) {
   if (signal?.aborted) return null;
   const close = h('button.btn', { type: 'button' }, 'Close');
   const signIn = account?.onSignIn ? h('button.btn.primary', { type: 'button' }, icon('cloud', 16), 'Sign in to Puter') : null;
@@ -52,9 +52,17 @@ export function needAiDialog(account, what, { signal } = {}) {
   const onAbort = () => d.close();
   signal?.addEventListener('abort', onAbort, { once: true });
   close.addEventListener('click', () => d.close());
-  signIn?.addEventListener('click', () => {
-    d.close();
-    account.onSignIn();
+  signIn?.addEventListener('click', async () => {
+    signIn.disabled = true;
+    try {
+      const user = await account.onSignIn();
+      if (user && !signal?.aborted) {
+        d.close();
+        onResume?.();
+      }
+    } finally {
+      signIn.disabled = false;
+    }
   });
   return d;
 }
@@ -450,7 +458,13 @@ export function openScriptVideo(ctx, extra = {}) {
   if (signal.aborted) return null;
   const d = aiReady(ctx)
     ? openScriptDialog({ library: ctx.library, account: ctx.account, store: ctx.store, signal }, extra)
-    : needAiDialog(ctx.account, 'Script to video', { signal });
+    : needAiDialog(ctx.account, 'Script to video', {
+        signal,
+        onResume: () => {
+          if (owner._scriptDialog === d) owner._scriptDialog = null;
+          openScriptVideo(ctx, extra);
+        },
+      });
   owner._scriptDialog = d;
   d.result.then(() => { if (owner._scriptDialog === d) owner._scriptDialog = null; });
   return d;

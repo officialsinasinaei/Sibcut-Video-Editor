@@ -116,6 +116,17 @@ export function createAssetsPanel(ctx) {
   }
   show(current);
 
+  const offAccount = ctx.account?.onChange?.(() => {
+    for (const id of ['media', 'audio', 'text', 'captions', 'avatars']) {
+      const tab = made.get(id);
+      if (tab) {
+        tab.dispose?.();
+        made.delete(id);
+      }
+    }
+    show(current);
+  });
+
   return {
     el,
     show,
@@ -126,6 +137,7 @@ export function createAssetsPanel(ctx) {
       made.get('media')?.openImport?.();
     },
     dispose() {
+      offAccount?.();
       for (const t of made.values()) t.dispose?.();
     },
   };

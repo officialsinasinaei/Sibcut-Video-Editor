@@ -140,6 +140,30 @@ function createMainWindow() {
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' && (parsed.hostname === 'puter.com' || parsed.hostname.endsWith('.puter.com'))) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            parent: win,
+            modal: true,
+            width: 480,
+            height: 680,
+            autoHideMenuBar: true,
+            title: 'Sign in to Puter',
+            webPreferences: {
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+              webSecurity: true,
+            },
+          },
+        };
+      }
+    } catch {
+      /* ignore invalid URL */
+    }
     if (/^https?:\/\//i.test(url)) {
       shell.openExternal(url).catch(() => {});
     }

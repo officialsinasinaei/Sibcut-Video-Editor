@@ -3,7 +3,8 @@
  * timeline, with resizable splits, global shortcuts and autosave.
  */
 import { h, announce, clamp } from '../lib/dom.js';
-import { appTitle, getDesktopProjectFiles } from '../desktop/bridge.js';
+import { appTitle, isDesktop, getDesktopProjectFiles } from '../desktop/bridge.js';
+import { backupProjectToPuter } from '../desktop/puter-auth.js';
 import { openSibcutProjectFile, saveSibcutProjectFileAs, fileBaseName } from '../storage/desktop-project.js';
 import { appIcon } from '../lib/icons.js';
 import { shortcutLabel } from '../lib/platform.js';
@@ -152,6 +153,7 @@ export class Editor {
           toast(err?.message || "Couldn't save the .sibcut project file.", { kind: 'error' });
         }
       } : null,
+      backupToCloud: (account?.env === 'desktop' || isDesktop()) ? () => this.backupToCloud() : null,
     };
     this.ctx = ctx;
     this.onExit = onExit;
@@ -639,6 +641,19 @@ export class Editor {
     if (changed && relayout) {
       this.ctx.playerView.relayout?.();
       this.ctx.assets.relayout?.();
+    }
+  }
+
+  async backupToCloud() {
+    if (this._disposed) return null;
+    try {
+      await this.saver.save();
+      const res = await backupProjectToPuter(this.library, this.store.project.id, { account: this.ctx.account });
+      if (res.ok) toast(`Backed up ${res.fileName} to Puter cloud`, { kind: 'success' });
+      return res;
+    } catch (err) {
+      toast(`Could not back up to Puter: ${err?.message || err}`, { kind: 'error' });
+      return { ok: false, error: err };
     }
   }
 
