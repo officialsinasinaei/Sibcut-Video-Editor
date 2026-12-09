@@ -24,6 +24,9 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
   app: Object.freeze({
     getInfo: () => ipcRenderer.invoke('sibcut:app-info'),
   }),
+  clipboard: Object.freeze({
+    copyFile: (opts) => ipcRenderer.invoke('sibcut:clipboard-copy-file', opts),
+  }),
   launch: Object.freeze({
     consumePending: () => ipcRenderer.invoke('sibcut:launch-consume-pending'),
     readMediaFile: (filePath) => ipcRenderer.invoke('sibcut:launch-read-media', filePath),

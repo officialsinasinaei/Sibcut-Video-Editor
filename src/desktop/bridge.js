@@ -45,3 +45,7 @@ export function getDesktopPuterAuth() {
 export function getDesktopUpdater() {
   return getDesktopBridge()?.updater ?? null;
 }
+
+export function getDesktopClipboard() {
+  return getDesktopBridge()?.clipboard ?? null;
+}

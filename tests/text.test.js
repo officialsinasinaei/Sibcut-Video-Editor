@@ -4,7 +4,7 @@ import { normTextExtras, caseOf, applyCase, COLOR_KEYS, textColorAt, hexToRgb, r
 import { TEXT_PRESETS, TEXT_EFFECTS, applyTextEffect, findTextLook } from '../src/model/text-presets.js';
 import { ANIMATIONS } from '../src/model/catalog.js';
 import { BUBBLES, bubbleGeometry, drawBubble, hasBubble, shade } from '../src/engine/bubbles.js';
-import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, MAX_ARC, bidiPositions } from '../src/engine/text-layout.js';
+import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, MAX_ARC, bidiPositions, isRtlText, hasArabicScript } from '../src/engine/text-layout.js';
 import { TEXT_ANIMS, stagger, glyphState, activeWord, animKey, scrambleChar, hash01, isGlyphAnim, animMargin } from '../src/engine/text-anim.js';
 import { applyAnimations, clipLayer } from '../src/engine/scene.js';
 import { TextCache } from '../src/engine/text.js';
@@ -438,6 +438,20 @@ describe('right-to-left text drawn letter by letter', () => {
 
   it('reads a Hebrew word inside an English line right to left', () => {
     expect(seen('Say שלום now')).toBe('Say םולש now');
+  });
+
+  it('detects Persian/Arabic script and orders trailing punctuation, mixed Farsi-English, and Persian digits', () => {
+    expect(isRtlText('سلام دنیا!')).toBe(true);
+    expect(isRtlText('Hello سلام')).toBe(true);
+    expect(isRtlText('Hello world!')).toBe(false);
+    expect(hasArabicScript('سلام!')).toBe(true);
+    expect(hasArabicScript('שלום')).toBe(false);
+    expect(hasArabicScript('Hello')).toBe(false);
+
+    expect(seen('سلام.')).toBe('.مالس');
+    expect(seen('سلام، دنیا؟')).toBe('؟ایند ،مالس');
+    expect(seen('سلام world!')).toBe('!world مالس');
+    expect(seen('سال ۱۴۰۳')).toBe('۱۴۰۳ لاس');
   });
 });
 

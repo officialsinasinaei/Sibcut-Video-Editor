@@ -19,6 +19,7 @@ import { allClips } from '../../model/timeline.js';
 import { setKey, removeKey, keyIndexAt, valueAt } from '../../model/keyframes.js';
 import { caseOf, COLOR_KEYS, hasColorKeys, hexToRgb, textColorAt, dropColorKeys } from '../../model/text-style.js';
 import { rasterizeText } from '../../engine/text.js';
+import { applyTextDir } from '../../engine/text-layout.js';
 import { FONT_ACCEPT, importFontFile } from '../../media/fonts.js';
 import { segmented, section, colorField } from '../controls.js';
 import { toast } from '../dialog.js';
@@ -46,8 +47,10 @@ function textBox(view) {
   // As long as a saved project keeps, so the text does not get shorter on the next open.
   const ta = h('textarea.textarea.insp-textarea', { id, rows: 3, spellcheck: true, maxLength: TEXT_MAX });
   ta.value = view.clip.text;
+  applyTextDir(ta, view.clip.text);
   ta.addEventListener('input', () => {
     if (ta.value.length > TEXT_MAX) ta.value = ta.value.slice(0, TEXT_MAX);
+    applyTextDir(ta, ta.value);
     view.edit('Edit text', (c) => {
       // Highlighted words follow their words (word indexes shift as words come and go).
       if (c.marks?.length) {
@@ -67,7 +70,10 @@ function textBox(view) {
   });
   const sync = () => {
     const c = view.clip;
-    if (c && document.activeElement !== ta && ta.value !== c.text) ta.value = c.text;
+    if (c && document.activeElement !== ta && ta.value !== c.text) {
+      ta.value = c.text;
+      applyTextDir(ta, c.text);
+    }
   };
   return { el: ta, id, sync };
 }

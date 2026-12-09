@@ -4,7 +4,10 @@
  */
 import { h } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
-import { sliderField } from '../controls.js';
+import { selectField, sliderField } from '../controls.js';
+import { fontOptions } from '../../model/catalog.js';
+import { DEFAULT_TEXT_STYLE } from '../../model/project.js';
+import { toast } from '../dialog.js';
 import { createScope, propSection } from './common.js';
 import { DB_MIN, DB_MAX, gainToDb, dbToGain } from './audio.js';
 
@@ -77,13 +80,85 @@ export function multiView(ctx) {
     });
     fields.push(f.el);
   }
+  const withTextStyle = list.filter((c) => c.type === 'text' && c.style);
+  if (withTextStyle.length) {
+    const font = selectField({
+      label: 'Font',
+      options: fontOptions(store.project),
+      value: withTextStyle[0].style.font || DEFAULT_TEXT_STYLE.font,
+      onChange: (v) => {
+        actions.editSelected('Font', (c) => {
+          if (c.type !== 'text' || !c.style) return false;
+          c.style.font = v;
+        });
+      },
+    });
+    scope.bind(() => {
+      const c = first((x) => x.type === 'text' && x.style);
+      if (c) font.set(c.style.font || DEFAULT_TEXT_STYLE.font);
+    });
+    fields.push(font.el);
+
+    const size = sliderField({
+      label: 'Font size',
+      min: 12,
+      max: 200,
+      value: Math.round(withTextStyle[0].style.size || DEFAULT_TEXT_STYLE.size),
+      onInput: (v, final) => {
+        actions.editSelected('Font size', (c) => {
+          if (c.type !== 'text' || !c.style) return false;
+          c.style.size = v;
+          if (c.keyframes) delete c.keyframes.size;
+        }, { coalesce: 'multi-font-size' });
+        if (final) store.seal();
+      },
+    });
+    size.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 'px'));
+    scope.bind(() => {
+      const c = first((x) => x.type === 'text' && x.style);
+      if (c) size.set(Math.round(c.style.size || DEFAULT_TEXT_STYLE.size));
+    });
+    fields.push(size.el);
+  }
+  const selectedCaptions = list.filter((c) => c.type === 'text' && c.caption);
+  const closeGaps = selectedCaptions.length >= 2 ? h('button.btn.small', { type: 'button' }, 'Close subtitle gaps') : null;
+  if (closeGaps) {
+    closeGaps.addEventListener('click', () => {
+      const sel = store.selection;
+      let closed = 0;
+      store.update('Close subtitle gaps', (proj) => {
+        for (const t of proj.tracks) {
+          if (t.locked) continue;
+          const caps = t.clips.filter((c) => sel.has(c.id) && c.type === 'text' && c.caption).sort((a, b) => a.start - b.start);
+          if (caps.length < 2) continue;
+          const unselected = t.clips.filter((c) => !sel.has(c.id));
+          let cursor = caps[0].start + caps[0].duration;
+          for (let i = 1; i < caps.length; i++) {
+            const cur = caps[i];
+            if (cur.start > cursor) {
+              const blockerEnd = unselected
+                .filter((u) => u.start + u.duration <= cur.start)
+                .reduce((maxEnd, u) => Math.max(maxEnd, u.start + u.duration), 0);
+              const nextStart = Math.max(cursor, blockerEnd);
+              if (nextStart < cur.start) {
+                cur.start = nextStart;
+                closed++;
+              }
+            }
+            cursor = Math.max(cursor, cur.start + cur.duration);
+          }
+        }
+      });
+      toast(closed ? `Closed ${closed} subtitle gap${closed === 1 ? '' : 's'}.` : 'No gaps between selected subtitles.', { kind: closed ? 'success' : 'info' });
+    });
+  }
   const del = h('button.btn.small.danger', { type: 'button' }, icon('trash', 14), `Delete ${list.length} clips`);
   del.addEventListener('click', () => actions.deleteSelected());
 
   const el = h('div.multi-view',
     h('div.multi-summary', icon('layers', 20), h('div', h('p.multi-count', `${list.length} clips selected`), h('p.muted', breakdown))),
     fields.length ? propSection('Shared settings', [...fields, h('p.insp-empty', 'Changes apply to every selected clip and replace their keyframes for that setting.')]) : null,
-    h('div.insp-actions', del),
+    h('div.insp-actions', closeGaps, del),
   );
   return { el, scope };
 }

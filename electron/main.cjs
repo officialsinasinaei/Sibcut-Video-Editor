@@ -1,5 +1,6 @@
 const path = require('node:path');
 const fs = require('node:fs');
+const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('electron');
 const { registerStorageIpc } = require('./storage-ipc.cjs');
@@ -232,6 +233,29 @@ function registerIpcHandlers() {
     platform: process.platform,
     arch: process.arch,
   }));
+
+  ipcMain.handle('sibcut:clipboard-copy-file', async (_event, payload = {}) => {
+    const raw = payload?.bytes;
+    const bytes = raw instanceof Uint8Array ? raw : ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : raw instanceof ArrayBuffer ? new Uint8Array(raw) : null;
+    if (!bytes || !bytes.byteLength) throw new Error('Audio bytes are required.');
+    const safeName = path.basename(String(payload?.fileName || 'audio.wav')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'audio.wav';
+    const dir = path.join(app.getPath('temp'), 'sibcut-clipboard');
+    await fs.promises.mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, safeName);
+    await fs.promises.writeFile(filePath, bytes);
+    if (process.platform === 'win32') {
+      await new Promise((resolve, reject) => {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', 'Set-Clipboard -LiteralPath $env:SIBCUT_CLIPBOARD_FILE'],
+          { env: { ...process.env, SIBCUT_CLIPBOARD_FILE: filePath }, windowsHide: true },
+          (err) => (err ? reject(err) : resolve()),
+        );
+      });
+      return { ok: true, filePath };
+    }
+    return { ok: false, filePath };
+  });
 
   registerStorageIpc(ipcMain);
   registerMediaIpc(ipcMain);

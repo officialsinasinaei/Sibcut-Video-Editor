@@ -307,6 +307,14 @@ export const FONTS = [
   { id: 'Roboto Mono', label: 'Roboto Mono', css: "'Roboto Mono', monospace" },
 ];
 
+export function fontOptions(project = null, { includeDefault = false } = {}) {
+  return [
+    ...(includeDefault ? [{ value: '', label: 'Default (style)' }] : []),
+    ...FONTS.map((f) => ({ value: f.id, label: f.label })),
+    ...((project?.fonts || []).map((f) => ({ value: f.family, label: f.name }))),
+  ];
+}
+
 /** Text presets shown in the Text panel; values override DEFAULT_TEXT_STYLE. */
 export { TEXT_PRESETS } from './text-presets.js';
 

@@ -1,7 +1,10 @@
 .dev-media
+.scratch
 build
 dist
 release
 node_modules
 wasm/target
 public/worker
+tmp
+*.log

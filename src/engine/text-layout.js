@@ -105,9 +105,25 @@ export function lineGlyphs(line, measureSpaced, measurePlain) {
   return out;
 }
 
-// Letters of right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, NKo, ...) and of left-to-right ones.
-const RTL_CHAR = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
-const LTR_CHAR = /[0-9A-Za-z\u00C0-\u024F\u0370-\u052F\u1E00-\u1FFF]/;
+// Letters of right-to-left scripts (Hebrew, Arabic/Persian, Syriac, Thaana, NKo, ...) and of left-to-right ones.
+const ARABIC_SCRIPT = /[\u0600-\u06FF\u0750-\u077F\u0870-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+const RTL_CHAR = /[\u0590-\u05FF\u0600-\u065F\u066A-\u06EF\u06FA-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+const LTR_CHAR = /[0-9\u0660-\u0669\u06F0-\u06F9A-Za-z\u00C0-\u024F\u0370-\u052F\u1E00-\u1FFF]/;
+
+/** Whether text contains any right-to-left script characters. */
+export function isRtlText(text) {
+  return RTL_CHAR.test(String(text || ''));
+}
+
+/** Set an element's dir attribute ('rtl' or 'ltr') from its text content. */
+export function applyTextDir(el, text) {
+  if (el) el.dir = isRtlText(text) ? 'rtl' : 'ltr';
+}
+
+/** Whether text contains Persian/Arabic script characters. */
+export function hasArabicScript(text) {
+  return ARABIC_SCRIPT.test(String(text || ''));
+}
 
 /**
  * Left edges, in drawing order, of a line's glyphs (from lineGlyphs, in the

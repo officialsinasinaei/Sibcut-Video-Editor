@@ -4,7 +4,9 @@ import {
   parseSubtitles, subtitleText, toSrt, buildCaptionClips, captionCues, splitForTranscription, lineCharsFor, CAPTION_POSITIONS,
   mixdown,
 } from '../src/media/transcribe.js';
-import { captionsTab } from '../src/ui/panels/captions.js';
+import { captionsTab, GEMINI_SRT_PROMPT } from '../src/ui/panels/captions.js';
+import { exportProject } from '../src/engine/exporter.js';
+import { multiView } from '../src/ui/inspector/multi.js';
 import { EditorStore } from '../src/model/store.js';
 import { createActions } from '../src/ui/actions.js';
 import { setPref } from '../src/ui/prefs.js';
@@ -14,8 +16,23 @@ import { TEXT_PRESETS } from '../src/model/catalog.js';
 
 const W = (text, start, end) => ({ text, start, end });
 
-// Decoding needs WebCodecs; the Generate test only needs a mix to hand on.
-vi.mock('../src/media/transcribe.js', async (orig) => ({ ...(await orig()), mixdown: vi.fn(async () => new Float32Array(16000)) }));
+// Decoding needs WebCodecs; the Generate test only needs a mix / proxy to hand on.
+vi.mock('../src/media/transcribe.js', async (orig) => {
+  const mod = await orig();
+  return {
+    ...mod,
+    mixdown: vi.fn(async () => new Float32Array(16000)),
+    buildCaptionClips: vi.fn(mod.buildCaptionClips),
+  };
+});
+
+vi.mock('../src/engine/exporter.js', async (orig) => {
+  const mod = await orig();
+  return {
+    ...mod,
+    exportProject: vi.fn(async () => ({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) })),
+  };
+});
 
 describe('groupWords', () => {
   it('caps words per caption', () => {
@@ -193,6 +210,27 @@ describe('subtitle files', () => {
     expect(srt).toBe('1\n00:00:00,000 --> 00:00:01,234\nFirst\n\n2\n01:01:01,500 --> 01:01:02,000\nSecond\nline\n');
     expect(parseSubtitles(srt)).toEqual(cues.slice(0, 2));
   });
+
+  it('strips markdown code fences and surrounding prose from Gemini responses', () => {
+    const raw = [
+      'Sure! Here is the transcription (example 00:00:01 --> 00:00:02):',
+      '```srt',
+      '1',
+      '00:00:00,500 --> 00:00:02,800',
+      'سلام، خوش آمدید!',
+      '',
+      '2',
+      '00:00:03,000 --> 00:00:05,500',
+      'Welcome to Sibcut video editor.',
+      '```',
+      'Hope this helps!',
+    ].join('\n');
+    expect(parseSubtitles(raw)).toEqual([
+      { start: 0.5, end: 2.8, text: 'سلام، خوش آمدید!' },
+      { start: 3, end: 5.5, text: 'Welcome to Sibcut video editor.' },
+    ]);
+    expect(parseSubtitles('Here is some plain chatter with no subtitles.')).toEqual([]);
+  });
 });
 
 describe('buildCaptionClips', () => {
@@ -292,26 +330,193 @@ describe('Generate captions in the Captions tab', () => {
     }
   });
 
-  it('Generate adds captions from the speech', async () => {
+  it('renders Auto-generate without Puter sign-in, exports 360p 10fps MP4 proxy, and copies the Gemini prompt', async () => {
     setPref('captionOpts', {});
-    globalThis.puter = { ai: {} };
-    globalThis.__vsFakeTranscript = async () => [W('Hello', 0.2, 0.5), W('there', 0.6, 0.9)];
     const p = fixture();
     onMain(p, clip('video', 0, 6));
     const store = new EditorStore(p);
-    const ctx = { store, player: null, library: { backend: { kind: 'puter' } }, account: {} };
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
     ctx.actions = createActions(ctx);
     const tab = captionsTab(ctx);
     document.body.append(tab.el);
-    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const gen = [...tab.el.querySelectorAll('.cap-form button')].find((b) => b.textContent === 'Generate');
-    gen.click();
-    await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption)).toHaveLength(1));
-    expect(store.project.tracks.flatMap((t) => t.clips).find((c) => c.caption).text).toBe('Hello there');
-    expect(err).not.toHaveBeenCalled();
-    expect(mixdown).toHaveBeenCalled();
-    expect(gen.disabled).toBe(false);
-    err.mockRestore();
+
+    expect(tab.el.textContent).not.toContain('Sign in to generate captions');
+    const geminiLink = tab.el.querySelector('a[href="https://gemini.google.com/app"]');
+    expect(geminiLink).toBeTruthy();
+
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const copyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Copy prompt'));
+    expect(copyBtn).toBeTruthy();
+    copyBtn.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(writeText.mock.calls[0][0]).toContain('.srt');
+
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:proxy-test');
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const exportBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Export video proxy'));
+    expect(exportBtn).toBeTruthy();
+    exportBtn.click();
+    await vi.waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
+    expect(exportProject).toHaveBeenCalledWith(
+      expect.any(Object),
+      ctx.library,
+      expect.objectContaining({ format: 'mp4', codec: 'avc', resolution: 360, fps: 10, bitrate: 'small', includeAudio: true }),
+      expect.objectContaining({ kind: 'video', target: 'memory' }),
+    );
+    const proxyBlob = createObjectURL.mock.calls[0][0];
+    expect(proxyBlob).toBeInstanceOf(Blob);
+    expect(proxyBlob.type).toBe('video/mp4');
+
+    createObjectURL.mockRestore();
+    revokeObjectURL.mockRestore();
+    clickSpy.mockRestore();
+    tab.dispose?.();
+  });
+
+  it('pastes fenced Gemini SRT, respects Replace/Keep-both, locked tracks, look, and single-step undo', async () => {
+    setPref('captionOpts', { preset: 'yellow-caption', position: 'top', captionStyle: 'word-pop' });
+    const p = fixture();
+    p.tracks.push({ id: 't-old', kind: 'text', locked: false, hidden: false, muted: false, clips: buildCaptionClips([{ start: 0, end: 1, text: 'Old caption' }]) });
+    p.tracks.push({ id: 't-lock', kind: 'text', locked: true, hidden: false, muted: false, clips: buildCaptionClips([{ start: 0, end: 1, text: 'Locked caption' }]) });
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const ta = tab.el.querySelector('textarea.cap-paste');
+    const applyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Apply captions'));
+
+    // Invalid/empty input shows error without mutating timeline or opening dialog
+    ta.value = 'Just chatting, no SRT cues here.';
+    applyBtn.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('No valid captions were found'));
+    expect(document.querySelector('dialog[open]')).toBeNull();
+    expect(store.history.undoStack).toHaveLength(0);
+
+    // Valid fenced Gemini output with Farsi + English
+    ta.value = 'Here are your captions:\n```srt\n1\n00:00:01,000 --> 00:00:03,000\nسلام دنیا\n\n2\n00:00:03,500 --> 00:00:05,000\nHello world\n```\nDone!';
+    applyBtn.click();
+    await vi.waitFor(() => expect(document.querySelector('dialog[open]')).not.toBeNull());
+    [...document.querySelectorAll('dialog button')].find((b) => b.textContent === 'Replace').click();
+    await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption).map((c) => c.text)).toEqual(['سلام دنیا', 'Hello world', 'Locked caption']));
+
+    const added = store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption && c.text !== 'Locked caption');
+    expect(added[0].transform.y).toBe(CAPTION_POSITIONS.top);
+    expect(store.history.undoStack).toHaveLength(1);
+    store.undo();
+    expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption).map((c) => c.text)).toEqual(['Old caption', 'Locked caption']);
+
+    tab.dispose?.();
+  });
+
+  it('loads a dropped .srt file in Auto-generate', async () => {
+    setPref('captionOpts', {});
+    const p = fixture();
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const wrap = tab.el.querySelector('.cap-paste-wrap');
+    const file = new File(['1\n00:00:00,000 --> 00:00:02,000\nDropped cue\n'], 'subs.srt', { type: 'application/x-subrip' });
+    const drop = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, 'dataTransfer', { value: { files: [file], types: ['Files'] } });
+    wrap.dispatchEvent(drop);
+
+    await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption).map((c) => c.text)).toEqual(['Dropped cue']));
+    tab.dispose?.();
+  });
+
+  it('instructs Gemini to output word-by-word srt, verify sync with speaker/video, and keep cues within video duration', () => {
+    expect(GEMINI_SRT_PROMPT).toMatch(/word by word/i);
+    expect(GEMINI_SRT_PROMPT).not.toMatch(/non-overlapping/i);
+    expect(GEMINI_SRT_PROMPT).toMatch(/English script/i);
+    expect(GEMINI_SRT_PROMPT).toMatch(/speaker/i);
+    expect(GEMINI_SRT_PROMPT).toMatch(/duration of the video/i);
+    expect(GEMINI_SRT_PROMPT).toContain('```srt');
+  });
+
+  it('shows an error toast and leaves the timeline untouched when all parsed cues are dropped', async () => {
+    setPref('captionOpts', {});
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+    buildCaptionClips.mockReturnValueOnce([]);
+
+    const p = fixture();
+    onMain(p, clip('video', 0, 10));
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const ta = tab.el.querySelector('textarea.cap-paste');
+    const applyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Apply captions'));
+    const raw = '1\n00:00:01,000 --> 00:00:02,000\nDropped cue\n';
+    ta.value = raw;
+    applyBtn.click();
+
+    await vi.waitFor(() => {
+      const errors = [...document.querySelectorAll('.toast.error')];
+      expect(errors.some((e) => e.textContent.includes('No valid timed captions were found.'))).toBe(true);
+    });
+    expect([...document.querySelectorAll('.toast.success')].some((t) => /Added 0|Imported 0/.test(t.textContent))).toBe(false);
+    expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption)).toHaveLength(0);
+    expect(store.history.canUndo()).toBe(false);
+    expect(ta.value).toBe(raw);
+
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+    tab.dispose?.();
+  });
+
+  it('cancels an active video proxy job when switching to another Captions sub-tab', async () => {
+    setPref('captionOpts', {});
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+
+    let resolveExport = null;
+    let exportSignal = null;
+    exportProject.mockImplementationOnce(async (_proj, _lib, _settings, opts = {}) => {
+      exportSignal = opts.signal;
+      return new Promise((r) => { resolveExport = r; });
+    });
+
+    const p = fixture();
+    onMain(p, clip('video', 0, 10));
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:proxy');
+    const exportBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Export video proxy'));
+    exportBtn.click();
+
+    await vi.waitFor(() => expect(exportSignal).toBeTruthy());
+    expect(exportSignal.aborted).toBe(false);
+    expect(exportBtn.disabled).toBe(true);
+
+    // Switch to another sub-tab inside Captions
+    [...tab.el.querySelectorAll('.asset-cat')].find((b) => b.textContent === 'Styles').click();
+    expect(exportSignal.aborted).toBe(true);
+
+    // Late resolution must not trigger a download or toast
+    resolveExport({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect([...document.querySelectorAll('.toast.success')].filter((t) => t.textContent.includes('Video proxy exported'))).toHaveLength(0);
+
+    // Switching back to Generate shows controls ready for a new job
+    [...tab.el.querySelectorAll('.asset-cat')].find((b) => b.textContent === 'Generate').click();
+    const generateBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Export video proxy'));
+    expect(generateBtn.disabled).toBe(false);
+    expect(tab.el.querySelector('.cap-progress').hidden).toBe(true);
+
+    createObjectURL.mockRestore();
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
     tab.dispose?.();
   });
 });
@@ -382,6 +587,168 @@ describe('Translate captions', () => {
       expect(store.project.tracks.flatMap((t) => t.clips).map((c) => c.text)).toEqual(['Hello']);
       expect(store.history.canUndo(), how).toBe(false);
       tab.dispose?.();
+    }
+  });
+});
+
+describe('Farsi / RTL captions', () => {
+  afterEach(() => {
+    document.body.replaceChildren();
+  });
+
+  it('handles Persian punctuation in groupWords and preserves ZWNJ when wrapping', () => {
+    const words = [W('سلام', 0, 0.2), W('،', 0.2, 0.2), W('خوبی', 0.3, 0.5), W('؟', 0.5, 0.5), W('بله', 0.8, 1.0)];
+    expect(groupWords(words, { maxWords: 6 }).map((c) => c.text)).toEqual(['سلام، خوبی؟', 'بله']);
+    expect(wrapCaption('من می‌خواهم یک ویدیو بسازم', 14)).toBe('من می‌خواهم یک\nویدیو بسازم');
+  });
+
+  it('sets dir="rtl" on Persian and mixed Farsi-English caption rows and keeps pure English ltr', () => {
+    const p = createProject();
+    p.tracks.unshift({
+      id: 'tc',
+      kind: 'text',
+      locked: false,
+      hidden: false,
+      muted: false,
+      clips: buildCaptionClips([
+        { start: 0, end: 1, text: 'Hello world!' },
+        { start: 1, end: 2, text: 'سلام دنیا!' },
+        { start: 2, end: 3, text: 'AI در فارسی؟' },
+      ]),
+    });
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'puter' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+    [...tab.el.querySelectorAll('.asset-cat')].find((b) => b.textContent === 'Captions').click();
+
+    const boxes = [...tab.el.querySelectorAll('.cap-text')];
+    expect(boxes.map((b) => b.dir)).toEqual(['ltr', 'rtl', 'rtl']);
+
+    boxes[0].value = 'سلام!';
+    boxes[0].dispatchEvent(new Event('input', { bubbles: true }));
+    expect(boxes[0].dir).toBe('rtl');
+    tab.dispose?.();
+  });
+
+  it('removes Caption files tab, supports font/size/words-per-caption before Apply, and copies audio to desktop clipboard', async () => {
+    setPref('captionOpts', {});
+    const copyFile = vi.fn(async () => ({ ok: true, filePath: 'C:\\temp\\audio.wav' }));
+    const prevDesktop = window.sibcutDesktop;
+    window.sibcutDesktop = { isDesktop: true, clipboard: { copyFile } };
+    try {
+      const p = fixture();
+      onMain(p, clip('video', 0, 6));
+      const store = new EditorStore(p);
+      const ctx = { store, player: null, library: { backend: { kind: 'local' }, mediaBlob: async () => new Blob([new Uint8Array(100)]) }, account: {} };
+      ctx.actions = createActions(ctx);
+      const tab = captionsTab(ctx);
+      document.body.append(tab.el);
+      tab.el.querySelector('[data-cat=auto]')?.click();
+
+      expect(tab.el.querySelector('[data-cat=files]')).toBeNull();
+      expect([...tab.el.querySelectorAll('.asset-cat')].some((b) => b.textContent === 'Caption files')).toBe(false);
+
+      const copyAudioBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Copy video proxy'));
+      expect(copyAudioBtn).toBeTruthy();
+      copyAudioBtn.click();
+      await vi.waitFor(() => expect(copyFile).toHaveBeenCalledTimes(1));
+      expect(copyFile.mock.calls[0][0].fileName).toMatch(/-proxy\.mp4$/);
+
+      const selects = [...tab.el.querySelectorAll('select.select')];
+      const fontSelect = selects.find((s) => [...s.options].some((o) => o.value === 'Poppins'));
+      expect(fontSelect).toBeTruthy();
+      fontSelect.value = 'Poppins';
+      fontSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+      const numInputs = [...tab.el.querySelectorAll('input[type=range]')];
+      const sizeInput = numInputs.find((i) => Number(i.max) === 200);
+      const wordsInput = numInputs.find((i) => Number(i.max) === 8);
+      expect(sizeInput).toBeTruthy();
+      expect(wordsInput).toBeTruthy();
+
+      sizeInput.value = '42';
+      sizeInput.dispatchEvent(new Event('input', { bubbles: true }));
+      wordsInput.value = '1';
+      wordsInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const ta = tab.el.querySelector('textarea.cap-paste');
+      ta.value = '```srt\n1\n00:00:00,000 --> 00:00:00,500\nسلام\n\n2\n00:00:00,500 --> 00:00:01,000\nدنیا\n```';
+      const applyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Apply captions'));
+      applyBtn.click();
+
+      await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption)).toHaveLength(2));
+      const added = store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption);
+      expect(added.map((c) => c.text)).toEqual(['سلام', 'دنیا']);
+      expect(added[0].style.font).toBe('Poppins');
+      expect(added[0].style.size).toBe(42);
+      expect(added[1].style.font).toBe('Poppins');
+      expect(added[1].style.size).toBe(42);
+
+      // Multi-clip inspector lets user change Font and Font size together after Apply
+      store.select([added[0].id, added[1].id]);
+      const multi = multiView({ store, actions: ctx.actions });
+      document.body.append(multi.el);
+      const multiFont = [...multi.el.querySelectorAll('select.select')].find((s) => [...s.options].some((o) => o.value === 'Inter'));
+      const multiSize = [...multi.el.querySelectorAll('input[type=range]')].find((i) => Number(i.max) === 200);
+      expect(multiFont).toBeTruthy();
+      expect(multiSize).toBeTruthy();
+      multiFont.value = 'Inter';
+      multiFont.dispatchEvent(new Event('change', { bubbles: true }));
+      multiSize.value = '60';
+      multiSize.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(added[0].style.font).toBe('Inter');
+      expect(added[1].style.font).toBe('Inter');
+      expect(added[0].style.size).toBe(60);
+      expect(added[1].style.size).toBe(60);
+
+      // Close subtitle gaps pulls later captions backward to stick to earlier ones without changing durations
+      const gapBtn = [...multi.el.querySelectorAll('button')].find((b) => b.textContent === 'Close subtitle gaps');
+      expect(gapBtn).toBeTruthy();
+      const dur0 = added[0].duration;
+      const dur1 = added[1].duration;
+      store.update('Shift', () => { added[1].start = added[0].start + added[0].duration + 400_000; });
+      gapBtn.click();
+      expect(added[0].duration).toBe(dur0);
+      expect(added[1].duration).toBe(dur1);
+      expect(added[1].start).toBe(added[0].start + added[0].duration);
+
+      multi.scope.dispose();
+      tab.dispose?.();
+    } finally {
+      if (prevDesktop === undefined) delete window.sibcutDesktop;
+      else window.sibcutDesktop = prevDesktop;
+    }
+  });
+
+  it('never falls back to download in Desktop Shell if clipboard copy fails', async () => {
+    setPref('captionOpts', {});
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+    const copyFile = vi.fn(async () => ({ ok: false }));
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
+    const prevDesktop = window.sibcutDesktop;
+    window.sibcutDesktop = { isDesktop: true, clipboard: { copyFile } };
+    try {
+      const p = fixture();
+      onMain(p, clip('video', 0, 6));
+      const store = new EditorStore(p);
+      const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+      ctx.actions = createActions(ctx);
+      const tab = captionsTab(ctx);
+      document.body.append(tab.el);
+      tab.el.querySelector('[data-cat=auto]')?.click();
+
+      const copyAudioBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Copy video proxy'));
+      copyAudioBtn.click();
+      await vi.waitFor(() => expect(copyFile).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Couldn't copy video proxy"));
+      expect(createObjectURL).not.toHaveBeenCalled();
+      tab.dispose?.();
+    } finally {
+      createObjectURL.mockRestore();
+      if (prevDesktop === undefined) delete window.sibcutDesktop;
+      else window.sibcutDesktop = prevDesktop;
     }
   });
 });

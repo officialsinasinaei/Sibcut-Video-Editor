@@ -9,7 +9,7 @@ import { icon } from '../../lib/icons.js';
 import { US } from '../../lib/time.js';
 import { uid } from '../../lib/ids.js';
 import { makeClip, DEFAULT_TEXT_STYLE } from '../../model/project.js';
-import { TEXT_PRESETS } from '../../model/catalog.js';
+import { fontOptions, TEXT_PRESETS } from '../../model/catalog.js';
 import * as T from '../../model/timeline.js';
 import { tabLayout, emptyState } from './common.js';
 import { selectField, segmented, sliderField, switchField } from '../controls.js';
@@ -18,8 +18,13 @@ import { showMenu } from '../menu.js';
 import { prefs, setPref } from '../prefs.js';
 import {
   LANGUAGES, CAPTION_POSITIONS, STT_RATE, groupWords, buildCaptionClips, lineCharsFor, captionCues,
-  parseSubtitles, subtitleText, toSrt, mixdown, transcribeMix, clipsForScope, errorMessage, wrapCaption,
+  parseSubtitles, segmentsToWords, subtitleText, toSrt, mixdown, transcribeMix, clipsForScope, errorMessage, wrapCaption,
+  splitForTranscription,
 } from '../../media/transcribe.js';
+import { encodeWav } from '../../media/wav.js';
+import { downloadBlob } from '../../storage/bundle.js';
+import { getDesktopClipboard } from '../../desktop/bridge.js';
+import { exportProject } from '../../engine/exporter.js';
 import { aiAvailable, synthesize, addSpeechToTimeline } from '../../media/tts.js';
 import { lyricsFromClip, songClips, LYRIC_STYLE } from '../../media/lyrics.js';
 import { transcriptPanel } from './transcript.js';
@@ -27,10 +32,11 @@ import { translateLines, emojiForLines, keywordsForLines } from '../../media/tra
 import { CAPTION_STYLES, applyCaptionStyle } from '../../model/caption-styles.js';
 import { pickKeywords } from '../../model/text-marks.js';
 import { lookCanvas, hoverAnimateLook } from '../text-thumbs.js';
+import { applyTextDir } from '../../engine/text-layout.js';
 import { tileGrid, tile } from './common.js';
 import '../../styles/audio.css';
 
-const DEFAULT_OPTS = { language: 'auto', scope: 'main', preset: 'yellow-caption', maxWords: 5, position: 'bottom', lyricsStyle: LYRIC_STYLE, lyricsPosition: 'bottom', lyricsIsolate: true };
+const DEFAULT_OPTS = { language: 'auto', scope: 'main', preset: 'yellow-caption', font: null, fontSize: null, maxWords: 5, position: 'bottom', lyricsStyle: LYRIC_STYLE, lyricsPosition: 'bottom', lyricsIsolate: true };
 
 const isCaption = (c) => c.type === 'text' && c.caption;
 const editingContext = (store) => JSON.stringify([store.project.id, store.project.timelineId, ...(store.nest || []).map((f) => f.id)]);
@@ -78,14 +84,43 @@ async function askReplace(store, { signal } = {}) {
   }
 }
 
+function presetSize(presetId) {
+  const p = TEXT_PRESETS.find((x) => x.id === presetId);
+  return Math.round(p?.style?.size || DEFAULT_TEXT_STYLE.size);
+}
+
+function resolvePreset(presetId, { font = null, fontSize = null } = {}) {
+  const p = TEXT_PRESETS.find((x) => x.id === presetId);
+  if (!p) return null;
+  return {
+    ...p,
+    style: {
+      ...(p.style || {}),
+      ...(font ? { font } : {}),
+      ...(fontSize ? { size: fontSize } : {}),
+    },
+  };
+}
+
+function clampWords(n) {
+  return Math.min(8, Math.max(1, n || 5));
+}
+
 /** Put caption cues (seconds) on one new text track in a single undo step. */
-function applyCaptions(ctx, cues, { mode, preset, position, wrap = true, label = 'Generate captions', captionStyle = null }) {
+function applyCaptions(ctx, cues, { mode, preset, position, font = null, fontSize = null, wrap = true, label = 'Generate captions', captionStyle = null, offset = 0 }) {
   const { store } = ctx;
-  const p = TEXT_PRESETS.find((x) => x.id === preset);
-  const clips = buildCaptionClips(cues, { presetId: preset, position, lineChars: wrap ? lineCharsFor(p, store.project.settings.width) : 0 });
+  const effectivePreset = resolvePreset(preset, { font, fontSize });
+  const clips = buildCaptionClips(cues, { presetId: preset, position, lineChars: wrap ? lineCharsFor(effectivePreset, store.project.settings.width) : 0, offset });
   if (!clips.length) return 0;
   const look = CAPTION_STYLES.find((x) => x.id === captionStyle);
   if (look) for (const c of clips) applyCaptionStyle(c, look, DEFAULT_TEXT_STYLE, store.project.settings.width);
+  if (font || fontSize) {
+    for (const c of clips) {
+      if (!c.style) continue;
+      if (font) c.style.font = font;
+      if (fontSize) c.style.size = fontSize;
+    }
+  }
   store.update(label, (proj) => {
     if (mode === 'replace') for (const t of proj.tracks) t.clips = t.clips.filter((c) => !isCaption(c) || t.locked);
     const track = T.addTrack(proj, 'text');
@@ -146,14 +181,36 @@ function fieldRow(label, control, id) {
   return h('div.field', h('span.field-label', { id }, label), control);
 }
 
-/** Style and position controls bound to opts (shared by auto and import). */
-function styleControls(opts, save) {
+/** Style, font, size and position controls bound to opts. */
+function styleControls(opts, save, project = null) {
+  const size = sliderField({
+    label: 'Size',
+    min: 12,
+    max: 200,
+    value: opts.fontSize || presetSize(opts.preset),
+    onInput: (v) => {
+      opts.fontSize = v;
+      save();
+    },
+  });
+  size.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 'px'));
   const style = selectField({
     label: 'Style',
     options: TEXT_PRESETS.map((p) => ({ value: p.id, label: p.label })),
     value: opts.preset,
     onChange: (v) => {
       opts.preset = v;
+      opts.fontSize = null;
+      size.set(presetSize(v));
+      save();
+    },
+  });
+  const font = selectField({
+    label: 'Font',
+    options: fontOptions(project, { includeDefault: true }),
+    value: opts.font || '',
+    onChange: (v) => {
+      opts.font = v || null;
       save();
     },
   });
@@ -168,9 +225,11 @@ function styleControls(opts, save) {
     },
   });
   return {
-    els: [style.el, fieldRow('Position', pos.el, posId)],
+    els: [style.el, font.el, size.el, fieldRow('Position', pos.el, posId)],
     sync() {
       style.set(opts.preset);
+      font.set(opts.font || '');
+      size.set(opts.fontSize || presetSize(opts.preset));
       pos.set(opts.position);
     },
   };
@@ -200,103 +259,413 @@ function signInState(ctx, title, text) {
   return { el: emptyState('user', title, text, btn), sync() {} };
 }
 
+export const GEMINI_APP_URL = 'https://gemini.google.com/app';
+export const GEMINI_SRT_PROMPT = [
+  'Transcribe the attached video verbatim word by word in its original spoken language (Farsi/Persian, English, or mixed Farsi-English) without translating.',
+  'Output ONLY a valid SubRip (.srt) subtitle file inside a fenced ```srt code block with ONE word per cue and accurate timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm).',
+  'Keep English words spoken inside Farsi sentences in English script (Latin letters) exactly as heard—do not transliterate them into Persian.',
+  'After generating the subtitles, check each word against the video and the speaker so every word is accurately synced, and ensure no subtitle cue extends past the total duration of the video.',
+  'Attach trailing punctuation (such as commas, periods, or Persian ؟/،) to the word it follows, and keep numbers exact.',
+  'Do not include any introduction, explanation, or extra text outside the ```srt code block.',
+].join('\n');
+
+async function deliverMediaFile(blob, filename) {
+  const clipBridge = getDesktopClipboard();
+  if (clipBridge?.copyFile) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const res = await clipBridge.copyFile({ bytes, fileName: filename });
+    if (!res?.ok) throw new Error("Couldn't copy video proxy to the Windows clipboard.");
+    return 'clipboard';
+  }
+  downloadBlob(blob, filename);
+  return 'download';
+}
+
+function formatRangeTime(sec) {
+  const total = Math.max(0, Math.round(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
+}
+
 function autoPanel(ctx, opts, save) {
   const { store } = ctx;
-  if (!aiAvailable(ctx)) return signInState(ctx, 'Sign in to generate captions', 'Generated captions turn speech into text with Puter AI, so they need a Puter account. You can still import subtitle files or add captions by hand.');
-  const lang = selectField({ label: 'Spoken language', options: LANGUAGES, value: opts.language, onChange: (v) => { opts.language = v; save(); } });
   const scope = segmented({
     label: 'Listen to',
     options: [{ value: 'main', label: 'Base track' }, { value: 'all', label: 'All audio' }],
     value: opts.scope,
     onChange: (v) => { opts.scope = v; save(); },
   });
-  const words = sliderField({ label: 'Max words per caption', min: 1, max: 12, step: 1, value: opts.maxWords, onInput: (v) => { opts.maxWords = v; save(); } });
-  const styles = styleControls(opts, save);
-  const generate = h('button.btn.primary.block', { type: 'button' }, icon('magic', 16), 'Generate');
-  generate.addEventListener('click', () => run());
+  const styles = styleControls(opts, save, store.project);
+  const words = sliderField({
+    label: 'Words per caption',
+    min: 1,
+    max: 8,
+    value: clampWords(opts.maxWords),
+    onInput: (v) => {
+      opts.maxWords = v;
+      save();
+    },
+  });
+  const canCopyAudio = Boolean(getDesktopClipboard()?.copyFile);
+  const exportBtn = h('button.btn.primary.block', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 16), canCopyAudio ? 'Copy video proxy' : 'Export video proxy (.mp4)');
+  const copyBtn = h('button.btn.block', { type: 'button' }, icon('copy', 16), 'Copy prompt');
+  const openGemini = h('a.btn.block', { href: GEMINI_APP_URL, target: '_blank', rel: 'noopener noreferrer' }, icon('share', 16), 'Open Gemini');
 
-  const STEPS = ['Preparing audio', 'Transcribing', 'Creating captions'];
-  const { el: progress, cancel, setStep } = stepProgress(STEPS, 'Generating captions');
+  const partsList = h('div.cap-parts', { hidden: true, role: 'list', 'aria-label': 'Audio parts' });
+  const partSelectId = `cap-part-${Math.random().toString(36).slice(2, 7)}`;
+  const partSelect = h('select.select.cap-part-select', { id: partSelectId });
+  const partField = h('div.field.select-field.cap-part-field', { hidden: true }, h('label.field-label', { for: partSelectId }, 'Audio part'), partSelect);
+
+  const pasteInput = h('textarea.cap-paste', {
+    rows: 4,
+    placeholder: 'Paste Gemini’s .srt response here, or drop a .srt / .vtt file…',
+    'aria-label': 'Paste SRT or VTT captions',
+  });
+  const fileInput = h('input', { type: 'file', accept: '.srt,.vtt,text/vtt,application/x-subrip', hidden: true, tabindex: '-1', 'aria-hidden': 'true' });
+  const loadBtn = h('button.btn.small', { type: 'button' }, icon('import', 14), 'Load .srt / .vtt');
+  const applyBtn = h('button.btn.primary.block', { type: 'button' }, icon('captions', 16), 'Apply captions');
+
+  const STEPS = ['Rendering proxy', 'Copying video'];
+  const { el: progress, cancel, setStep } = stepProgress(STEPS, 'Preparing video proxy');
   let job = null;
+  let picker = null;
   let disposed = false;
-  const current = (task) => !disposed && job === task && !task.controller.signal.aborted;
+  let parts = [];
+  let partsSource = null;
+  let activePartIndex = 0;
+  const current = (task) => !disposed && job === task && !task.controller.signal.aborted && editingContext(store) === task.source;
+
+  function syncActivePartRow() {
+    for (const row of partsList.querySelectorAll('.cap-part-row')) {
+      row.classList.toggle('active', Number(row.dataset.part) === activePartIndex);
+    }
+  }
+
+  function setParts(nextParts, source) {
+    parts = nextParts;
+    partsSource = source;
+    activePartIndex = 0;
+    const multi = parts.length > 1;
+    partsList.hidden = !multi;
+    partField.hidden = !multi;
+    if (!multi) {
+      partsList.replaceChildren();
+      partSelect.replaceChildren();
+      return;
+    }
+    const rows = [];
+    const options = [];
+    for (const p of parts) {
+      const range = `${formatRangeTime(p.offset)} – ${formatRangeTime(p.end)}`;
+      const partActionBtn = h('button.btn.small', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 14), canCopyAudio ? 'Copy' : 'Download');
+      partActionBtn.addEventListener('click', async () => {
+        try {
+          const via = await deliverMediaFile(p.wav, p.filename);
+          activePartIndex = p.index;
+          partSelect.value = String(p.index);
+          syncActivePartRow();
+          toast(via === 'clipboard' ? `Part ${p.index + 1} (${range}) copied. Paste it in Gemini.` : `Part ${p.index + 1} (${range}) downloaded.`, { kind: 'info' });
+        } catch (err) {
+          toast(errorMessage(err, "Couldn't copy media."), { kind: 'error' });
+        }
+      });
+      rows.push(h('div.cap-part-row', { role: 'listitem', 'data-part': String(p.index) },
+        h('div.cap-part-info',
+          h('span.cap-part-name', `Part ${p.index + 1}`),
+          h('span.cap-part-range', range),
+        ),
+        partActionBtn,
+      ));
+      options.push(h('option', { value: String(p.index) }, `Part ${p.index + 1} (${range})`));
+    }
+    partsList.replaceChildren(...rows);
+    partSelect.replaceChildren(...options);
+    partSelect.value = '0';
+    syncActivePartRow();
+  }
+
+  partSelect.addEventListener('change', () => {
+    activePartIndex = Number(partSelect.value) || 0;
+    syncActivePartRow();
+  });
+
+  const offPartsContext = store.on('change', () => {
+    if (parts.length && editingContext(store) !== partsSource) setParts([], null);
+  });
+
+  function setBusy(busy) {
+    exportBtn.disabled = busy;
+    applyBtn.disabled = busy;
+    loadBtn.disabled = busy;
+  }
+
   function finish(task) {
     task.off?.();
     task.off = null;
     if (job !== task) return;
     job = null;
-    generate.disabled = false;
+    setBusy(false);
     progress.hidden = true;
   }
-  function cancelJob(message) {
+
+  function cancelJob(message, focusTarget = null) {
     if (!job) return;
     const task = job;
     finish(task);
     task.controller.abort();
+    if (focusTarget && !disposed) focusTarget.focus();
     if (message && !disposed) toast(message, { kind: 'info' });
   }
-  cancel.addEventListener('click', () => {
-    const hadFocus = progress.contains(document.activeElement);
-    cancelJob('Captions cancelled.');
-    if (hadFocus) generate.focus();
-  });
 
-  async function run() {
-    if (job || disposed) return;
-    if (!clipsForScope(store.project, opts.scope).length) {
-      toast(opts.scope === 'main' ? 'The base track has no sound. Choose All audio, or add clips with sound.' : 'There is no audio in this project to caption.', { kind: 'info' });
-      return;
-    }
-    // Claim the job before its prompt, so repeated clicks cannot start two jobs.
+  function beginJob(cancelMessage) {
     const task = { controller: new AbortController(), source: editingContext(store), off: null };
     job = task;
     task.off = store.on('change', () => {
-      if (job === task && editingContext(store) !== task.source) cancelJob(CONTEXT_CHANGED);
+      if (job === task && editingContext(store) !== task.source) cancelJob(cancelMessage);
     });
+    return task;
+  }
+
+  cancel.addEventListener('click', () => {
+    const hadFocus = progress.contains(document.activeElement);
+    cancelJob('Audio export cancelled.', hadFocus ? exportBtn : null);
+  });
+
+  exportBtn.addEventListener('click', async () => {
+    if (job || disposed) return;
+    if (T.projectDuration(store.project) <= 0) {
+      toast('The timeline is empty. Add some media first.', { kind: 'info' });
+      return;
+    }
+    const task = beginJob(CONTEXT_CHANGED);
     const { signal } = task.controller;
-    let said = -1;
+    setBusy(true);
+    progress.hidden = false;
+    setStep(0, 0);
+    announce(STEPS[0]);
     try {
-      const mode = await askReplace(store, { signal });
-      if (!mode || !current(task)) return;
-      generate.disabled = true;
-      progress.hidden = false;
-      const n = await generateCaptions(ctx, opts, { mode, signal, onStep: (i, f) => {
-        if (!current(task)) return;
-        setStep(i, f);
-        if (i !== said) announce(STEPS[(said = i)]);
-      } });
+      const project = structuredClone(store.project);
+      const res = await exportProject(
+        project,
+        ctx.library,
+        { format: 'mp4', codec: 'avc', resolution: 360, fps: 10, bitrate: 'small', includeAudio: true, audioOptional: true },
+        { kind: 'video', target: 'memory', signal, onProgress: (f) => { if (current(task)) setStep(0, Math.min(1, f)); } },
+      );
       if (!current(task)) return;
-      if (!n) toast('No speech was found in the audio.', { kind: 'info' });
-      else toast(`Added ${n} caption${n === 1 ? '' : 's'}.`, { kind: 'success' });
+      setParts([], null);
+      setStep(1, 0.5);
+      announce(STEPS[1]);
+      const baseName = store.project.name || 'captions';
+      const via = await deliverMediaFile(res.blob, `${baseName}-proxy.mp4`);
+      if (!current(task)) return;
+      setStep(1, 1);
+      toast(via === 'clipboard' ? 'Video proxy copied. Press Ctrl+V in Gemini with the copied prompt.' : 'Video proxy exported. Upload it to Gemini with the copied prompt.', { kind: 'success' });
     } catch (err) {
       if (!current(task)) return;
       if (err?.name === 'AbortError') toast(err.message, { kind: 'info' });
       else {
         console.error(err);
-        toast(errorMessage(err, "Couldn't create captions."), { kind: 'error' });
+        toast(errorMessage(err, "Couldn't prepare video proxy."), { kind: 'error' });
       }
+    } finally {
+      finish(task);
+    }
+  });
+
+  copyBtn.addEventListener('click', async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(GEMINI_SRT_PROMPT);
+      toast('Prompt copied. Paste it with your audio in Gemini.', { kind: 'success' });
+      announce('Prompt copied');
+    } catch {
+      toast("Couldn't copy the prompt. Check clipboard permissions.", { kind: 'error' });
+    }
+  });
+
+  async function commitCues(cues, task, { focusTarget, hadFocus, successMessage, onApplied, offset = 0 }) {
+    const mode = await askReplace(store, { signal: task.controller.signal });
+    if (!mode || !current(task)) {
+      finish(task);
+      if (!disposed && hadFocus && editingContext(store) === task.source) focusTarget.focus();
+      return;
+    }
+    const effectivePreset = resolvePreset(opts.preset, { font: opts.font, fontSize: opts.fontSize });
+    const lineChars = lineCharsFor(effectivePreset, store.project.settings.width);
+    const maxW = clampWords(opts.maxWords);
+    const maxChars = Math.min(lineChars * 2, 84);
+    const isWordByWord = cues.every((c) => String(c.text || '').trim().split(/\s+/).filter(Boolean).length <= 1);
+    let grouped = cues;
+    if (isWordByWord) {
+      grouped = groupWords(segmentsToWords(cues), { maxWords: maxW, maxChars, maxGap: 0.8 });
+    } else if (cues.some((c) => String(c.text || '').trim().split(/\s+/).filter(Boolean).length > maxW)) {
+      grouped = cues.flatMap((c) => groupWords(segmentsToWords([c]), { maxWords: maxW, maxChars, maxGap: 0.8 }));
+    }
+    const n = applyCaptions(ctx, grouped, {
+      mode,
+      preset: opts.preset,
+      position: opts.position,
+      font: opts.font,
+      fontSize: opts.fontSize,
+      wrap: true,
+      label: 'Import captions',
+      captionStyle: opts.captionStyle,
+      offset,
+    });
+    if (!n) {
+      toast('No valid timed captions were found.', { kind: 'error' });
+      return;
+    }
+    onApplied?.();
+    toast(successMessage(n), { kind: 'success' });
+  }
+
+  function currentPartOffset() {
+    return parts.length > 1 && editingContext(store) === partsSource ? (parts[activePartIndex]?.offset ?? 0) : 0;
+  }
+
+  async function runImportJob({
+    existingTask = null,
+    cancelMessage = CONTEXT_CHANGED,
+    focusTarget,
+    reading = false,
+    cues = null,
+    read = null,
+    emptyMessage,
+    successMessage,
+    onApplied,
+  }) {
+    if (disposed || (!existingTask && job)) return;
+    const offset = currentPartOffset();
+    const task = existingTask || beginJob(cancelMessage);
+    if (reading) task.reading = true;
+    const hadFocus = document.activeElement === focusTarget;
+    setBusy(true);
+    try {
+      const resolvedCues = cues ?? await read(task);
+      if (!current(task)) return;
+      if (!resolvedCues.length) {
+        toast(emptyMessage, { kind: 'error' });
+        return;
+      }
+      await commitCues(resolvedCues, task, { focusTarget, hadFocus, offset, successMessage, onApplied });
     } finally {
       finish(task);
     }
   }
 
+  function importSubtitleText(raw, { focusTarget = applyBtn } = {}) {
+    return runImportJob({
+      focusTarget,
+      cues: parseSubtitles(raw),
+      emptyMessage: "No valid captions were found. Paste Gemini's .srt output or load a .srt/.vtt file.",
+      successMessage: (n) => `Added ${n} caption${n === 1 ? '' : 's'}.`,
+      onApplied: () => { pasteInput.value = ''; },
+    });
+  }
+
+  function readAndApplyFile(file, existingTask = null) {
+    if (!file || disposed) return;
+    return runImportJob({
+      existingTask,
+      cancelMessage: 'Subtitle import cancelled because the open timeline changed.',
+      focusTarget: loadBtn,
+      reading: true,
+      read: async (task) => {
+        try {
+          const text = await subtitleText(file);
+          return current(task) ? parseSubtitles(text) : [];
+        } catch {
+          return [];
+        }
+      },
+      emptyMessage: `No captions were found in ${file.name}.`,
+      successMessage: (n) => `Imported ${n} caption${n === 1 ? '' : 's'}.`,
+    });
+  }
+
+  applyBtn.addEventListener('click', () => {
+    importSubtitleText(pasteInput.value, { focusTarget: applyBtn });
+  });
+
+  loadBtn.addEventListener('click', () => {
+    if (job || disposed) return;
+    picker = beginJob('Subtitle import cancelled because the open timeline changed.');
+    fileInput.click();
+  });
+  fileInput.addEventListener('cancel', () => {
+    const task = picker;
+    picker = null;
+    if (task && job === task) cancelJob();
+  });
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = '';
+    const selected = picker;
+    picker = null;
+    if (disposed || (selected && !current(selected)) || job?.reading) return;
+    if (!file) {
+      if (selected) cancelJob();
+      return;
+    }
+    await readAndApplyFile(file, selected);
+  });
+
+  const pasteWrap = h('div.cap-paste-wrap',
+    pasteInput,
+    h('div.cap-paste-tools', loadBtn, fileInput),
+  );
+  pasteWrap.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer?.types?.includes?.('Files')) return;
+    e.preventDefault();
+    pasteWrap.classList.add('dragover');
+  });
+  pasteWrap.addEventListener('dragleave', () => pasteWrap.classList.remove('dragover'));
+  pasteWrap.addEventListener('drop', (e) => {
+    pasteWrap.classList.remove('dragover');
+    const file = e.dataTransfer?.files?.[0];
+    if (!file || job || disposed) return;
+    e.preventDefault();
+    readAndApplyFile(file);
+  });
+
   const el = h('div.cap-form',
-    h('p.asset-hint', 'Turn speech into captions on a new text track. You can edit them afterwards.'),
-    lang.el,
-    fieldRow('Listen to', scope.el, 'cap-scope'),
+    h('p.asset-hint', canCopyAudio
+      ? 'Copy a fast 360p video proxy of your timeline, paste it into Gemini with the prompt, then paste or drop the .srt output below.'
+      : 'Export a fast 360p video proxy of your timeline, transcribe it in Gemini, then paste or drop the .srt output below.'),
     styles.els,
     words.el,
-    generate,
-    progress,
+    h('div.cap-step-card',
+      h('span.cap-step-title', canCopyAudio ? '1. Copy video proxy & open Gemini' : '1. Export video proxy & open Gemini'),
+      exportBtn,
+      h('div.cap-btn-row', copyBtn, openGemini),
+      progress,
+      partsList,
+    ),
+    h('div.cap-step-card',
+      h('span.cap-step-title', '2. Paste or drop .srt captions'),
+      partField,
+      pasteWrap,
+      applyBtn,
+    ),
   );
   scope.el.setAttribute('aria-labelledby', 'cap-scope');
   return {
     el,
     sync() {
       styles.sync();
+      words.set(clampWords(opts.maxWords));
+    },
+    onHide() {
+      picker = null;
+      cancelJob();
     },
     dispose() {
       disposed = true;
+      picker = null;
+      offPartsContext?.();
       cancelJob();
     },
   };
@@ -619,6 +988,7 @@ function listPanel(ctx, opts) {
     const time = h('button.cap-time', { type: 'button', 'aria-label': `Go to caption at ${label}` }, label);
     const text = h('textarea.cap-text', { rows: 1, 'aria-label': `Caption at ${label}`, spellcheck: true });
     text.value = c.text;
+    applyTextDir(text, c.text);
     const merge = h('button.icon-btn.small', { type: 'button', 'aria-label': 'Merge with next caption', 'data-tip': 'Merge with next', disabled: i === all.length - 1 }, icon('link', 14));
     const del = h('button.icon-btn.small', { type: 'button', 'aria-label': 'Delete caption', 'data-tip': 'Delete' }, icon('trash', 14));
     const goTo = () => {
@@ -628,6 +998,7 @@ function listPanel(ctx, opts) {
     time.addEventListener('click', goTo);
     text.addEventListener('focus', goTo);
     text.addEventListener('input', () => {
+      applyTextDir(text, text.value);
       fit(text);
       edit(c.id, text.value);
     });
@@ -682,6 +1053,7 @@ function listPanel(ctx, opts) {
         const r = rows.get(c.id);
         if (r && document.activeElement !== r.text && r.text.value !== c.text) {
           r.text.value = c.text;
+          applyTextDir(r.text, c.text);
           fit(r.text);
         }
       }
@@ -738,123 +1110,6 @@ function listPanel(ctx, opts) {
     translation?.close();
     cancelRead();
     offs.forEach((off) => off());
-  } };
-}
-
-function filesPanel(ctx, opts, save) {
-  const { store } = ctx;
-  const input = h('input', { type: 'file', accept: '.srt,.vtt,text/vtt,application/x-subrip', hidden: true, tabindex: '-1', 'aria-hidden': 'true' });
-  const importBtn = h('button.btn.primary.block', { type: 'button' }, icon('import', 16), 'Import .srt or .vtt');
-  const exportBtn = h('button.btn.block', { type: 'button' }, icon('download', 16), 'Export captions (.srt)');
-  const styles = styleControls(opts, save);
-  const cancel = h('button.btn.small', { type: 'button' }, 'Cancel import');
-  const reading = h('div', { hidden: true }, h('p.asset-hint', { role: 'status' }, 'Reading subtitle file…'), cancel);
-  let job = null, picker = null, disposed = false;
-  const current = (task) => !disposed && job === task && !task.controller.signal.aborted && editingContext(store) === task.source;
-  function stopReading() {
-    const hadFocus = reading.contains(document.activeElement);
-    reading.hidden = true;
-    importBtn.disabled = false;
-    if (hadFocus) importBtn.focus();
-  }
-  function finish(task) {
-    if (job !== task) return;
-    job = null;
-    task.off();
-    stopReading();
-  }
-  function cancelJob(message) {
-    if (!job) return;
-    const task = job;
-    finish(task);
-    task.controller.abort();
-    if (message && !disposed) toast(message, { kind: 'info' });
-  }
-  function begin() {
-    const task = { controller: new AbortController(), source: editingContext(store), reading: false };
-    job = task;
-    task.off = store.on('change', () => {
-      if (!current(task)) cancelJob('Subtitle import cancelled because the open timeline changed.');
-    });
-    return task;
-  }
-  importBtn.addEventListener('click', () => {
-    if (job || disposed) return;
-    picker = begin();
-    input.click();
-  });
-  input.addEventListener('cancel', () => {
-    const task = picker;
-    picker = null;
-    if (task && job === task) cancelJob();
-  });
-  cancel.addEventListener('click', () => cancelJob('Subtitle import cancelled.'));
-  input.addEventListener('change', async () => {
-    const file = input.files?.[0];
-    input.value = '';
-    const selected = picker;
-    picker = null;
-    // A late native-picker result still belongs to the context that opened it.
-    if (disposed || (selected && !current(selected)) || job?.reading) return;
-    if (!file) {
-      if (selected) cancelJob();
-      return;
-    }
-    const task = selected || begin();
-    task.reading = true;
-    const hadFocus = document.activeElement === importBtn;
-    importBtn.disabled = true;
-    reading.hidden = false;
-    if (hadFocus) cancel.focus();
-    try {
-      let cues;
-      try {
-        const text = await subtitleText(file);
-        if (!current(task)) return;
-        cues = parseSubtitles(text);
-      } catch {
-        cues = [];
-      }
-      if (!current(task)) return;
-      stopReading();
-      if (!cues.length) {
-        toast(`No captions were found in ${file.name}.`, { kind: 'error' });
-        return;
-      }
-      const mode = await askReplace(store, { signal: task.controller.signal });
-      if (!mode || !current(task)) return;
-      const n = applyCaptions(ctx, cues, { mode, preset: opts.preset, position: opts.position, wrap: false, label: 'Import captions', captionStyle: opts.captionStyle });
-      toast(`Imported ${n} caption${n === 1 ? '' : 's'}.`, { kind: 'success' });
-    } finally {
-      finish(task);
-    }
-  });
-  exportBtn.addEventListener('click', () => {
-    const cues = captionCues(store.project);
-    if (!cues.length) {
-      toast('There are no captions to export yet.', { kind: 'info' });
-      return;
-    }
-    const blob = new Blob([toSrt(cues)], { type: 'application/x-subrip' });
-    const a = h('a', { href: URL.createObjectURL(blob), download: `${store.project.name || 'captions'}.srt` });
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    announce('Captions exported');
-  });
-  const el = h('div.cap-form',
-    h('p.asset-hint', 'Bring in captions from a subtitle file, or save this project\'s captions as an .srt file.'),
-    styles.els,
-    importBtn,
-    input,
-    reading,
-    h('hr.cap-sep'),
-    exportBtn,
-  );
-  return { el, sync: () => styles.sync(), dispose() {
-    disposed = true;
-    cancelJob();
   } };
 }
 
@@ -1082,6 +1337,7 @@ export function captionsTab(ctx) {
   const opts = { ...DEFAULT_OPTS, ...(prefs().captionOpts || {}) };
   const save = () => setPref('captionOpts', { ...opts });
   const panels = {};
+  let activeCat = null;
   let captionJob = null, disposed = false;
   function cancelCaptionJob() {
     if (!captionJob) return;
@@ -1122,7 +1378,6 @@ export function captionsTab(ctx) {
     transcript: () => transcriptPanel(ctx, opts, save, { onCaptions: captionsFromTranscript }),
     list: () => listPanel(ctx, opts),
     styles: () => stylesPanel(ctx, opts, save),
-    files: () => filesPanel(ctx, opts, save),
   };
   const layout = tabLayout({
     title: 'Captions',
@@ -1133,9 +1388,10 @@ export function captionsTab(ctx) {
       { id: 'transcript', label: 'Transcript' },
       { id: 'list', label: 'Captions' },
       { id: 'styles', label: 'Styles' },
-      { id: 'files', label: 'Caption files' },
     ],
     render(cat) {
+      if (activeCat && activeCat !== cat) panels[activeCat]?.onHide?.();
+      activeCat = cat;
       const p = (panels[cat] ||= make[cat]());
       p.sync?.();
       return p.el;

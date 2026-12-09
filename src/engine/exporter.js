@@ -267,7 +267,7 @@ function makeCanvas(w, h) {
 export async function preloadFonts(project) {
   if (typeof document === 'undefined' || !document.fonts) return;
   const specs = new Set();
-  for (const t of expandProject(project).tracks) for (const c of t.clips) if (c.type === 'text' && c.style) specs.add(fontString(c.style, 32));
+  for (const t of expandProject(project).tracks) for (const c of t.clips) if (c.type === 'text' && c.style) specs.add(fontString(c.style, 32, c.text));
   await Promise.all([...specs].map((s) => document.fonts.load(s).catch(() => null)));
 }
 

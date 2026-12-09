@@ -337,6 +337,108 @@
   margin-top: 4px;
 }
 
+.cap-step-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel-2);
+}
+
+.cap-step-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cap-btn-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.cap-paste-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  transition: border-color var(--t);
+}
+
+.cap-paste-wrap.dragover {
+  border-color: var(--accent);
+}
+
+.cap-paste {
+  width: 100%;
+  min-height: 76px;
+  resize: vertical;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  outline: none;
+}
+
+.cap-paste-tools {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.cap-parts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.cap-parts[hidden],
+.cap-part-field[hidden] {
+  display: none;
+}
+
+.cap-part-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+}
+
+.cap-part-row.active {
+  border-color: var(--accent);
+}
+
+.cap-part-info {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cap-part-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cap-part-range {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Lyrics from music. */
 .lyr-form .field[hidden],
 .lyr-empty[hidden] {
@@ -515,6 +617,11 @@
   outline: none;
   border-color: var(--accent);
   background: var(--bg-input);
+}
+
+.cap-text[dir="rtl"] {
+  text-align: right;
+  font-family: 'Vazirmatn', 'IRANSans', 'Tahoma', 'Segoe UI', 'Arial', sans-serif;
 }
 
 .cap-row-actions {
