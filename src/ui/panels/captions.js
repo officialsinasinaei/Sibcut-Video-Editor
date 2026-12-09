@@ -24,6 +24,7 @@ import {
 import { encodeWav } from '../../media/wav.js';
 import { downloadBlob } from '../../storage/bundle.js';
 import { getDesktopClipboard } from '../../desktop/bridge.js';
+import { exportProject } from '../../engine/exporter.js';
 import { aiAvailable, synthesize, addSpeechToTimeline } from '../../media/tts.js';
 import { lyricsFromClip, songClips, LYRIC_STYLE } from '../../media/lyrics.js';
 import { transcriptPanel } from './transcript.js';
@@ -260,19 +261,20 @@ function signInState(ctx, title, text) {
 
 export const GEMINI_APP_URL = 'https://gemini.google.com/app';
 export const GEMINI_SRT_PROMPT = [
-  'Transcribe the attached audio verbatim word by word in its original spoken language (Farsi/Persian, English, or mixed Farsi-English) without translating.',
+  'Transcribe the attached video verbatim word by word in its original spoken language (Farsi/Persian, English, or mixed Farsi-English) without translating.',
   'Output ONLY a valid SubRip (.srt) subtitle file inside a fenced ```srt code block with ONE word per cue and accurate timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm).',
   'Keep English words spoken inside Farsi sentences in English script (Latin letters) exactly as heard—do not transliterate them into Persian.',
+  'After generating the subtitles, check each word against the video and the speaker so every word is accurately synced, and ensure no subtitle cue extends past the total duration of the video.',
   'Attach trailing punctuation (such as commas, periods, or Persian ؟/،) to the word it follows, and keep numbers exact.',
   'Do not include any introduction, explanation, or extra text outside the ```srt code block.',
 ].join('\n');
 
-async function deliverAudioFile(blob, filename) {
+async function deliverMediaFile(blob, filename) {
   const clipBridge = getDesktopClipboard();
   if (clipBridge?.copyFile) {
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const res = await clipBridge.copyFile({ bytes, fileName: filename });
-    if (!res?.ok) throw new Error("Couldn't copy audio to the Windows clipboard.");
+    if (!res?.ok) throw new Error("Couldn't copy video proxy to the Windows clipboard.");
     return 'clipboard';
   }
   downloadBlob(blob, filename);
@@ -307,7 +309,7 @@ function autoPanel(ctx, opts, save) {
     },
   });
   const canCopyAudio = Boolean(getDesktopClipboard()?.copyFile);
-  const exportBtn = h('button.btn.primary.block', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 16), canCopyAudio ? 'Copy audio' : 'Export audio (.wav)');
+  const exportBtn = h('button.btn.primary.block', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 16), canCopyAudio ? 'Copy video proxy' : 'Export video proxy (.mp4)');
   const copyBtn = h('button.btn.block', { type: 'button' }, icon('copy', 16), 'Copy prompt');
   const openGemini = h('a.btn.block', { href: GEMINI_APP_URL, target: '_blank', rel: 'noopener noreferrer' }, icon('share', 16), 'Open Gemini');
 
@@ -325,8 +327,8 @@ function autoPanel(ctx, opts, save) {
   const loadBtn = h('button.btn.small', { type: 'button' }, icon('import', 14), 'Load .srt / .vtt');
   const applyBtn = h('button.btn.primary.block', { type: 'button' }, icon('captions', 16), 'Apply captions');
 
-  const STEPS = ['Preparing audio', 'Encoding .wav'];
-  const { el: progress, cancel, setStep } = stepProgress(STEPS, 'Exporting audio');
+  const STEPS = ['Rendering proxy', 'Copying video'];
+  const { el: progress, cancel, setStep } = stepProgress(STEPS, 'Preparing video proxy');
   let job = null;
   let picker = null;
   let disposed = false;
@@ -360,13 +362,13 @@ function autoPanel(ctx, opts, save) {
       const partActionBtn = h('button.btn.small', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 14), canCopyAudio ? 'Copy' : 'Download');
       partActionBtn.addEventListener('click', async () => {
         try {
-          const via = await deliverAudioFile(p.wav, p.filename);
+          const via = await deliverMediaFile(p.wav, p.filename);
           activePartIndex = p.index;
           partSelect.value = String(p.index);
           syncActivePartRow();
           toast(via === 'clipboard' ? `Part ${p.index + 1} (${range}) copied. Paste it in Gemini.` : `Part ${p.index + 1} (${range}) downloaded.`, { kind: 'info' });
         } catch (err) {
-          toast(errorMessage(err, "Couldn't copy audio."), { kind: 'error' });
+          toast(errorMessage(err, "Couldn't copy media."), { kind: 'error' });
         }
       });
       rows.push(h('div.cap-part-row', { role: 'listitem', 'data-part': String(p.index) },
@@ -433,8 +435,8 @@ function autoPanel(ctx, opts, save) {
 
   exportBtn.addEventListener('click', async () => {
     if (job || disposed) return;
-    if (!clipsForScope(store.project, opts.scope).length) {
-      toast(opts.scope === 'main' ? 'The base track has no sound. Choose All audio, or add clips with sound.' : 'There is no audio in this project to caption.', { kind: 'info' });
+    if (T.projectDuration(store.project) <= 0) {
+      toast('The timeline is empty. Add some media first.', { kind: 'info' });
       return;
     }
     const task = beginJob(CONTEXT_CHANGED);
@@ -445,50 +447,27 @@ function autoPanel(ctx, opts, save) {
     announce(STEPS[0]);
     try {
       const project = structuredClone(store.project);
-      const samples = await mixdown(project, ctx.library, {
-        scope: opts.scope,
-        signal,
-        onProgress: (f) => { if (current(task)) setStep(0, f); },
-      });
+      const res = await exportProject(
+        project,
+        ctx.library,
+        { format: 'mp4', codec: 'avc', resolution: 360, fps: 10, bitrate: 'small', includeAudio: true, audioOptional: true },
+        { kind: 'video', target: 'memory', signal, onProgress: (f) => { if (current(task)) setStep(0, Math.min(1, f)); } },
+      );
       if (!current(task)) return;
-      const pieces = splitForTranscription(samples, STT_RATE);
+      setParts([], null);
+      setStep(1, 0.5);
+      announce(STEPS[1]);
       const baseName = store.project.name || 'captions';
-      if (pieces.length === 1) {
-        setParts([], null);
-        setStep(1, 0.5);
-        announce(STEPS[1]);
-        const wav = encodeWav([pieces[0].samples], STT_RATE);
-        if (!current(task)) return;
-        setStep(1, 1);
-        const via = await deliverAudioFile(wav, `${baseName}-audio.wav`);
-        toast(via === 'clipboard' ? 'Audio copied. Press Ctrl+V in Gemini with the copied prompt.' : 'Audio exported. Upload it to Gemini with the copied prompt.', { kind: 'success' });
-      } else {
-        setStep(1, 0);
-        announce(STEPS[1]);
-        const nextParts = [];
-        for (let i = 0; i < pieces.length; i++) {
-          if (!current(task)) return;
-          const piece = pieces[i];
-          const wav = encodeWav([piece.samples], STT_RATE);
-          nextParts.push({
-            index: i,
-            offset: piece.offset,
-            end: piece.offset + piece.samples.length / STT_RATE,
-            wav,
-            filename: `${baseName}-part-${i + 1}.wav`,
-          });
-          setStep(1, (i + 1) / pieces.length);
-        }
-        if (!current(task)) return;
-        setParts(nextParts, task.source);
-        toast(`Audio split into ${nextParts.length} parts. ${canCopyAudio ? 'Copy' : 'Download'} each part and import its captions below.`, { kind: 'success' });
-      }
+      const via = await deliverMediaFile(res.blob, `${baseName}-proxy.mp4`);
+      if (!current(task)) return;
+      setStep(1, 1);
+      toast(via === 'clipboard' ? 'Video proxy copied. Press Ctrl+V in Gemini with the copied prompt.' : 'Video proxy exported. Upload it to Gemini with the copied prompt.', { kind: 'success' });
     } catch (err) {
       if (!current(task)) return;
       if (err?.name === 'AbortError') toast(err.message, { kind: 'info' });
       else {
         console.error(err);
-        toast(errorMessage(err, "Couldn't export audio."), { kind: 'error' });
+        toast(errorMessage(err, "Couldn't prepare video proxy."), { kind: 'error' });
       }
     } finally {
       finish(task);
@@ -654,13 +633,12 @@ function autoPanel(ctx, opts, save) {
 
   const el = h('div.cap-form',
     h('p.asset-hint', canCopyAudio
-      ? 'Copy your timeline audio, paste it into Gemini with the prompt, then paste or drop the .srt output below.'
-      : 'Export your timeline audio, transcribe it in Gemini, then paste or drop the .srt output below.'),
-    fieldRow('Listen to', scope.el, 'cap-scope'),
+      ? 'Copy a fast 360p video proxy of your timeline, paste it into Gemini with the prompt, then paste or drop the .srt output below.'
+      : 'Export a fast 360p video proxy of your timeline, transcribe it in Gemini, then paste or drop the .srt output below.'),
     styles.els,
     words.el,
     h('div.cap-step-card',
-      h('span.cap-step-title', canCopyAudio ? '1. Copy audio & open Gemini' : '1. Export audio & open Gemini'),
+      h('span.cap-step-title', canCopyAudio ? '1. Copy video proxy & open Gemini' : '1. Export video proxy & open Gemini'),
       exportBtn,
       h('div.cap-btn-row', copyBtn, openGemini),
       progress,

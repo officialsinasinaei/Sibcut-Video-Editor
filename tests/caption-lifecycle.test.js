@@ -1,6 +1,7 @@
 import { it, expect, vi, afterEach } from 'vitest';
 import { captionsTab, prepareCaptions, generateCaptions } from '../src/ui/panels/captions.js';
 import { mixdown } from '../src/media/transcribe.js';
+import { exportProject } from '../src/engine/exporter.js';
 import { createAssistantRunner } from '../src/ui/assistant-actions.js';
 import { createActions } from '../src/ui/actions.js';
 import { EditorStore } from '../src/model/store.js';
@@ -10,6 +11,7 @@ import { makeTrack, makeClip } from '../src/model/project.js';
 import { setPref } from '../src/ui/prefs.js';
 import { fixture, clip, onMain } from './helpers.js';
 vi.mock('../src/media/transcribe.js', async orig => ({ ...await orig(), mixdown: vi.fn(async () => new Float32Array(16000)) }));
+vi.mock('../src/engine/exporter.js', async orig => ({ ...await orig(), exportProject: vi.fn(async () => ({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) })) }));
 const tabs=[];
 afterEach(()=>{tabs.splice(0).forEach(t=>t.dispose());delete globalThis.puter;delete globalThis.__vsFakeTranscript;document.body.replaceChildren();vi.clearAllMocks();});
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return{resolve,promise};};
@@ -25,7 +27,7 @@ function setup({ui=false}={}){
  let tab,exportBtn,applyBtn,paste;
  if(ui){
   setPref('captionOpts',{});tab=captionsTab(ctx);tabs.push(tab);document.body.append(tab.el);tab.el.querySelector('[data-cat=auto]').click();
-  exportBtn=button(tab.el.querySelector('.cap-form'),'Export audio (.wav)');
+  exportBtn=button(tab.el.querySelector('.cap-form'),'Export video proxy (.mp4)');
   applyBtn=button(tab.el.querySelector('.cap-form'),'Apply captions');
   paste=tab.el.querySelector('textarea.cap-paste');
   paste.value='1\n00:00:00,100 --> 00:00:00,400\nFresh\n';
@@ -67,23 +69,23 @@ it('opens only one replacement prompt for repeated Apply clicks',()=>{
 });
 
 it.each(['timeline','dispose'])('ignores delayed audio export after %s',async change=>{
- const {store,target,tab,exportBtn}=setup({ui:true}),pending=deferred();mixdown.mockReturnValueOnce(pending.promise);
+ const {store,target,tab,exportBtn}=setup({ui:true}),pending=deferred();exportProject.mockReturnValueOnce(pending.promise);
  const createObjectURL=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:late');
- exportBtn.click();await vi.waitFor(()=>expect(mixdown).toHaveBeenCalledTimes(1));
+ exportBtn.click();await vi.waitFor(()=>expect(exportProject).toHaveBeenCalledTimes(1));
  if(change==='timeline')store.openTimeline(target);else tab.dispose();
- pending.resolve(new Float32Array(16000));await new Promise(r=>setTimeout(r,0));expect(createObjectURL).not.toHaveBeenCalled();expect(document.body.textContent).not.toContain('Audio exported');
+ pending.resolve({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) });await new Promise(r=>setTimeout(r,0));expect(createObjectURL).not.toHaveBeenCalled();expect(document.body.textContent).not.toContain('Video proxy exported');
  createObjectURL.mockRestore();
 });
 
 it('lets a cancelled audio export restart without an old completion resetting its progress',async()=>{
- const {tab,exportBtn}=setup({ui:true}),old=deferred(),fresh=deferred();mixdown.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
+ const {tab,exportBtn}=setup({ui:true}),old=deferred(),fresh=deferred();exportProject.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
  const createObjectURL=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:ok');
  const clickSpy=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
- exportBtn.click();await vi.waitFor(()=>expect(mixdown).toHaveBeenCalledTimes(1));
+ exportBtn.click();await vi.waitFor(()=>expect(exportProject).toHaveBeenCalledTimes(1));
  button(tab.el,'Cancel').click();expect(exportBtn.disabled).toBe(false);
- exportBtn.click();await vi.waitFor(()=>expect(mixdown).toHaveBeenCalledTimes(2));
- old.resolve(new Float32Array(16000));await new Promise(r=>setTimeout(r,0));expect(exportBtn.disabled).toBe(true);expect(tab.el.querySelector('.cap-progress').hidden).toBe(false);
- fresh.resolve(new Float32Array(16000));await vi.waitFor(()=>expect(createObjectURL).toHaveBeenCalledTimes(1));expect(exportBtn.disabled).toBe(false);
+ exportBtn.click();await vi.waitFor(()=>expect(exportProject).toHaveBeenCalledTimes(2));
+ old.resolve({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) });await new Promise(r=>setTimeout(r,0));expect(exportBtn.disabled).toBe(true);expect(tab.el.querySelector('.cap-progress').hidden).toBe(false);
+ fresh.resolve({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) });await vi.waitFor(()=>expect(createObjectURL).toHaveBeenCalledTimes(1));expect(exportBtn.disabled).toBe(false);
  createObjectURL.mockRestore();clickSpy.mockRestore();
 });
 
@@ -95,24 +97,24 @@ it('preserves same-timeline edits, locked captions, and the caption undo step',a
 });
 
 it('invalidates an audio export even when the same timeline is reopened before it finishes',async()=>{
- const {store,target,original,tab,exportBtn}=setup({ui:true}),pending=deferred();mixdown.mockReturnValueOnce(pending.promise);
+ const {store,target,original,tab,exportBtn}=setup({ui:true}),pending=deferred();exportProject.mockReturnValueOnce(pending.promise);
  const createObjectURL=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:late');
- exportBtn.click();await vi.waitFor(()=>expect(mixdown).toHaveBeenCalledTimes(1));
+ exportBtn.click();await vi.waitFor(()=>expect(exportProject).toHaveBeenCalledTimes(1));
  store.openTimeline(target);store.openTimeline(original);expect(exportBtn.disabled).toBe(false);
- pending.resolve(new Float32Array(16000));await new Promise(r=>setTimeout(r,0));expect(createObjectURL).not.toHaveBeenCalled();
+ pending.resolve({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) });await new Promise(r=>setTimeout(r,0));expect(createObjectURL).not.toHaveBeenCalled();
  expect(tab.el.querySelector('.cap-progress').hidden).toBe(true);
  createObjectURL.mockRestore();
 });
 
 it('does not let cancelled preparation report progress or an error over its replacement',async()=>{
  const {tab,exportBtn}=setup({ui:true}),old=deferred(),fresh=deferred();let oldProgress,newProgress;
- mixdown.mockImplementationOnce((_p,_l,o)=>{oldProgress=o.onProgress;return old.promise;});
- mixdown.mockImplementationOnce((_p,_l,o)=>{newProgress=o.onProgress;return fresh.promise;});
+ exportProject.mockImplementationOnce((_p,_l,_s,o)=>{oldProgress=o.onProgress;return old.promise;});
+ exportProject.mockImplementationOnce((_p,_l,_s,o)=>{newProgress=o.onProgress;return fresh.promise;});
  exportBtn.click();await vi.waitFor(()=>expect(oldProgress).toBeTypeOf('function'));
  button(tab.el,'Cancel').click();exportBtn.click();await vi.waitFor(()=>expect(newProgress).toBeTypeOf('function'));
  newProgress(.3);const before=tab.el.querySelector('[role="progressbar"]').getAttribute('aria-valuenow');oldProgress(.9);old.resolve(Promise.reject(new Error('Obsolete failure')));
  await new Promise(r=>setTimeout(r,0));expect(exportBtn.disabled).toBe(true);expect(tab.el.querySelector('[role="progressbar"]').getAttribute('aria-valuenow')).toBe(before);expect(document.body.textContent).not.toContain('Obsolete failure');
- tab.dispose();fresh.resolve(new Float32Array(16000));await new Promise(r=>setTimeout(r,0));
+ tab.dispose();fresh.resolve({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) });await new Promise(r=>setTimeout(r,0));
 });
 
 it('releases the job observer on success, cancellation and disposal',async()=>{
@@ -130,10 +132,10 @@ it('restores focus to Apply captions after cancelling its replacement prompt',as
 });
 
 it('returns keyboard focus to Export audio when cancelling active work',async()=>{
- const {tab,exportBtn}=setup({ui:true}),pending=deferred();mixdown.mockReturnValueOnce(pending.promise);
- exportBtn.click();await vi.waitFor(()=>expect(mixdown).toHaveBeenCalledTimes(1));
+ const {tab,exportBtn}=setup({ui:true}),pending=deferred();exportProject.mockReturnValueOnce(pending.promise);
+ exportBtn.click();await vi.waitFor(()=>expect(exportProject).toHaveBeenCalledTimes(1));
  const cancel=button(tab.el,'Cancel');cancel.focus();cancel.click();expect(document.activeElement).toBe(exportBtn);
- pending.resolve(new Float32Array(16000));
+ pending.resolve({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) });
 });
 
 it('applies real prepared captions through the assistant as one undoable edit',async()=>{
