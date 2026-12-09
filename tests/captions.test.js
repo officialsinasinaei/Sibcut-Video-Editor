@@ -4,7 +4,7 @@ import {
   parseSubtitles, subtitleText, toSrt, buildCaptionClips, captionCues, splitForTranscription, lineCharsFor, CAPTION_POSITIONS,
   mixdown,
 } from '../src/media/transcribe.js';
-import { captionsTab } from '../src/ui/panels/captions.js';
+import { captionsTab, GEMINI_SRT_PROMPT } from '../src/ui/panels/captions.js';
 import { EditorStore } from '../src/model/store.js';
 import { createActions } from '../src/ui/actions.js';
 import { setPref } from '../src/ui/prefs.js';
@@ -15,7 +15,14 @@ import { TEXT_PRESETS } from '../src/model/catalog.js';
 const W = (text, start, end) => ({ text, start, end });
 
 // Decoding needs WebCodecs; the Generate test only needs a mix to hand on.
-vi.mock('../src/media/transcribe.js', async (orig) => ({ ...(await orig()), mixdown: vi.fn(async () => new Float32Array(16000)) }));
+vi.mock('../src/media/transcribe.js', async (orig) => {
+  const mod = await orig();
+  return {
+    ...mod,
+    mixdown: vi.fn(async () => new Float32Array(16000)),
+    buildCaptionClips: vi.fn(mod.buildCaptionClips),
+  };
+});
 
 describe('groupWords', () => {
   it('caps words per caption', () => {
@@ -532,6 +539,91 @@ describe('Generate captions in the Captions tab', () => {
     expect(tab.el.querySelector('.cap-parts').hidden).toBe(true);
     expect(tab.el.querySelector('.cap-part-field').hidden).toBe(true);
 
+    tab.dispose?.();
+  });
+
+  it('instructs Gemini to output non-overlapping timestamps inside a fenced srt code block', () => {
+    expect(GEMINI_SRT_PROMPT).toMatch(/non-overlapping/i);
+    expect(GEMINI_SRT_PROMPT).toContain('```srt');
+  });
+
+  it('shows an error toast and leaves the timeline untouched when all parsed cues are dropped', async () => {
+    setPref('captionOpts', {});
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+    buildCaptionClips.mockReturnValueOnce([]);
+
+    const p = fixture();
+    onMain(p, clip('video', 0, 10));
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const ta = tab.el.querySelector('textarea.cap-paste');
+    const applyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Apply captions'));
+    const raw = '1\n00:00:01,000 --> 00:00:02,000\nDropped cue\n';
+    ta.value = raw;
+    applyBtn.click();
+
+    await vi.waitFor(() => {
+      const errors = [...document.querySelectorAll('.toast.error')];
+      expect(errors.some((e) => e.textContent.includes('No valid timed captions were found.'))).toBe(true);
+    });
+    expect([...document.querySelectorAll('.toast.success')].some((t) => /Added 0|Imported 0/.test(t.textContent))).toBe(false);
+    expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption)).toHaveLength(0);
+    expect(store.history.canUndo()).toBe(false);
+    expect(ta.value).toBe(raw);
+
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+    tab.dispose?.();
+  });
+
+  it('cancels an active mixdown export job when switching to another Captions sub-tab', async () => {
+    setPref('captionOpts', {});
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+
+    let resolveMix = null;
+    let mixSignal = null;
+    mixdown.mockImplementationOnce(async (_proj, _lib, opts = {}) => {
+      mixSignal = opts.signal;
+      return new Promise((r) => { resolveMix = r; });
+    });
+
+    const p = fixture();
+    onMain(p, clip('video', 0, 10));
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:wav');
+    const exportBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Export audio'));
+    exportBtn.click();
+
+    await vi.waitFor(() => expect(mixSignal).toBeTruthy());
+    expect(mixSignal.aborted).toBe(false);
+    expect(exportBtn.disabled).toBe(true);
+
+    // Switch to another sub-tab inside Captions
+    [...tab.el.querySelectorAll('.asset-cat')].find((b) => b.textContent === 'Styles').click();
+    expect(mixSignal.aborted).toBe(true);
+
+    // Late mixdown resolution must not trigger a download or toast
+    resolveMix(new Float32Array(16000));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect([...document.querySelectorAll('.toast.success')].filter((t) => t.textContent.includes('Audio exported'))).toHaveLength(0);
+
+    // Switching back to Generate shows controls ready for a new job
+    [...tab.el.querySelectorAll('.asset-cat')].find((b) => b.textContent === 'Generate').click();
+    const generateBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Export audio'));
+    expect(generateBtn.disabled).toBe(false);
+    expect(tab.el.querySelector('.cap-progress').hidden).toBe(true);
+
+    createObjectURL.mockRestore();
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
     tab.dispose?.();
   });
 });

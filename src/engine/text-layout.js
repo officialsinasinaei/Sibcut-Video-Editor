@@ -115,6 +115,11 @@ export function isRtlText(text) {
   return RTL_CHAR.test(String(text || ''));
 }
 
+/** Set an element's dir attribute ('rtl' or 'ltr') from its text content. */
+export function applyTextDir(el, text) {
+  if (el) el.dir = isRtlText(text) ? 'rtl' : 'ltr';
+}
+
 /** Whether text contains Persian/Arabic script characters. */
 export function hasArabicScript(text) {
   return ARABIC_SCRIPT.test(String(text || ''));
