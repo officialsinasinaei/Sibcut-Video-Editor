@@ -263,12 +263,24 @@ export async function subtitleText(file) {
   }
 }
 
+/** Extract subtitle content from raw text, stripping markdown code fences and surrounding prose. */
+function extractSubtitleSource(raw) {
+  const normalized = String(raw || '').replace(/^\ufeff/, '').replace(/\r\n?/g, '\n');
+  const fenced = [];
+  const re = /^[ \t]*(`{3,}|~{3,})([^\n]*)\n([\s\S]*?)^[ \t]*\1[ \t]*$/gm;
+  for (const m of normalized.matchAll(re)) {
+    fenced.push({ lang: m[2].trim().toLowerCase(), body: m[3] });
+  }
+  if (fenced.length) {
+    const subBlocks = fenced.filter((b) => /^(srt|vtt|subrip|webvtt)\b/.test(b.lang) || b.body.includes('-->'));
+    if (subBlocks.length) return subBlocks.map((b) => b.body).join('\n\n');
+  }
+  return normalized.replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*$/gm, '');
+}
+
 /** Parse SubRip (.srt) or WebVTT (.vtt) text into [{ start, end, text }] (seconds). */
 export function parseSubtitles(text) {
-  const lines = String(text || '')
-    .replace(/^﻿/, '')
-    .replace(/\r\n?/g, '\n')
-    .split('\n');
+  const lines = extractSubtitleSource(text).split('\n');
   const cues = [];
   let cur = null; // { start, end, lines } of the cue being read
   const close = () => {
