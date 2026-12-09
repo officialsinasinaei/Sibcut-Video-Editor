@@ -15,7 +15,7 @@ import { drawSticker, STICKER_SIZE, isAnimatedSticker, stickerColor } from './st
 import { drawAvatar } from './avatars.js';
 import { poseKey } from './avatar-motion.js';
 import { caseOf, applyCase } from '../model/text-style.js';
-import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, bidiPositions, graphemes, lineOffsets } from './text-layout.js';
+import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, bidiPositions, graphemes, lineOffsets, isRtlText, hasArabicScript } from './text-layout.js';
 import { glyphState, animKey, animMargin } from './text-anim.js';
 import { bubbleGeometry, drawBubble, hasBubble } from './bubbles.js';
 import { fontsVersion, onFontsChange } from './font-registry.js';
@@ -24,9 +24,14 @@ import { fontsVersion, onFontsChange } from './font-registry.js';
 export const STICKER_ANIM_FPS = 30;
 
 const FONT_CSS = new Map(FONTS.map((f) => [f.id, f.css]));
+const PERSIAN_FALLBACK = "'Vazirmatn', 'IRANSans', 'Tahoma', 'Segoe UI', 'Arial', 'Noto Sans Arabic', 'Geeza Pro'";
 
-export function fontString(style, size) {
-  const css = FONT_CSS.get(style.font) || `'${style.font.replace(/'/g, '')}', sans-serif`;
+export function fontString(style, size, text = '') {
+  let css = FONT_CSS.get(style.font) || `'${style.font.replace(/'/g, '')}', sans-serif`;
+  if (hasArabicScript(text)) {
+    const generic = /,\s*(sans-serif|serif|monospace|cursive|fantasy|system-ui)\s*$/i.exec(css);
+    css = generic ? `${css.slice(0, generic.index)}, ${PERSIAN_FALLBACK}, ${generic[1]}` : `${css}, ${PERSIAN_FALLBACK}, sans-serif`;
+  }
   return `${style.italic ? 'italic ' : ''}${style.bold ? '700' : '400'} ${size}px ${css}`;
 }
 
@@ -104,12 +109,14 @@ export function layoutText(clip, scale, opts = {}) {
   const reveal = opts.reveal ?? 1;
   const anim = opts.anim?.length ? opts.anim : null;
   const size = style.size * scale;
-  const font = fontString(style, size);
+  const text = applyCase(clip.text, caseOf(style));
+  const rtl = isRtlText(text);
+  const font = fontString(style, size, text);
   const spacing = (style.letterSpacing || 0) * scale;
   const p = probe();
   p.font = font;
+  if ('direction' in p) p.direction = rtl ? 'rtl' : 'ltr';
   setSpacing(p, spacing);
-  const text = applyCase(clip.text, caseOf(style));
   const boxW = style.boxWidth > 0 ? style.boxWidth * scale : 0;
   const lines = wrapLines(text, boxW, (s) => p.measureText(s).width);
   // Size the box for the full text so typewriter reveal does not jump around.
@@ -141,7 +148,7 @@ export function layoutText(clip, scale, opts = {}) {
     runs = lines.map((line, i) => {
       let t = line;
       if (offsets) t = graphemes(line).slice(0, Math.max(0, revealCount - offsets[i])).join('');
-      return { plain: true, text: t, x: xFor(i), y: offY + lineH * (i + 0.5), w: widths[i], alpha: 1 };
+      return { plain: true, text: t, x: xFor(i), y: offY + lineH * (i + 0.5), w: widths[i], alpha: 1, rtl: isRtlText(t) };
     });
   } else {
     const gl = lines.map((line, i) => {
@@ -226,7 +233,7 @@ export function layoutText(clip, scale, opts = {}) {
   const fullH = Math.ceil(contentH + padY * 2);
   const w = Math.min(MAX_RASTER, fullW);
   const h = Math.min(MAX_RASTER, fullH);
-  return { style, size, font, spacing, scale, lineH, runs, totals, contentW, contentH, padX, padY, bgPad, w, h, fullW, fullH, color: opts.color || style.color };
+  return { style, size, font, spacing, scale, lineH, runs, totals, contentW, contentH, padX, padY, bgPad, w, h, fullW, fullH, rtl, color: opts.color || style.color };
 }
 
 /** Run each visible run with ctx transformed so (x, y) is where its text starts. */
@@ -239,6 +246,7 @@ function eachRun(ctx, L, ox, oy, fn) {
     ctx.setTransform(1, 0, 0, 1, ox, oy);
     ctx.globalAlpha = r.alpha;
     if (r.plain) {
+      if ('direction' in ctx) ctx.direction = r.rtl ? 'rtl' : 'ltr';
       fn(r, L.padX + r.x, L.padY + r.y);
       continue;
     }
@@ -261,6 +269,7 @@ function prepare(ctx, L) {
   ctx.font = L.font;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
+  if ('direction' in ctx) ctx.direction = L.rtl ? 'rtl' : 'ltr';
   ctx.lineJoin = 'round';
   ctx.miterLimit = 2;
   // Glyph runs are placed one by one, so spacing is already in their positions.
@@ -487,9 +496,9 @@ export class TextCache {
     this.offFonts = onFontLoaded ? onFontsChange(() => onFontLoaded()) : null;
   }
 
-  _ensureFont(style) {
+  _ensureFont(style, text = '') {
     if (typeof document === 'undefined' || !document.fonts) return;
-    const spec = fontString(style, 32);
+    const spec = fontString(style, 32, text);
     if (document.fonts.check(spec)) return;
     if (this.pendingFonts.has(spec)) return;
     this.pendingFonts.add(spec);
@@ -514,7 +523,7 @@ export class TextCache {
     const frame = clip.type === 'sticker' && isAnimatedSticker(clip.sticker) ? Math.floor((Math.max(0, layer.local || 0) / 1e6) * STICKER_ANIM_FPS) : 0;
     let base = null;
     if (clip.type === 'text') {
-      this._ensureFont(clip.style);
+      this._ensureFont(clip.style, clip.text);
       const reveal = layer.reveal < 1 ? revealedChars(applyCase(clip.text, caseOf(clip.style)), layer.reveal) : -1;
       base = `${clip.text}|${JSON.stringify(clip.style)}|${reveal}|${bucket}|${this.fontEpoch}|${fontsVersion()}|${layer.textColor || ''}|${clip.marks?.join(',') || ''}`;
       const anim = layer.textAnim?.length ? animKey(layer.textAnim, e?.base === base ? e.totals : null) : '';

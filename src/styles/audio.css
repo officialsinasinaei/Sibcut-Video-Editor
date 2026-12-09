@@ -573,6 +573,11 @@
   background: var(--bg-input);
 }
 
+.cap-text[dir="rtl"] {
+  text-align: right;
+  font-family: 'Vazirmatn', 'IRANSans', 'Tahoma', 'Segoe UI', 'Arial', sans-serif;
+}
+
 .cap-row-actions {
   flex: none;
   display: flex;

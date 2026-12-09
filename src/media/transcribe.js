@@ -51,9 +51,9 @@ export const CHUNK_SECONDS = 600;
 // ---- Words to captions ----------------------------------------------------
 
 const CJK = /[぀-ヿ㐀-鿿가-힯豈-﫿]/;
-const TRAILING_PUNCT = /^[.,!?;:%)\]}"'’”、。！？，…]+$/;
-const SENTENCE_END = /[.!?。！？…]["'’”)]*$/;
-const PHRASE_END = /[,;:、，]$/;
+const TRAILING_PUNCT = /^[.,!?;:%)\]}"'’”、。！？，…،؛؟٪]+$/;
+const SENTENCE_END = /[.!?。！？…؟]["'’”)]*$/;
+const PHRASE_END = /[,;:、，،؛]$/;
 
 /** Join word tokens with spaces, except around CJK text and before punctuation. */
 export function joinWords(tokens) {
