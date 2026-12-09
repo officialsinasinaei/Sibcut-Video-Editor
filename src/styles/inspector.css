@@ -733,6 +733,8 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 31px;
 }
 
 .font-option:hover,

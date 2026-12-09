@@ -82,6 +82,22 @@ export function createFontPicker({
   let groupHeaders = [];
   let sig = '';
   let activeIndex = 0;
+  let observer = null;
+
+  const applyFontFace = (el) => {
+    if (!el.dataset.css || el.style.fontFamily) return;
+    el.style.fontFamily = el.dataset.css;
+  };
+
+  if (typeof IntersectionObserver === 'function') {
+    observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        applyFontFace(entry.target);
+        observer.unobserve(entry.target);
+      }
+    }, { root: list, rootMargin: '120px 0px' });
+  }
 
   const visibleOptionEls = () => optionEls.filter((el) => !el.hidden);
   const sigOf = (proj) => `${fontsVersion()}|${(proj?.fonts || []).map((f) => f.family).join('|')}`;
@@ -91,17 +107,18 @@ export function createFontPicker({
     const visibleByGroup = new Map();
     let anyVisible = false;
     for (const el of optionEls) {
-      const match = !q || el.textContent.toLowerCase().includes(q);
-      el.hidden = !match;
+      const match = !q || el._lower.includes(q);
+      if (el.hidden !== !match) el.hidden = !match;
       if (match) {
         anyVisible = true;
         visibleByGroup.set(el.dataset.group || '', true);
       }
     }
     for (const { el, group } of groupHeaders) {
-      el.hidden = !visibleByGroup.has(group);
+      const hide = !visibleByGroup.has(group);
+      if (el.hidden !== hide) el.hidden = hide;
     }
-    emptyMsg.hidden = anyVisible;
+    if (emptyMsg.hidden !== anyVisible) emptyMsg.hidden = anyVisible;
   };
 
   const build = () => {
@@ -113,6 +130,7 @@ export function createFontPicker({
     groupHeaders = [];
     let lastGroup = null;
 
+    observer?.disconnect();
     options.forEach((f, i) => {
       if (f.group !== lastGroup) {
         lastGroup = f.group;
@@ -123,13 +141,16 @@ export function createFontPicker({
           items.push(header);
         }
       }
+      const css = f.css || fontCss(f.value);
       const li = h('li.font-option', {
         role: 'option',
         id: `${id}-o${i}`,
         'aria-selected': 'false',
-        dataset: { font: f.value, group: f.group || '' },
-        style: { fontFamily: f.css || fontCss(f.value) },
+        dataset: { font: f.value, group: f.group || '', css },
       }, f.label);
+      li._lower = f.label.toLowerCase();
+      if (observer) observer.observe(li);
+      else if (i < 25) li.style.fontFamily = css;
       li.addEventListener('pointerdown', (e) => e.preventDefault());
       li.addEventListener('click', () => choose(f.value));
       optionEls.push(li);
@@ -158,7 +179,7 @@ export function createFontPicker({
     optionEls.forEach((o) => o.setAttribute('aria-selected', String(o.dataset.font === v)));
   };
 
-  const setActiveVisible = (idx) => {
+  const setActiveVisible = (idx, { scroll = true } = {}) => {
     const vis = visibleOptionEls();
     if (!vis.length) {
       optionEls.forEach((o) => o.classList.remove('active'));
@@ -169,7 +190,7 @@ export function createFontPicker({
     const target = vis[activeIndex];
     optionEls.forEach((o) => o.classList.toggle('active', o === target));
     list.setAttribute('aria-activedescendant', target.id);
-    target.scrollIntoView({ block: 'nearest' });
+    if (scroll) target.scrollIntoView({ block: 'nearest' });
   };
 
   const open = (focusTarget = 'search') => {
@@ -212,7 +233,8 @@ export function createFontPicker({
 
   search.addEventListener('input', () => {
     applyFilter();
-    setActiveVisible(0);
+    list.scrollTop = 0;
+    setActiveVisible(0, { scroll: false });
   });
   search.addEventListener('keydown', (e) => {
     e.stopPropagation();
@@ -301,6 +323,7 @@ export function createFontPicker({
     },
     destroy() {
       unsub();
+      observer?.disconnect();
     },
   };
 }
