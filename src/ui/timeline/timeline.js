@@ -1089,7 +1089,7 @@ export function createTimeline(ctx) {
       let start = origStart + ((p.x - p0.x) / pps) * US;
       start = Math.max(origStart - minStart, start); // keep the group at or after 0
       let snapAt = null;
-      if (store.toggles.snap !== ev.altKey) {
+      if (store.toggles.snap !== ev.altKey && !isAutoScrolling()) {
         const s = T.snapRange(start, clip.duration, points, snapThreshold());
         if (s.snapped) {
           start = s.start;
@@ -1167,7 +1167,7 @@ export function createTimeline(ctx) {
       }
       let t = origEdge + ((p.x - p0.x) / pps) * US;
       let snapAt = null;
-      if (store.toggles.snap !== ev.altKey) {
+      if (store.toggles.snap !== ev.altKey && !isAutoScrolling()) {
         const s = T.snap(t, points, snapThreshold());
         if (s.snapped) {
           t = s.time;
@@ -1385,22 +1385,60 @@ export function createTimeline(ctx) {
     },
   };
 
-  // Edge auto-scroll while dragging.
-  let scrollTimer = null;
+  // Edge auto-scroll while dragging or scrubbing (progressive speed near/past edges).
+  const SCROLL_EDGE_PX = 20;
+  let scrollRaf = 0;
+  let scrollLastTs = 0;
   let scrollV = 0;
-  function autoScroll(ev) {
+  let scrollStep = null;
+
+  function isAutoScrolling() {
+    if (!scrollV) return false;
+    if (scrollV < 0) return scroller.scrollLeft > 0;
+    const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+    return maxScroll <= 0 || scroller.scrollLeft < maxScroll;
+  }
+
+  function autoScrollTick(now) {
+    if (!scrollV) {
+      scrollRaf = 0;
+      return;
+    }
+    const dt = scrollLastTs ? Math.min(48, Math.max(4, now - scrollLastTs)) : 16.667;
+    scrollLastTs = now;
+    const prev = scroller.scrollLeft;
+    scroller.scrollLeft += scrollV * (dt / 16.667);
+    if (scroller.scrollLeft !== prev) scrollStep?.();
+    scrollRaf = requestAnimationFrame(autoScrollTick);
+  }
+
+  function autoScroll(ev, onStep = null) {
     const r = scroller.getBoundingClientRect();
     const left = r.left + headerWidth();
-    scrollV = ev.clientX < left + 30 ? -12 : ev.clientX > r.right - 30 ? 12 : 0;
-    if (scrollV && !scrollTimer) {
-      scrollTimer = setInterval(() => {
-        scroller.scrollLeft += scrollV;
-      }, 16);
-    } else if (!scrollV) stopAutoScroll();
+    if (ev.clientX < left + SCROLL_EDGE_PX) {
+      const d = Math.max(0, left + SCROLL_EDGE_PX - ev.clientX);
+      scrollV = -Math.min(32, 4 + d * 0.4);
+    } else if (ev.clientX > r.right - SCROLL_EDGE_PX) {
+      const d = Math.max(0, ev.clientX - (r.right - SCROLL_EDGE_PX));
+      scrollV = Math.min(32, 4 + d * 0.4);
+    } else {
+      scrollV = 0;
+    }
+    scrollStep = onStep;
+    if (scrollV && !scrollRaf) {
+      scrollLastTs = 0;
+      scrollRaf = requestAnimationFrame(autoScrollTick);
+    } else if (!scrollV) {
+      stopAutoScroll();
+    }
   }
+
   function stopAutoScroll() {
-    clearInterval(scrollTimer);
-    scrollTimer = null;
+    if (scrollRaf) cancelAnimationFrame(scrollRaf);
+    scrollRaf = 0;
+    scrollLastTs = 0;
+    scrollV = 0;
+    scrollStep = null;
   }
 
   // Ruler and playhead scrubbing.
@@ -1411,11 +1449,12 @@ export function createTimeline(ctx) {
     target.setPointerCapture(e.pointerId);
     // Gathered once for the drag (on first use), not on every move: they do not change while scrubbing.
     let pts = null;
+    let lastEv = e;
     const at = (ev) => {
       const r = content.getBoundingClientRect();
       let t = xToTime(ev.clientX - r.left);
-      // Alt flips snapping, as when dragging clips, trims and markers.
-      if (store.toggles.snap !== ev.altKey) {
+      // Alt flips snapping, as when dragging clips, trims and markers; pause snapping while edge-scrolling.
+      if (store.toggles.snap !== ev.altKey && !isAutoScrolling()) {
         pts ||= T.snapPoints(store.project, {});
         const s = T.snap(t, pts, snapThreshold());
         if (s.snapped) t = s.time;
@@ -1423,11 +1462,16 @@ export function createTimeline(ctx) {
       store.seek(snapToFrame(t, store.fps));
     };
     at(e);
-    const move = (ev) => at(ev);
+    const move = (ev) => {
+      lastEv = ev;
+      if (!centered) autoScroll(ev, () => at(lastEv));
+      at(ev);
+    };
     const up = () => {
       target.removeEventListener('pointermove', move);
       target.removeEventListener('pointerup', up);
       target.removeEventListener('pointercancel', up);
+      stopAutoScroll();
     };
     target.addEventListener('pointermove', move);
     target.addEventListener('pointerup', up);

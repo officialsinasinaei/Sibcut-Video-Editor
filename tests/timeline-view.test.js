@@ -293,6 +293,104 @@ describe('scrubbing the ruler', () => {
     expect(scrub(true)).toBe(s(2));
     tl.dispose();
   });
+
+  it('auto-scrolls forward and backward when holding the playhead at the timeline edges with progressive speed', () => {
+    vi.useFakeTimers();
+    try {
+      const p = fixture();
+      onMain(p, clip('video', 0, 60));
+      const { store, tl, scroller, contentAt, pointer } = mountTimeline(p);
+      // Viewport from x=0..600, header=0 in jsdom, scrollable up to 3000px.
+      scroller.getBoundingClientRect = () => ({ left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0 });
+      Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 600 });
+      Object.defineProperty(scroller, 'scrollWidth', { configurable: true, value: 3000 });
+      let sl = 0;
+      Object.defineProperty(scroller, 'scrollLeft', {
+        configurable: true,
+        get: () => sl,
+        set: (v) => {
+          sl = Math.max(0, Math.min(2400, v));
+          contentAt(-sl);
+        },
+      });
+
+      const cap = tl.el.querySelector('.tl-playhead-cap');
+      // Drag to 5px inside right edge (d = 15)
+      pointer(cap, 'pointerdown', 300);
+      pointer(cap, 'pointermove', 595);
+      vi.advanceTimersByTime(160);
+      const gentleScroll = sl;
+      const gentleTime = store.time;
+      expect(gentleScroll).toBeGreaterThan(0);
+      expect(gentleTime).toBeGreaterThan(s(5));
+
+      // Push 50px past the right edge -> faster progressive scroll
+      pointer(cap, 'pointermove', 650);
+      const beforeFast = sl;
+      vi.advanceTimersByTime(160);
+      const fastDelta = sl - beforeFast;
+      expect(fastDelta).toBeGreaterThan(gentleScroll);
+
+      // Drag to left edge -> scrolls backward
+      const beforeBack = sl;
+      const timeBeforeBack = store.time;
+      pointer(cap, 'pointermove', 5);
+      vi.advanceTimersByTime(160);
+      expect(sl).toBeLessThan(beforeBack);
+      expect(store.time).toBeLessThan(timeBeforeBack);
+
+      // Releasing stops auto-scroll
+      pointer(cap, 'pointerup', 5);
+      const afterUp = sl;
+      vi.advanceTimersByTime(160);
+      expect(sl).toBe(afterUp);
+      tl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('pauses snapping while actively edge-scrolling and resumes when pulled back', () => {
+    vi.useFakeTimers();
+    try {
+      const p = fixture();
+      onMain(p, clip('video', 0, 12), clip('video', 12, 10));
+      const { store, tl, scroller, contentAt, pointer } = mountTimeline(p);
+      scroller.getBoundingClientRect = () => ({ left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0 });
+      Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 600 });
+      Object.defineProperty(scroller, 'scrollWidth', { configurable: true, value: 3000 });
+      let sl = 0;
+      Object.defineProperty(scroller, 'scrollLeft', {
+        configurable: true,
+        get: () => sl,
+        set: (v) => {
+          sl = Math.max(0, Math.min(2400, v));
+          contentAt(-sl);
+        },
+      });
+
+      const ruler = tl.el.querySelector('.tl-ruler');
+      // Place cut at 12s at x = 500 (outside the 20px edge zone)
+      const cutX = 16 + 12 * tl.pps;
+      sl = Math.max(0, cutX - 500);
+      contentAt(-sl);
+
+      // Drag inside right edge zone -> edge-scrolling is active and snap is paused
+      pointer(ruler, 'pointerdown', 500);
+      pointer(ruler, 'pointermove', 592);
+      expect(store.time).toBeGreaterThan(s(12));
+
+      // Pull back out of the edge zone near the cut (2px past 12s) -> snap resumes
+      const nearCutInView = cutX - sl + 2;
+      pointer(ruler, 'pointermove', nearCutInView);
+      expect(store.time).toBe(s(12));
+
+      pointer(ruler, 'pointerup', nearCutInView);
+      tl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('timeline keyboard focus', () => {
