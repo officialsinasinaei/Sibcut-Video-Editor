@@ -307,11 +307,20 @@ export const FONTS = [
   { id: 'Roboto Mono', label: 'Roboto Mono', css: "'Roboto Mono', monospace" },
 ];
 
-export function fontOptions(project = null, { includeDefault = false } = {}) {
+const FONT_CSS_MAP = new Map(FONTS.map((f) => [f.id, f.css]));
+
+/** CSS font-family stack for any bundled, uploaded, or device font id. */
+export function fontCss(id) {
+  if (!id) return FONT_CSS_MAP.get('Inter');
+  return FONT_CSS_MAP.get(id) || `'${String(id).replace(/['\\]/g, '')}', sans-serif`;
+}
+
+export function fontOptions(project = null, { includeDefault = false, deviceFonts = [] } = {}) {
   return [
-    ...(includeDefault ? [{ value: '', label: 'Default (style)' }] : []),
-    ...FONTS.map((f) => ({ value: f.id, label: f.label })),
-    ...((project?.fonts || []).map((f) => ({ value: f.family, label: f.name }))),
+    ...(includeDefault ? [{ value: '', label: 'Default (style)', css: FONT_CSS_MAP.get('Inter'), group: 'default' }] : []),
+    ...FONTS.map((f) => ({ value: f.id, label: f.label, css: f.css, group: 'bundled' })),
+    ...((project?.fonts || []).map((f) => ({ value: f.family, label: f.name, css: fontCss(f.family), group: 'uploaded' }))),
+    ...deviceFonts.map((f) => ({ value: f.id, label: f.label, css: f.css || fontCss(f.id), group: 'device' })),
   ];
 }
 

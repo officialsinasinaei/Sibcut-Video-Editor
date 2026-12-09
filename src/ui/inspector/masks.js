@@ -10,7 +10,7 @@ import { defaultMaskInSpace } from '../../model/mask-space.js';
 import { pictureSizeFor } from '../../model/picture-size.js';
 import { h, announce } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
-import { FONTS } from '../../model/catalog.js';
+import { createFontPicker } from '../font-picker.js';
 import {
   MASK_SHAPES, MASK_MODES, MAX_MASKS, defaultMask, addMask, removeMask, moveMask, cloneMask, changeMaskType, maskProp, MASK_KEYED, fitPathBox,
 } from '../../model/masks.js';
@@ -233,13 +233,12 @@ export function maskTab(view) {
         if (document.activeElement !== input && input.value !== v) input.value = v;
       });
       rows.push(h('div.field.mask-text-field', h('label.field-label', { for: id }, 'Text'), input));
-      const font = selectField({
+      const font = createFontPicker({
         label: 'Font',
-        options: FONTS.map((f) => ({ value: f.id, label: f.label })),
+        project: () => view.project,
         value: m.font,
         onChange: (v) => editMask('Mask font', 'font', (t) => { t.font = v; }),
       });
-      font.el.classList.add('insp-row');
       sub.bind(() => font.set(get('font', 'Inter')(view.clip)));
       rows.push(font.el);
       rows.push(toggle(sv, { label: 'Bold', get: (c) => Boolean(c?.masks?.[i]?.bold), set: (on) => editMask('Mask bold', 'bold', (t) => { t.bold = on; }) }).el);

@@ -2,7 +2,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell, session } = require('electron');
 const { registerStorageIpc } = require('./storage-ipc.cjs');
 const { registerMediaIpc } = require('./media-ipc.cjs');
 const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
@@ -313,8 +313,35 @@ if (!gotLock) {
     });
   });
 
+  const ALLOWED_PERMISSIONS = new Set(['local-fonts', 'media', 'display-capture', 'clipboard-read', 'clipboard-sanitized-write']);
+
+  function isTrustedOrigin(url) {
+    if (!url) return false;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === `${APP_SCHEME}:`) return true;
+      if (DEV_URL && parsed.origin === new URL(DEV_URL).origin) return true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  function configurePermissions() {
+    const ses = session.defaultSession;
+    ses.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+      if (!ALLOWED_PERMISSIONS.has(permission)) return false;
+      return isTrustedOrigin(requestingOrigin || webContents?.getURL?.());
+    });
+    ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const allowed = ALLOWED_PERMISSIONS.has(permission) && isTrustedOrigin(details?.requestingUrl || webContents?.getURL?.());
+      callback(allowed);
+    });
+  }
+
   app.whenReady().then(() => {
     app.setName('Sibcut');
+    configurePermissions();
     if (!DEV_URL) registerAppProtocol();
     registerIpcHandlers();
     createMainWindow();

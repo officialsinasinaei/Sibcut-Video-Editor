@@ -1,0 +1,306 @@
+/**
+ * Shared searchable font picker: lists bundled fonts, uploaded project fonts
+ * ("Your fonts"), and installed system fonts ("Device fonts") with live
+ * font-face previews, search filtering, refresh, and optional font upload.
+ */
+import { h, announce } from '../lib/dom.js';
+import { icon } from '../lib/icons.js';
+import { uidFor } from './inspector/common.js';
+import { fontOptions, fontCss } from '../model/catalog.js';
+import { FONT_ACCEPT } from '../media/fonts.js';
+import { deviceFonts, fontsVersion, loadDeviceFonts, onFontsChange, isFontInstalled } from '../engine/font-registry.js';
+
+const GROUP_LABELS = {
+  uploaded: 'Your fonts',
+  device: 'Device fonts',
+};
+
+export function createFontPicker({
+  label = 'Font',
+  project = null,
+  value = '',
+  includeDefault = false,
+  allowUpload = false,
+  onUpload = null,
+  onChange = () => {},
+  rowClass = 'insp-row',
+} = {}) {
+  const id = uidFor('font');
+  const labelId = `${id}-label`;
+  const currentName = h('span.font-current-name');
+  const missingBadge = h('span.font-missing', { hidden: true }, '(not installed)');
+  const current = h('span.font-current', currentName, missingBadge);
+  const btn = h('button.select.font-button', {
+    type: 'button',
+    id,
+    'aria-haspopup': 'listbox',
+    'aria-expanded': 'false',
+    'aria-labelledby': `${labelId} ${id}`,
+  }, current);
+
+  const search = h('input.input.font-search', {
+    type: 'search',
+    placeholder: 'Search fonts...',
+    'aria-label': 'Search fonts',
+    spellcheck: false,
+    autocomplete: 'off',
+  });
+  const refreshBtn = h('button.icon-btn.small.font-refresh', {
+    type: 'button',
+    'aria-label': 'Refresh device fonts',
+    'data-tip': 'Refresh device fonts',
+  }, icon('refresh', 14));
+  const list = h('ul.font-list', {
+    role: 'listbox',
+    id: `${id}-list`,
+    tabindex: '-1',
+    'aria-labelledby': labelId,
+    hidden: true,
+  });
+  const emptyMsg = h('li.font-empty', { role: 'presentation', hidden: true }, 'No matching fonts');
+  const popover = h('div.font-popover', { hidden: true }, h('div.font-popover-head', search, refreshBtn), list);
+
+  let upload = null;
+  let file = null;
+  if (allowUpload) {
+    file = h('input', { type: 'file', accept: FONT_ACCEPT, hidden: true, tabindex: '-1', 'aria-hidden': 'true' });
+    upload = h('button.icon-btn.font-upload', { type: 'button', 'aria-label': 'Upload font', 'data-tip': 'Upload font (TTF, OTF, WOFF)' }, icon('upload', 16));
+    upload.addEventListener('click', () => file.click());
+    file.addEventListener('change', () => {
+      const f = file.files?.[0];
+      file.value = '';
+      if (f && onUpload) onUpload(f);
+    });
+  }
+
+  let fixedValue = typeof value === 'function' ? null : (value ?? '');
+  const getProject = () => (typeof project === 'function' ? project() : project);
+  const getValue = () => (typeof value === 'function' ? (value() ?? '') : fixedValue);
+
+  let options = [];
+  let optionEls = [];
+  let groupHeaders = [];
+  let sig = '';
+  let activeIndex = 0;
+
+  const visibleOptionEls = () => optionEls.filter((el) => !el.hidden);
+  const sigOf = (proj) => `${fontsVersion()}|${(proj?.fonts || []).map((f) => f.family).join('|')}`;
+
+  const applyFilter = () => {
+    const q = search.value.trim().toLowerCase();
+    const visibleByGroup = new Map();
+    let anyVisible = false;
+    for (const el of optionEls) {
+      const match = !q || el.textContent.toLowerCase().includes(q);
+      el.hidden = !match;
+      if (match) {
+        anyVisible = true;
+        visibleByGroup.set(el.dataset.group || '', true);
+      }
+    }
+    for (const { el, group } of groupHeaders) {
+      el.hidden = !visibleByGroup.has(group);
+    }
+    emptyMsg.hidden = anyVisible;
+  };
+
+  const build = () => {
+    const proj = getProject();
+    options = fontOptions(proj, { includeDefault, deviceFonts: deviceFonts() });
+    sig = sigOf(proj);
+    const items = [];
+    optionEls = [];
+    groupHeaders = [];
+    let lastGroup = null;
+
+    options.forEach((f, i) => {
+      if (f.group !== lastGroup) {
+        lastGroup = f.group;
+        const heading = GROUP_LABELS[f.group];
+        if (heading) {
+          const header = h('li.font-group', { role: 'presentation' }, heading);
+          groupHeaders.push({ el: header, group: f.group });
+          items.push(header);
+        }
+      }
+      const li = h('li.font-option', {
+        role: 'option',
+        id: `${id}-o${i}`,
+        'aria-selected': 'false',
+        dataset: { font: f.value, group: f.group || '' },
+        style: { fontFamily: f.css || fontCss(f.value) },
+      }, f.label);
+      li.addEventListener('pointerdown', (e) => e.preventDefault());
+      li.addEventListener('click', () => choose(f.value));
+      optionEls.push(li);
+      items.push(li);
+    });
+    items.push(emptyMsg);
+    list.replaceChildren(...items);
+    applyFilter();
+  };
+
+  const labelOf = (v) => {
+    if (v === '' && includeDefault) return 'Default (style)';
+    return options.find((x) => x.value === v)?.label || v;
+  };
+
+  const paint = () => {
+    const proj = getProject();
+    const nextSig = sigOf(proj);
+    if (nextSig !== sig) build();
+    const v = getValue();
+    currentName.textContent = labelOf(v);
+    currentName.style.fontFamily = fontCss(v || 'Inter');
+    const missing = Boolean(v) && !isFontInstalled(v, proj);
+    missingBadge.hidden = !missing;
+    missingBadge.textContent = missing ? '(not installed)' : '';
+    optionEls.forEach((o) => o.setAttribute('aria-selected', String(o.dataset.font === v)));
+  };
+
+  const setActiveVisible = (idx) => {
+    const vis = visibleOptionEls();
+    if (!vis.length) {
+      optionEls.forEach((o) => o.classList.remove('active'));
+      list.removeAttribute('aria-activedescendant');
+      return;
+    }
+    activeIndex = Math.max(0, Math.min(vis.length - 1, idx));
+    const target = vis[activeIndex];
+    optionEls.forEach((o) => o.classList.toggle('active', o === target));
+    list.setAttribute('aria-activedescendant', target.id);
+    target.scrollIntoView({ block: 'nearest' });
+  };
+
+  const open = (focusTarget = 'search') => {
+    search.value = '';
+    applyFilter();
+    popover.hidden = false;
+    list.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
+    const vis = visibleOptionEls();
+    const curIdx = Math.max(0, vis.findIndex((o) => o.dataset.font === getValue()));
+    setActiveVisible(curIdx);
+    if (focusTarget === 'list') list.focus();
+    else search.focus();
+  };
+
+  const close = (refocus = true) => {
+    if (popover.hidden) return;
+    popover.hidden = true;
+    list.hidden = true;
+    btn.setAttribute('aria-expanded', 'false');
+    if (refocus) btn.focus();
+  };
+
+  const choose = (font) => {
+    close();
+    if (font === getValue()) return;
+    fixedValue = font;
+    onChange(font);
+    paint();
+    announce(`Font ${labelOf(font)}`);
+  };
+
+  btn.addEventListener('click', () => (popover.hidden ? open('search') : close()));
+  btn.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      open('list');
+    }
+  });
+
+  search.addEventListener('input', () => {
+    applyFilter();
+    setActiveVisible(0);
+  });
+  search.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveVisible(0);
+      list.focus();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const vis = visibleOptionEls();
+      if (vis.length) choose(vis[activeIndex]?.dataset.font ?? vis[0].dataset.font);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+    }
+  });
+
+  refreshBtn.addEventListener('pointerdown', (e) => e.preventDefault());
+  refreshBtn.addEventListener('click', async () => {
+    refreshBtn.disabled = true;
+    try {
+      await loadDeviceFonts({ force: true });
+      paint();
+      announce('Device fonts refreshed');
+    } finally {
+      refreshBtn.disabled = false;
+    }
+  });
+
+  let typed = '';
+  let typedAt = 0;
+  list.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    const vis = visibleOptionEls();
+    if (e.key === 'ArrowDown') setActiveVisible(activeIndex + 1);
+    else if (e.key === 'ArrowUp') setActiveVisible(activeIndex - 1);
+    else if (e.key === 'Home') setActiveVisible(0);
+    else if (e.key === 'End') setActiveVisible(vis.length - 1);
+    else if (e.key === 'Enter' || e.key === ' ') {
+      const target = vis[activeIndex];
+      if (target) choose(target.dataset.font);
+    } else if (e.key === 'Escape') close();
+    else if (e.key === 'Tab') {
+      close(false);
+      return;
+    } else if (e.key.length === 1 && /\S/.test(e.key)) {
+      const now = performance.now();
+      typed = now - typedAt > 700 ? e.key.toLowerCase() : typed + e.key.toLowerCase();
+      typedAt = now;
+      const i = vis.findIndex((o) => o.textContent.toLowerCase().startsWith(typed));
+      if (i >= 0) setActiveVisible(i);
+    } else return;
+    e.preventDefault();
+  });
+
+  popover.addEventListener('focusout', (e) => {
+    if (!popover.contains(e.relatedTarget) && e.relatedTarget !== btn) close(false);
+  });
+
+  let wasConnected = false;
+  let unsub = null;
+  const rowSpec = rowClass ? `div.field.${rowClass}.font-field` : 'div.field.font-field';
+  const controlChildren = [btn, popover];
+  if (upload && file) controlChildren.push(upload, file);
+  const el = h(rowSpec, h('span.field-label', { id: labelId }, label), h('div.insp-row-control.font-wrap', ...controlChildren));
+
+  unsub = onFontsChange(() => {
+    if (el.isConnected) wasConnected = true;
+    else if (wasConnected) {
+      unsub?.();
+      return;
+    }
+    paint();
+  });
+  build();
+  paint();
+
+  return {
+    el,
+    set(v) {
+      fixedValue = v ?? '';
+      paint();
+    },
+    sync() {
+      paint();
+    },
+    destroy() {
+      unsub();
+    },
+  };
+}

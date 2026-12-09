@@ -656,11 +656,12 @@ describe('Farsi / RTL captions', () => {
       await vi.waitFor(() => expect(copyFile).toHaveBeenCalledTimes(1));
       expect(copyFile.mock.calls[0][0].fileName).toMatch(/-proxy\.mp4$/);
 
-      const selects = [...tab.el.querySelectorAll('select.select')];
-      const fontSelect = selects.find((s) => [...s.options].some((o) => o.value === 'Poppins'));
-      expect(fontSelect).toBeTruthy();
-      fontSelect.value = 'Poppins';
-      fontSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      const fontBtn = tab.el.querySelector('.font-button');
+      expect(fontBtn).toBeTruthy();
+      fontBtn.click();
+      const poppinsOpt = tab.el.querySelector('.font-option[data-font="Poppins"]');
+      expect(poppinsOpt).toBeTruthy();
+      poppinsOpt.click();
 
       const numInputs = [...tab.el.querySelectorAll('input[type=range]')];
       const sizeInput = numInputs.find((i) => Number(i.max) === 200);
@@ -690,12 +691,12 @@ describe('Farsi / RTL captions', () => {
       store.select([added[0].id, added[1].id]);
       const multi = multiView({ store, actions: ctx.actions });
       document.body.append(multi.el);
-      const multiFont = [...multi.el.querySelectorAll('select.select')].find((s) => [...s.options].some((o) => o.value === 'Inter'));
+      const multiFontBtn = multi.el.querySelector('.font-button');
       const multiSize = [...multi.el.querySelectorAll('input[type=range]')].find((i) => Number(i.max) === 200);
-      expect(multiFont).toBeTruthy();
+      expect(multiFontBtn).toBeTruthy();
       expect(multiSize).toBeTruthy();
-      multiFont.value = 'Inter';
-      multiFont.dispatchEvent(new Event('change', { bubbles: true }));
+      multiFontBtn.click();
+      multi.el.querySelector('.font-option[data-font="Inter"]').click();
       multiSize.value = '60';
       multiSize.dispatchEvent(new Event('input', { bubbles: true }));
       expect(added[0].style.font).toBe('Inter');

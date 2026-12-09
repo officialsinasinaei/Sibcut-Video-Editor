@@ -10,7 +10,7 @@
  * a whole line per call; curved text and letter or word animations draw one
  * glyph per call with its own transform, opacity and blur.
  */
-import { FONTS } from '../model/catalog.js';
+import { fontCss } from '../model/catalog.js';
 import { drawSticker, STICKER_SIZE, isAnimatedSticker, stickerColor } from './stickers.js';
 import { drawAvatar } from './avatars.js';
 import { poseKey } from './avatar-motion.js';
@@ -23,11 +23,10 @@ import { fontsVersion, onFontsChange } from './font-registry.js';
 /** Animated graphics redraw at most this many times per second of clip time. */
 export const STICKER_ANIM_FPS = 30;
 
-const FONT_CSS = new Map(FONTS.map((f) => [f.id, f.css]));
 const PERSIAN_FALLBACK = "'Vazirmatn', 'IRANSans', 'Tahoma', 'Segoe UI', 'Arial', 'Noto Sans Arabic', 'Geeza Pro'";
 
 export function fontString(style, size, text = '') {
-  let css = FONT_CSS.get(style.font) || `'${style.font.replace(/'/g, '')}', sans-serif`;
+  let css = fontCss(style.font);
   if (hasArabicScript(text)) {
     const generic = /,\s*(sans-serif|serif|monospace|cursive|fantasy|system-ui)\s*$/i.exec(css);
     css = generic ? `${css.slice(0, generic.index)}, ${PERSIAN_FALLBACK}, ${generic[1]}` : `${css}, ${PERSIAN_FALLBACK}, sans-serif`;

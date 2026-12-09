@@ -9,10 +9,11 @@ import { icon } from '../../lib/icons.js';
 import { US } from '../../lib/time.js';
 import { uid } from '../../lib/ids.js';
 import { makeClip, DEFAULT_TEXT_STYLE } from '../../model/project.js';
-import { fontOptions, TEXT_PRESETS } from '../../model/catalog.js';
+import { TEXT_PRESETS } from '../../model/catalog.js';
 import * as T from '../../model/timeline.js';
 import { tabLayout, emptyState } from './common.js';
 import { selectField, segmented, sliderField, switchField } from '../controls.js';
+import { createFontPicker } from '../font-picker.js';
 import { openDialog, toast } from '../dialog.js';
 import { showMenu } from '../menu.js';
 import { prefs, setPref } from '../prefs.js';
@@ -203,10 +204,12 @@ function styleControls(opts, save, project = null) {
       save();
     },
   });
-  const font = selectField({
+  const font = createFontPicker({
     label: 'Font',
-    options: fontOptions(project, { includeDefault: true }),
+    project,
+    includeDefault: true,
     value: opts.font || '',
+    rowClass: '',
     onChange: (v) => {
       opts.font = v || null;
       save();

@@ -13,15 +13,16 @@ import '../../styles/text.css';
 import { createElement, AlignVerticalJustifyStart, AlignVerticalJustifyCenter, AlignVerticalJustifyEnd } from 'lucide';
 import { h, announce } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
-import { FONTS, TEXT_PRESETS } from '../../model/catalog.js';
+import { TEXT_PRESETS } from '../../model/catalog.js';
 import { DEFAULT_TEXT_STYLE, TEXT_MAX } from '../../model/project.js';
 import { allClips } from '../../model/timeline.js';
 import { setKey, removeKey, keyIndexAt, valueAt } from '../../model/keyframes.js';
 import { caseOf, COLOR_KEYS, hasColorKeys, hexToRgb, textColorAt, dropColorKeys } from '../../model/text-style.js';
 import { rasterizeText } from '../../engine/text.js';
 import { applyTextDir } from '../../engine/text-layout.js';
-import { FONT_ACCEPT, importFontFile } from '../../media/fonts.js';
+import { importFontFile } from '../../media/fonts.js';
 import { segmented, section, colorField } from '../controls.js';
+import { createFontPicker } from '../font-picker.js';
 import { toast } from '../dialog.js';
 import { slider, color, pressButton, propSection, row, choiceGrid, tabSet, uidFor, keepFocus } from './common.js';
 import { transformSection, blendSection } from './transform.js';
@@ -30,8 +31,6 @@ import { effectsTab } from './text-effects.js';
 import { lookCanvas } from '../text-thumbs.js';
 import { wordsOf, pickKeywords } from '../../model/text-marks.js';
 import { remapMarks } from '../../model/find-replace.js';
-
-const fontCss = (id) => FONTS.find((f) => f.id === id)?.css || `'${id.replace(/'/g, '')}', sans-serif`;
 
 function styleSetter(view, label, key, map = (v) => v) {
   return (v, final) => view.edit(label, (c) => {
@@ -162,12 +161,6 @@ function presetsRow(view) {
   return grid.el;
 }
 
-/** Fonts for the picker: bundled ones, then the project's uploaded fonts. */
-function fontList(project) {
-  const own = (project?.fonts || []).map((f) => ({ id: f.family, label: f.name, css: `'${f.family}', sans-serif`, own: true }));
-  return [...FONTS, ...own];
-}
-
 /** Ask for a font file, store it with the project and use it for this clip. */
 export function uploadFont(view, file) {
   const library = view.ctx.library;
@@ -186,111 +179,22 @@ export function uploadFont(view, file) {
   });
 }
 
-/** Listbox font picker; each font is shown in its own face. */
+/** Searchable font picker with bundled, uploaded, and device fonts. */
 export function fontPicker(view) {
-  const id = uidFor('font');
-  const labelId = `${id}-label`;
-  const current = h('span.font-current');
-  const btn = h('button.select.font-button', { type: 'button', id, 'aria-haspopup': 'listbox', 'aria-expanded': 'false', 'aria-labelledby': `${labelId} ${id}` }, current);
-  const list = h('ul.font-list', { role: 'listbox', id: `${id}-list`, tabindex: '-1', 'aria-labelledby': labelId, hidden: true });
-  const file = h('input', { type: 'file', accept: FONT_ACCEPT, hidden: true, tabindex: '-1', 'aria-hidden': 'true' });
-  const upload = h('button.icon-btn.font-upload', { type: 'button', 'aria-label': 'Upload font', 'data-tip': 'Upload font (TTF, OTF, WOFF)' }, icon('upload', 16));
-  upload.addEventListener('click', () => file.click());
-  file.addEventListener('change', () => {
-    const f = file.files?.[0];
-    file.value = '';
-    if (f) uploadFont(view, f);
+  const picker = createFontPicker({
+    label: 'Font',
+    project: () => view.project,
+    value: () => view.clip?.style.font || DEFAULT_TEXT_STYLE.font,
+    allowUpload: true,
+    onUpload: (f) => uploadFont(view, f),
+    onChange: (font) => {
+      view.edit('Change font', (c) => {
+        c.style.font = font;
+      });
+    },
   });
-  let fonts = [];
-  let opts = [];
-  let sigFonts = '';
-  const build = () => {
-    fonts = fontList(view.project);
-    sigFonts = fonts.map((f) => f.id).join('|');
-    opts = fonts.map((f, i) => {
-      const li = h('li.font-option', { role: 'option', id: `${id}-o${i}`, 'aria-selected': 'false', dataset: { font: f.id }, style: { fontFamily: f.css } }, f.label);
-      li.addEventListener('pointerdown', (e) => e.preventDefault());
-      li.addEventListener('click', () => choose(f.id));
-      return li;
-    });
-    const firstOwn = fonts.findIndex((f) => f.own);
-    const items = [...opts];
-    if (firstOwn >= 0) items.splice(firstOwn, 0, h('li.font-group', { role: 'presentation' }, 'Your fonts'));
-    list.replaceChildren(...items);
-  };
-  build();
-  let active = 0;
-  const value = () => view.clip?.style.font || DEFAULT_TEXT_STYLE.font;
-  const labelOf = (f) => fonts.find((x) => x.id === f)?.label || f;
-  const paint = () => {
-    const nextSig = fontList(view.project).map((f) => f.id).join('|');
-    if (nextSig !== sigFonts) build();
-    const f = value();
-    current.textContent = labelOf(f);
-    current.style.fontFamily = fontCss(f);
-    opts.forEach((o) => o.setAttribute('aria-selected', String(o.dataset.font === f)));
-  };
-  const setActive = (i) => {
-    active = Math.max(0, Math.min(opts.length - 1, i));
-    opts.forEach((o, j) => o.classList.toggle('active', j === active));
-    list.setAttribute('aria-activedescendant', opts[active].id);
-    opts[active].scrollIntoView({ block: 'nearest' });
-  };
-  const open = () => {
-    list.hidden = false;
-    btn.setAttribute('aria-expanded', 'true');
-    setActive(Math.max(0, fonts.findIndex((f) => f.id === value())));
-    list.focus();
-  };
-  const close = (refocus = true) => {
-    if (list.hidden) return;
-    list.hidden = true;
-    btn.setAttribute('aria-expanded', 'false');
-    if (refocus) btn.focus();
-  };
-  const choose = (font) => {
-    close();
-    if (font === value()) return;
-    view.edit('Change font', (c) => {
-      c.style.font = font;
-    });
-    announce(`Font ${labelOf(font)}`);
-  };
-  btn.addEventListener('click', () => (list.hidden ? open() : close()));
-  btn.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      open();
-    }
-  });
-  let typed = '';
-  let typedAt = 0;
-  list.addEventListener('keydown', (e) => {
-    e.stopPropagation();
-    if (e.key === 'ArrowDown') setActive(active + 1);
-    else if (e.key === 'ArrowUp') setActive(active - 1);
-    else if (e.key === 'Home') setActive(0);
-    else if (e.key === 'End') setActive(opts.length - 1);
-    else if (e.key === 'Enter' || e.key === ' ') choose(opts[active].dataset.font);
-    else if (e.key === 'Escape') close();
-    else if (e.key === 'Tab') {
-      close(false);
-      return;
-    } else if (e.key.length === 1 && /\S/.test(e.key)) {
-      const now = performance.now();
-      typed = now - typedAt > 700 ? e.key.toLowerCase() : typed + e.key.toLowerCase();
-      typedAt = now;
-      const i = fonts.findIndex((f) => f.label.toLowerCase().startsWith(typed));
-      if (i >= 0) setActive(i);
-    } else return;
-    e.preventDefault();
-  });
-  list.addEventListener('focusout', (e) => {
-    if (!list.contains(e.relatedTarget) && e.relatedTarget !== btn) close(false);
-  });
-  paint();
-  view.bind(paint);
-  return h('div.field.insp-row.font-field', h('span.field-label', { id: labelId }, 'Font'), h('div.insp-row-control.font-wrap', btn, list, upload, file));
+  view.bind(() => picker.sync());
+  return picker.el;
 }
 
 /**

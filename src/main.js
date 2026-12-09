@@ -14,6 +14,7 @@ import { Home } from './ui/home.js';
 import { importProjectBundle } from './storage/bundle.js';
 import { toast, confirmDialog } from './ui/dialog.js';
 import { loadDsp } from './media/dsp.js';
+import { loadDeviceFonts } from './engine/font-registry.js';
 import { parseReviewHash } from './review/protocol.js';
 import { confirmLeave, finishUploads } from './ui/leave.js';
 import { installLaunchOpen, isBundleName } from './ui/launch.js';
@@ -25,6 +26,7 @@ import { mountDesktopTitlebar } from './ui/desktop-titlebar.js';
 const root = document.getElementById('app');
 applyTheme();
 loadDsp();
+loadDeviceFonts();
 
 let library = null;
 let account = null;

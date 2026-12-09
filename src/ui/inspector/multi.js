@@ -4,8 +4,8 @@
  */
 import { h } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
-import { selectField, sliderField } from '../controls.js';
-import { fontOptions } from '../../model/catalog.js';
+import { sliderField } from '../controls.js';
+import { createFontPicker } from '../font-picker.js';
 import { DEFAULT_TEXT_STYLE } from '../../model/project.js';
 import { toast } from '../dialog.js';
 import { createScope, propSection } from './common.js';
@@ -82,9 +82,9 @@ export function multiView(ctx) {
   }
   const withTextStyle = list.filter((c) => c.type === 'text' && c.style);
   if (withTextStyle.length) {
-    const font = selectField({
+    const font = createFontPicker({
       label: 'Font',
-      options: fontOptions(store.project),
+      project: () => store.project,
       value: withTextStyle[0].style.font || DEFAULT_TEXT_STYLE.font,
       onChange: (v) => {
         actions.editSelected('Font', (c) => {
