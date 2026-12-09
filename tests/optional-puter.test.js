@@ -226,7 +226,8 @@ describe('Optional Puter Sign-In for Sibcut Desktop', () => {
     disposables.push(assets);
     root.append(assets.el);
     assets.show('captions');
-    expect(assets.el.textContent).toContain('Sign in to generate captions');
+    expect(assets.el.textContent).not.toContain('Sign in to generate captions');
+    expect(assets.el.querySelector('a[href="https://gemini.google.com/app"]')).not.toBeNull();
 
     await account.onSignIn();
     expect(aiAvailable(ctx)).toBe(true);

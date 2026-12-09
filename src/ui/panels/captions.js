@@ -20,6 +20,8 @@ import {
   LANGUAGES, CAPTION_POSITIONS, STT_RATE, groupWords, buildCaptionClips, lineCharsFor, captionCues,
   parseSubtitles, subtitleText, toSrt, mixdown, transcribeMix, clipsForScope, errorMessage, wrapCaption,
 } from '../../media/transcribe.js';
+import { encodeWav } from '../../media/wav.js';
+import { downloadBlob } from '../../storage/bundle.js';
 import { aiAvailable, synthesize, addSpeechToTimeline } from '../../media/tts.js';
 import { lyricsFromClip, songClips, LYRIC_STYLE } from '../../media/lyrics.js';
 import { transcriptPanel } from './transcript.js';
@@ -200,94 +202,262 @@ function signInState(ctx, title, text) {
   return { el: emptyState('user', title, text, btn), sync() {} };
 }
 
+export const GEMINI_APP_URL = 'https://gemini.google.com/app';
+export const GEMINI_SRT_PROMPT = [
+  'Transcribe the attached audio verbatim in its original spoken language (Farsi/Persian, English, or mixed Farsi-English) without translating.',
+  'Output ONLY a valid SubRip (.srt) subtitle file with accurate timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm).',
+  'Break speech into natural, readable phrase-level cues (1 to 2 short lines, roughly 4 to 8 words per cue) with proper Persian and English punctuation.',
+  'Do not include any introduction, explanation, or extra text outside the .srt cues.',
+].join('\n');
+
 function autoPanel(ctx, opts, save) {
   const { store } = ctx;
-  if (!aiAvailable(ctx)) return signInState(ctx, 'Sign in to generate captions', 'Generated captions turn speech into text with Puter AI, so they need a Puter account. You can still import subtitle files or add captions by hand.');
-  const lang = selectField({ label: 'Spoken language', options: LANGUAGES, value: opts.language, onChange: (v) => { opts.language = v; save(); } });
   const scope = segmented({
     label: 'Listen to',
     options: [{ value: 'main', label: 'Base track' }, { value: 'all', label: 'All audio' }],
     value: opts.scope,
     onChange: (v) => { opts.scope = v; save(); },
   });
-  const words = sliderField({ label: 'Max words per caption', min: 1, max: 12, step: 1, value: opts.maxWords, onInput: (v) => { opts.maxWords = v; save(); } });
   const styles = styleControls(opts, save);
-  const generate = h('button.btn.primary.block', { type: 'button' }, icon('magic', 16), 'Generate');
-  generate.addEventListener('click', () => run());
+  const exportBtn = h('button.btn.primary.block', { type: 'button' }, icon('download', 16), 'Export audio (.wav)');
+  const copyBtn = h('button.btn.block', { type: 'button' }, icon('copy', 16), 'Copy prompt');
+  const openGemini = h('a.btn.block', { href: GEMINI_APP_URL, target: '_blank', rel: 'noopener noreferrer' }, icon('share', 16), 'Open Gemini');
 
-  const STEPS = ['Preparing audio', 'Transcribing', 'Creating captions'];
-  const { el: progress, cancel, setStep } = stepProgress(STEPS, 'Generating captions');
+  const pasteInput = h('textarea.cap-paste', {
+    rows: 4,
+    placeholder: 'Paste Gemini’s .srt response here, or drop a .srt / .vtt file…',
+    'aria-label': 'Paste SRT or VTT captions',
+  });
+  const fileInput = h('input', { type: 'file', accept: '.srt,.vtt,text/vtt,application/x-subrip', hidden: true, tabindex: '-1', 'aria-hidden': 'true' });
+  const loadBtn = h('button.btn.small', { type: 'button' }, icon('import', 14), 'Load .srt / .vtt');
+  const applyBtn = h('button.btn.primary.block', { type: 'button' }, icon('captions', 16), 'Apply captions');
+
+  const STEPS = ['Preparing audio', 'Encoding .wav'];
+  const { el: progress, cancel, setStep } = stepProgress(STEPS, 'Exporting audio');
   let job = null;
+  let picker = null;
   let disposed = false;
-  const current = (task) => !disposed && job === task && !task.controller.signal.aborted;
+  const current = (task) => !disposed && job === task && !task.controller.signal.aborted && editingContext(store) === task.source;
+
+  function setBusy(busy) {
+    exportBtn.disabled = busy;
+    applyBtn.disabled = busy;
+    loadBtn.disabled = busy;
+  }
+
   function finish(task) {
     task.off?.();
     task.off = null;
     if (job !== task) return;
     job = null;
-    generate.disabled = false;
+    setBusy(false);
     progress.hidden = true;
   }
-  function cancelJob(message) {
+
+  function cancelJob(message, focusTarget = null) {
     if (!job) return;
     const task = job;
     finish(task);
     task.controller.abort();
+    if (focusTarget && !disposed) focusTarget.focus();
     if (message && !disposed) toast(message, { kind: 'info' });
   }
+
+  function beginJob(cancelMessage) {
+    const task = { controller: new AbortController(), source: editingContext(store), off: null };
+    job = task;
+    task.off = store.on('change', () => {
+      if (job === task && editingContext(store) !== task.source) cancelJob(cancelMessage);
+    });
+    return task;
+  }
+
   cancel.addEventListener('click', () => {
     const hadFocus = progress.contains(document.activeElement);
-    cancelJob('Captions cancelled.');
-    if (hadFocus) generate.focus();
+    cancelJob('Audio export cancelled.', hadFocus ? exportBtn : null);
   });
 
-  async function run() {
+  exportBtn.addEventListener('click', async () => {
     if (job || disposed) return;
     if (!clipsForScope(store.project, opts.scope).length) {
       toast(opts.scope === 'main' ? 'The base track has no sound. Choose All audio, or add clips with sound.' : 'There is no audio in this project to caption.', { kind: 'info' });
       return;
     }
-    // Claim the job before its prompt, so repeated clicks cannot start two jobs.
-    const task = { controller: new AbortController(), source: editingContext(store), off: null };
-    job = task;
-    task.off = store.on('change', () => {
-      if (job === task && editingContext(store) !== task.source) cancelJob(CONTEXT_CHANGED);
-    });
+    const task = beginJob(CONTEXT_CHANGED);
     const { signal } = task.controller;
-    let said = -1;
+    setBusy(true);
+    progress.hidden = false;
+    setStep(0, 0);
+    announce(STEPS[0]);
     try {
-      const mode = await askReplace(store, { signal });
-      if (!mode || !current(task)) return;
-      generate.disabled = true;
-      progress.hidden = false;
-      const n = await generateCaptions(ctx, opts, { mode, signal, onStep: (i, f) => {
-        if (!current(task)) return;
-        setStep(i, f);
-        if (i !== said) announce(STEPS[(said = i)]);
-      } });
+      const project = structuredClone(store.project);
+      const samples = await mixdown(project, ctx.library, {
+        scope: opts.scope,
+        signal,
+        onProgress: (f) => { if (current(task)) setStep(0, f); },
+      });
       if (!current(task)) return;
-      if (!n) toast('No speech was found in the audio.', { kind: 'info' });
-      else toast(`Added ${n} caption${n === 1 ? '' : 's'}.`, { kind: 'success' });
+      setStep(1, 0.5);
+      announce(STEPS[1]);
+      const wav = encodeWav([samples], STT_RATE);
+      if (!current(task)) return;
+      setStep(1, 1);
+      downloadBlob(wav, `${store.project.name || 'captions'}-audio.wav`);
+      toast('Audio exported. Upload it to Gemini with the copied prompt.', { kind: 'success' });
     } catch (err) {
       if (!current(task)) return;
       if (err?.name === 'AbortError') toast(err.message, { kind: 'info' });
       else {
         console.error(err);
-        toast(errorMessage(err, "Couldn't create captions."), { kind: 'error' });
+        toast(errorMessage(err, "Couldn't export audio."), { kind: 'error' });
       }
+    } finally {
+      finish(task);
+    }
+  });
+
+  copyBtn.addEventListener('click', async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(GEMINI_SRT_PROMPT);
+      toast('Prompt copied. Paste it with your audio in Gemini.', { kind: 'success' });
+      announce('Prompt copied');
+    } catch {
+      toast("Couldn't copy the prompt. Check clipboard permissions.", { kind: 'error' });
+    }
+  });
+
+  async function commitCues(cues, task, { focusTarget, hadFocus, successMessage, onApplied }) {
+    const mode = await askReplace(store, { signal: task.controller.signal });
+    if (!mode || !current(task)) {
+      finish(task);
+      if (!disposed && hadFocus && editingContext(store) === task.source) focusTarget.focus();
+      return;
+    }
+    const n = applyCaptions(ctx, cues, {
+      mode,
+      preset: opts.preset,
+      position: opts.position,
+      wrap: false,
+      label: 'Import captions',
+      captionStyle: opts.captionStyle,
+    });
+    if (n) onApplied?.();
+    toast(successMessage(n), { kind: 'success' });
+  }
+
+  async function importSubtitleText(raw, { focusTarget = applyBtn } = {}) {
+    if (job || disposed) return;
+    const cues = parseSubtitles(raw);
+    if (!cues.length) {
+      toast("No valid captions were found. Paste Gemini's .srt output or load a .srt/.vtt file.", { kind: 'error' });
+      return;
+    }
+    const task = beginJob(CONTEXT_CHANGED);
+    const hadFocus = document.activeElement === focusTarget;
+    setBusy(true);
+    try {
+      await commitCues(cues, task, {
+        focusTarget,
+        hadFocus,
+        successMessage: (n) => `Added ${n} caption${n === 1 ? '' : 's'}.`,
+        onApplied: () => { pasteInput.value = ''; },
+      });
     } finally {
       finish(task);
     }
   }
 
+  async function readAndApplyFile(file, existingTask = null) {
+    if (!file || disposed) return;
+    const task = existingTask || beginJob('Subtitle import cancelled because the open timeline changed.');
+    task.reading = true;
+    const hadFocus = document.activeElement === loadBtn;
+    setBusy(true);
+    try {
+      let cues;
+      try {
+        const text = await subtitleText(file);
+        if (!current(task)) return;
+        cues = parseSubtitles(text);
+      } catch {
+        cues = [];
+      }
+      if (!current(task)) return;
+      if (!cues.length) {
+        toast(`No captions were found in ${file.name}.`, { kind: 'error' });
+        return;
+      }
+      await commitCues(cues, task, {
+        focusTarget: loadBtn,
+        hadFocus,
+        successMessage: (n) => `Imported ${n} caption${n === 1 ? '' : 's'}.`,
+      });
+    } finally {
+      finish(task);
+    }
+  }
+
+  applyBtn.addEventListener('click', () => {
+    importSubtitleText(pasteInput.value, { focusTarget: applyBtn });
+  });
+
+  loadBtn.addEventListener('click', () => {
+    if (job || disposed) return;
+    picker = beginJob('Subtitle import cancelled because the open timeline changed.');
+    fileInput.click();
+  });
+  fileInput.addEventListener('cancel', () => {
+    const task = picker;
+    picker = null;
+    if (task && job === task) cancelJob();
+  });
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = '';
+    const selected = picker;
+    picker = null;
+    if (disposed || (selected && !current(selected)) || job?.reading) return;
+    if (!file) {
+      if (selected) cancelJob();
+      return;
+    }
+    await readAndApplyFile(file, selected);
+  });
+
+  const pasteWrap = h('div.cap-paste-wrap',
+    pasteInput,
+    h('div.cap-paste-tools', loadBtn, fileInput),
+  );
+  pasteWrap.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer?.types?.includes?.('Files')) return;
+    e.preventDefault();
+    pasteWrap.classList.add('dragover');
+  });
+  pasteWrap.addEventListener('dragleave', () => pasteWrap.classList.remove('dragover'));
+  pasteWrap.addEventListener('drop', (e) => {
+    pasteWrap.classList.remove('dragover');
+    const file = e.dataTransfer?.files?.[0];
+    if (!file || job || disposed) return;
+    e.preventDefault();
+    readAndApplyFile(file);
+  });
+
   const el = h('div.cap-form',
-    h('p.asset-hint', 'Turn speech into captions on a new text track. You can edit them afterwards.'),
-    lang.el,
+    h('p.asset-hint', 'Export your timeline audio, transcribe it in Gemini, then paste or drop the .srt output below.'),
     fieldRow('Listen to', scope.el, 'cap-scope'),
     styles.els,
-    words.el,
-    generate,
-    progress,
+    h('div.cap-step-card',
+      h('span.cap-step-title', '1. Export audio & open Gemini'),
+      exportBtn,
+      h('div.cap-btn-row', copyBtn, openGemini),
+      progress,
+    ),
+    h('div.cap-step-card',
+      h('span.cap-step-title', '2. Paste or drop .srt captions'),
+      pasteWrap,
+      applyBtn,
+    ),
   );
   scope.el.setAttribute('aria-labelledby', 'cap-scope');
   return {
@@ -297,6 +467,7 @@ function autoPanel(ctx, opts, save) {
     },
     dispose() {
       disposed = true;
+      picker = null;
       cancelJob();
     },
   };

@@ -193,6 +193,27 @@ describe('subtitle files', () => {
     expect(srt).toBe('1\n00:00:00,000 --> 00:00:01,234\nFirst\n\n2\n01:01:01,500 --> 01:01:02,000\nSecond\nline\n');
     expect(parseSubtitles(srt)).toEqual(cues.slice(0, 2));
   });
+
+  it('strips markdown code fences and surrounding prose from Gemini responses', () => {
+    const raw = [
+      'Sure! Here is the transcription (example 00:00:01 --> 00:00:02):',
+      '```srt',
+      '1',
+      '00:00:00,500 --> 00:00:02,800',
+      'سلام، خوش آمدید!',
+      '',
+      '2',
+      '00:00:03,000 --> 00:00:05,500',
+      'Welcome to Sibcut video editor.',
+      '```',
+      'Hope this helps!',
+    ].join('\n');
+    expect(parseSubtitles(raw)).toEqual([
+      { start: 0.5, end: 2.8, text: 'سلام، خوش آمدید!' },
+      { start: 3, end: 5.5, text: 'Welcome to Sibcut video editor.' },
+    ]);
+    expect(parseSubtitles('Here is some plain chatter with no subtitles.')).toEqual([]);
+  });
 });
 
 describe('buildCaptionClips', () => {
@@ -292,26 +313,103 @@ describe('Generate captions in the Captions tab', () => {
     }
   });
 
-  it('Generate adds captions from the speech', async () => {
+  it('renders Auto-generate without Puter sign-in, exports 16 kHz mono .wav, and copies the Gemini prompt', async () => {
     setPref('captionOpts', {});
-    globalThis.puter = { ai: {} };
-    globalThis.__vsFakeTranscript = async () => [W('Hello', 0.2, 0.5), W('there', 0.6, 0.9)];
     const p = fixture();
     onMain(p, clip('video', 0, 6));
     const store = new EditorStore(p);
-    const ctx = { store, player: null, library: { backend: { kind: 'puter' } }, account: {} };
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
     ctx.actions = createActions(ctx);
     const tab = captionsTab(ctx);
     document.body.append(tab.el);
-    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const gen = [...tab.el.querySelectorAll('.cap-form button')].find((b) => b.textContent === 'Generate');
-    gen.click();
-    await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption)).toHaveLength(1));
-    expect(store.project.tracks.flatMap((t) => t.clips).find((c) => c.caption).text).toBe('Hello there');
-    expect(err).not.toHaveBeenCalled();
+
+    expect(tab.el.textContent).not.toContain('Sign in to generate captions');
+    const geminiLink = tab.el.querySelector('a[href="https://gemini.google.com/app"]');
+    expect(geminiLink).toBeTruthy();
+
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const copyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Copy prompt'));
+    expect(copyBtn).toBeTruthy();
+    copyBtn.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(writeText.mock.calls[0][0]).toContain('.srt');
+
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:wav-test');
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const exportBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Export audio'));
+    expect(exportBtn).toBeTruthy();
+    exportBtn.click();
+    await vi.waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
     expect(mixdown).toHaveBeenCalled();
-    expect(gen.disabled).toBe(false);
-    err.mockRestore();
+    const wavBlob = createObjectURL.mock.calls[0][0];
+    expect(wavBlob).toBeInstanceOf(Blob);
+    expect(wavBlob.type).toBe('audio/wav');
+    const header = new Uint8Array(await wavBlob.slice(0, 44).arrayBuffer());
+    expect(String.fromCharCode(...header.slice(0, 4))).toBe('RIFF');
+    expect(new DataView(header.buffer).getUint32(24, true)).toBe(16000);
+    expect(new DataView(header.buffer).getUint16(22, true)).toBe(1);
+
+    createObjectURL.mockRestore();
+    revokeObjectURL.mockRestore();
+    clickSpy.mockRestore();
+    tab.dispose?.();
+  });
+
+  it('pastes fenced Gemini SRT, respects Replace/Keep-both, locked tracks, look, and single-step undo', async () => {
+    setPref('captionOpts', { preset: 'yellow-caption', position: 'top', captionStyle: 'word-pop' });
+    const p = fixture();
+    p.tracks.push({ id: 't-old', kind: 'text', locked: false, hidden: false, muted: false, clips: buildCaptionClips([{ start: 0, end: 1, text: 'Old caption' }]) });
+    p.tracks.push({ id: 't-lock', kind: 'text', locked: true, hidden: false, muted: false, clips: buildCaptionClips([{ start: 0, end: 1, text: 'Locked caption' }]) });
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const ta = tab.el.querySelector('textarea.cap-paste');
+    const applyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Apply captions'));
+
+    // Invalid/empty input shows error without mutating timeline or opening dialog
+    ta.value = 'Just chatting, no SRT cues here.';
+    applyBtn.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('No valid captions were found'));
+    expect(document.querySelector('dialog[open]')).toBeNull();
+    expect(store.history.undoStack).toHaveLength(0);
+
+    // Valid fenced Gemini output with Farsi + English
+    ta.value = 'Here are your captions:\n```srt\n1\n00:00:01,000 --> 00:00:03,000\nسلام دنیا\n\n2\n00:00:03,500 --> 00:00:05,000\nHello world\n```\nDone!';
+    applyBtn.click();
+    await vi.waitFor(() => expect(document.querySelector('dialog[open]')).not.toBeNull());
+    [...document.querySelectorAll('dialog button')].find((b) => b.textContent === 'Replace').click();
+    await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption).map((c) => c.text)).toEqual(['سلام دنیا', 'Hello world', 'Locked caption']));
+
+    const added = store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption && c.text !== 'Locked caption');
+    expect(added[0].transform.y).toBe(CAPTION_POSITIONS.top);
+    expect(store.history.undoStack).toHaveLength(1);
+    store.undo();
+    expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption).map((c) => c.text)).toEqual(['Old caption', 'Locked caption']);
+
+    tab.dispose?.();
+  });
+
+  it('loads a dropped .srt file in Auto-generate', async () => {
+    setPref('captionOpts', {});
+    const p = fixture();
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const wrap = tab.el.querySelector('.cap-paste-wrap');
+    const file = new File(['1\n00:00:00,000 --> 00:00:02,000\nDropped cue\n'], 'subs.srt', { type: 'application/x-subrip' });
+    const drop = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, 'dataTransfer', { value: { files: [file], types: ['Files'] } });
+    wrap.dispatchEvent(drop);
+
+    await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption).map((c) => c.text)).toEqual(['Dropped cue']));
     tab.dispose?.();
   });
 });
