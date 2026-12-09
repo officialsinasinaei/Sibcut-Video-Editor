@@ -1415,11 +1415,12 @@ export function createTimeline(ctx) {
   function autoScroll(ev, onStep = null) {
     const r = scroller.getBoundingClientRect();
     const left = r.left + headerWidth();
+    const right = r.left + scroller.clientWidth;
     if (ev.clientX < left + SCROLL_EDGE_PX) {
       const d = Math.max(0, left + SCROLL_EDGE_PX - ev.clientX);
       scrollV = -Math.min(32, 4 + d * 0.4);
-    } else if (ev.clientX > r.right - SCROLL_EDGE_PX) {
-      const d = Math.max(0, ev.clientX - (r.right - SCROLL_EDGE_PX));
+    } else if (ev.clientX > right - SCROLL_EDGE_PX) {
+      const d = Math.max(0, ev.clientX - (right - SCROLL_EDGE_PX));
       scrollV = Math.min(32, 4 + d * 0.4);
     } else {
       scrollV = 0;
