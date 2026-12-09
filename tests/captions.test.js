@@ -343,6 +343,8 @@ describe('Generate captions in the Captions tab', () => {
     exportBtn.click();
     await vi.waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
     expect(mixdown).toHaveBeenCalled();
+    expect(tab.el.querySelector('.cap-parts')?.hidden ?? true).toBe(true);
+    expect(tab.el.querySelector('.cap-part-field')?.hidden ?? true).toBe(true);
     const wavBlob = createObjectURL.mock.calls[0][0];
     expect(wavBlob).toBeInstanceOf(Blob);
     expect(wavBlob.type).toBe('audio/wav');
@@ -410,6 +412,126 @@ describe('Generate captions in the Captions tab', () => {
     wrap.dispatchEvent(drop);
 
     await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption).map((c) => c.text)).toEqual(['Dropped cue']));
+    tab.dispose?.();
+  });
+
+  it('splits >10 min timelines at quiet boundaries into numbered parts, downloads each, and shifts pasted SRT by part offset', async () => {
+    setPref('captionOpts', {});
+    const sr = 16000;
+    // 21 minutes of audio with quiet pauses near 595s and 1190s
+    const longMix = new Float32Array(21 * 60 * sr).fill(0.4);
+    longMix.fill(0, 595 * sr, 596 * sr);
+    longMix.fill(0, 1190 * sr, 1191 * sr);
+    const expectedPieces = splitForTranscription(longMix, sr);
+    expect(expectedPieces.length).toBe(3);
+    expect(expectedPieces[1].offset).toBeGreaterThan(594);
+    expect(expectedPieces[1].offset).toBeLessThan(597);
+
+    mixdown.mockResolvedValueOnce(longMix);
+
+    const p = fixture();
+    onMain(p, clip('video', 0, 1260));
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:wav-part');
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const exportBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Export audio'));
+    exportBtn.click();
+
+    await vi.waitFor(() => {
+      const partsBox = tab.el.querySelector('.cap-parts');
+      expect(partsBox).toBeTruthy();
+      expect(partsBox.hidden).toBe(false);
+    });
+
+    const rows = [...tab.el.querySelectorAll('.cap-part-row')];
+    expect(rows).toHaveLength(3);
+    expect(rows[0].textContent).toContain('Part 1');
+    expect(rows[0].textContent).toContain('0:00');
+    expect(rows[1].textContent).toContain('Part 2');
+    expect(rows[1].textContent).toContain('9:55');
+    expect(rows[2].textContent).toContain('Part 3');
+
+    // No auto-download burst on split; user downloads each part individually.
+    expect(createObjectURL).not.toHaveBeenCalled();
+
+    // Download Part 2 -> downloads valid 16kHz mono .wav and selects Part 2 for import
+    rows[1].querySelector('button').click();
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    const part2Blob = createObjectURL.mock.calls[0][0];
+    const header = new Uint8Array(await part2Blob.slice(0, 44).arrayBuffer());
+    expect(String.fromCharCode(...header.slice(0, 4))).toBe('RIFF');
+    expect(new DataView(header.buffer).getUint32(24, true)).toBe(16000);
+
+    const partSelect = tab.el.querySelector('.cap-part-select');
+    expect(partSelect).toBeTruthy();
+    expect(partSelect.value).toBe('1');
+
+    // Paste Part 2 SRT -> cue at 00:00:02,000 lands at (offset + 2)s on Timeline
+    const ta = tab.el.querySelector('textarea.cap-paste');
+    const applyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Apply captions'));
+    ta.value = '1\n00:00:02,000 --> 00:00:04,500\nPart two cue\n';
+    applyBtn.click();
+
+    await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption)).toHaveLength(1));
+    const [added] = store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption);
+    expect(added.text).toBe('Part two cue');
+    expect(added.start).toBe(Math.round((expectedPieces[1].offset + 2) * 1_000_000));
+    expect(added.duration).toBe(2_500_000);
+
+    createObjectURL.mockRestore();
+    revokeObjectURL.mockRestore();
+    clickSpy.mockRestore();
+    tab.dispose?.();
+  });
+
+  it('shifts dropped .srt files by the selected part offset and clears parts when the timeline changes', async () => {
+    setPref('captionOpts', {});
+    const sr = 16000;
+    const longMix = new Float32Array(21 * 60 * sr).fill(0.4);
+    longMix.fill(0, 595 * sr, 596 * sr);
+    longMix.fill(0, 1190 * sr, 1191 * sr);
+    const expectedPieces = splitForTranscription(longMix, sr);
+    mixdown.mockResolvedValueOnce(longMix);
+
+    const p = fixture();
+    onMain(p, clip('video', 0, 1260));
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const exportBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Export audio'));
+    exportBtn.click();
+    await vi.waitFor(() => expect(tab.el.querySelector('.cap-parts').hidden).toBe(false));
+
+    // Select Part 3 via the dropdown and drop a .srt file
+    const partSelect = tab.el.querySelector('.cap-part-select');
+    partSelect.value = '2';
+    partSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+    const wrap = tab.el.querySelector('.cap-paste-wrap');
+    const file = new File(['1\n00:00:05,000 --> 00:00:07,000\nPart three cue\n'], 'part3.srt', { type: 'application/x-subrip' });
+    const drop = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, 'dataTransfer', { value: { files: [file], types: ['Files'] } });
+    wrap.dispatchEvent(drop);
+
+    await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption)).toHaveLength(1));
+    const [added] = store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption);
+    expect(added.start).toBe(Math.round((expectedPieces[2].offset + 5) * 1_000_000));
+
+    // Switching to another project/timeline clears multi-part state
+    store.load(fixture());
+    expect(tab.el.querySelector('.cap-parts').hidden).toBe(true);
+    expect(tab.el.querySelector('.cap-part-field').hidden).toBe(true);
+
     tab.dispose?.();
   });
 });
