@@ -813,13 +813,16 @@ describe('Farsi / RTL captions', () => {
       expect(added[0].style.size).toBe(60);
       expect(added[1].style.size).toBe(60);
 
-      // Close subtitle gaps extends first caption to meet second caption
+      // Close subtitle gaps pulls later captions backward to stick to earlier ones without changing durations
       const gapBtn = [...multi.el.querySelectorAll('button')].find((b) => b.textContent === 'Close subtitle gaps');
       expect(gapBtn).toBeTruthy();
-      // Create a gap by shifting added[1] later
+      const dur0 = added[0].duration;
+      const dur1 = added[1].duration;
       store.update('Shift', () => { added[1].start = added[0].start + added[0].duration + 400_000; });
       gapBtn.click();
-      expect(added[0].start + added[0].duration).toBe(added[1].start);
+      expect(added[0].duration).toBe(dur0);
+      expect(added[1].duration).toBe(dur1);
+      expect(added[1].start).toBe(added[0].start + added[0].duration);
 
       multi.scope.dispose();
       tab.dispose?.();

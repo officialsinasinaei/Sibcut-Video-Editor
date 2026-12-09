@@ -131,17 +131,21 @@ export function multiView(ctx) {
           if (t.locked) continue;
           const caps = t.clips.filter((c) => sel.has(c.id) && c.type === 'text' && c.caption).sort((a, b) => a.start - b.start);
           if (caps.length < 2) continue;
-          const allClips = [...t.clips].sort((a, b) => a.start - b.start);
-          for (let i = 0; i < caps.length - 1; i++) {
+          const unselected = t.clips.filter((c) => !sel.has(c.id));
+          let cursor = caps[0].start + caps[0].duration;
+          for (let i = 1; i < caps.length; i++) {
             const cur = caps[i];
-            const nextCap = caps[i + 1];
-            const curEnd = cur.start + cur.duration;
-            const blocker = allClips.find((x) => x.id !== cur.id && x.start >= curEnd && x.start < nextCap.start);
-            const targetEnd = blocker ? blocker.start : nextCap.start;
-            if (targetEnd > curEnd) {
-              cur.duration = targetEnd - cur.start;
-              closed++;
+            if (cur.start > cursor) {
+              const blockerEnd = unselected
+                .filter((u) => u.start + u.duration <= cur.start)
+                .reduce((maxEnd, u) => Math.max(maxEnd, u.start + u.duration), 0);
+              const nextStart = Math.max(cursor, blockerEnd);
+              if (nextStart < cur.start) {
+                cur.start = nextStart;
+                closed++;
+              }
             }
+            cursor = Math.max(cursor, cur.start + cur.duration);
           }
         }
       });
