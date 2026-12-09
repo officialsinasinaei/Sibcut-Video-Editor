@@ -29,6 +29,7 @@ import { translateLines, emojiForLines, keywordsForLines } from '../../media/tra
 import { CAPTION_STYLES, applyCaptionStyle } from '../../model/caption-styles.js';
 import { pickKeywords } from '../../model/text-marks.js';
 import { lookCanvas, hoverAnimateLook } from '../text-thumbs.js';
+import { isRtlText } from '../../engine/text-layout.js';
 import { tileGrid, tile } from './common.js';
 import '../../styles/audio.css';
 
@@ -788,7 +789,7 @@ function listPanel(ctx, opts) {
   function makeRow(c, i, all) {
     const label = shortTime(c.start);
     const time = h('button.cap-time', { type: 'button', 'aria-label': `Go to caption at ${label}` }, label);
-    const text = h('textarea.cap-text', { rows: 1, 'aria-label': `Caption at ${label}`, spellcheck: true });
+    const text = h('textarea.cap-text', { rows: 1, 'aria-label': `Caption at ${label}`, spellcheck: true, dir: isRtlText(c.text) ? 'rtl' : 'ltr' });
     text.value = c.text;
     const merge = h('button.icon-btn.small', { type: 'button', 'aria-label': 'Merge with next caption', 'data-tip': 'Merge with next', disabled: i === all.length - 1 }, icon('link', 14));
     const del = h('button.icon-btn.small', { type: 'button', 'aria-label': 'Delete caption', 'data-tip': 'Delete' }, icon('trash', 14));
@@ -799,6 +800,7 @@ function listPanel(ctx, opts) {
     time.addEventListener('click', goTo);
     text.addEventListener('focus', goTo);
     text.addEventListener('input', () => {
+      text.dir = isRtlText(text.value) ? 'rtl' : 'ltr';
       fit(text);
       edit(c.id, text.value);
     });
@@ -853,6 +855,7 @@ function listPanel(ctx, opts) {
         const r = rows.get(c.id);
         if (r && document.activeElement !== r.text && r.text.value !== c.text) {
           r.text.value = c.text;
+          r.text.dir = isRtlText(c.text) ? 'rtl' : 'ltr';
           fit(r.text);
         }
       }

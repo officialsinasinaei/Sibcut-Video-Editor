@@ -19,6 +19,7 @@ import { allClips } from '../../model/timeline.js';
 import { setKey, removeKey, keyIndexAt, valueAt } from '../../model/keyframes.js';
 import { caseOf, COLOR_KEYS, hasColorKeys, hexToRgb, textColorAt, dropColorKeys } from '../../model/text-style.js';
 import { rasterizeText } from '../../engine/text.js';
+import { isRtlText } from '../../engine/text-layout.js';
 import { FONT_ACCEPT, importFontFile } from '../../media/fonts.js';
 import { segmented, section, colorField } from '../controls.js';
 import { toast } from '../dialog.js';
@@ -44,10 +45,11 @@ const DEF = DEFAULT_TEXT_STYLE;
 function textBox(view) {
   const id = uidFor('text');
   // As long as a saved project keeps, so the text does not get shorter on the next open.
-  const ta = h('textarea.textarea.insp-textarea', { id, rows: 3, spellcheck: true, maxLength: TEXT_MAX });
+  const ta = h('textarea.textarea.insp-textarea', { id, rows: 3, spellcheck: true, maxLength: TEXT_MAX, dir: isRtlText(view.clip.text) ? 'rtl' : 'ltr' });
   ta.value = view.clip.text;
   ta.addEventListener('input', () => {
     if (ta.value.length > TEXT_MAX) ta.value = ta.value.slice(0, TEXT_MAX);
+    ta.dir = isRtlText(ta.value) ? 'rtl' : 'ltr';
     view.edit('Edit text', (c) => {
       // Highlighted words follow their words (word indexes shift as words come and go).
       if (c.marks?.length) {
@@ -67,7 +69,10 @@ function textBox(view) {
   });
   const sync = () => {
     const c = view.clip;
-    if (c && document.activeElement !== ta && ta.value !== c.text) ta.value = c.text;
+    if (c && document.activeElement !== ta && ta.value !== c.text) {
+      ta.value = c.text;
+      ta.dir = isRtlText(c.text) ? 'rtl' : 'ltr';
+    }
   };
   return { el: ta, id, sync };
 }

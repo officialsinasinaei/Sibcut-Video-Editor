@@ -483,3 +483,45 @@ describe('Translate captions', () => {
     }
   });
 });
+
+describe('Farsi / RTL captions', () => {
+  afterEach(() => {
+    document.body.replaceChildren();
+  });
+
+  it('handles Persian punctuation in groupWords and preserves ZWNJ when wrapping', () => {
+    const words = [W('سلام', 0, 0.2), W('،', 0.2, 0.2), W('خوبی', 0.3, 0.5), W('؟', 0.5, 0.5), W('بله', 0.8, 1.0)];
+    expect(groupWords(words, { maxWords: 6 }).map((c) => c.text)).toEqual(['سلام، خوبی؟', 'بله']);
+    expect(wrapCaption('من می‌خواهم یک ویدیو بسازم', 14)).toBe('من می‌خواهم یک\nویدیو بسازم');
+  });
+
+  it('sets dir="rtl" on Persian and mixed Farsi-English caption rows and keeps pure English ltr', () => {
+    const p = createProject();
+    p.tracks.unshift({
+      id: 'tc',
+      kind: 'text',
+      locked: false,
+      hidden: false,
+      muted: false,
+      clips: buildCaptionClips([
+        { start: 0, end: 1, text: 'Hello world!' },
+        { start: 1, end: 2, text: 'سلام دنیا!' },
+        { start: 2, end: 3, text: 'AI در فارسی؟' },
+      ]),
+    });
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'puter' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+    [...tab.el.querySelectorAll('.asset-cat')].find((b) => b.textContent === 'Captions').click();
+
+    const boxes = [...tab.el.querySelectorAll('.cap-text')];
+    expect(boxes.map((b) => b.dir)).toEqual(['ltr', 'rtl', 'rtl']);
+
+    boxes[0].value = 'سلام!';
+    boxes[0].dispatchEvent(new Event('input', { bubbles: true }));
+    expect(boxes[0].dir).toBe('rtl');
+    tab.dispose?.();
+  });
+});

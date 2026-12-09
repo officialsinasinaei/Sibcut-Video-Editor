@@ -6,6 +6,7 @@ import { wrapLines, lineGlyphs, indexGlyphs, graphemes, lineOffsets } from '../s
 
 let layoutText;
 let rasterizeText;
+let fontString;
 let charW = 0.5;
 const drawn = [];
 
@@ -13,7 +14,7 @@ function fakeContext() {
   let tx = 0;
   let ty = 0;
   const ctx = {
-    font: '10px x', letterSpacing: '0px', filter: 'none', globalAlpha: 1, fillStyle: '#000',
+    font: '10px x', letterSpacing: '0px', direction: 'ltr', filter: 'none', globalAlpha: 1, fillStyle: '#000',
     measureText(str) {
       const size = parseFloat(/([\d.]+)px/.exec(ctx.font)[1]);
       const n = graphemes(String(str)).length;
@@ -21,7 +22,7 @@ function fakeContext() {
     },
     setTransform(a, b, c, d, e, f) { tx = e; ty = f; },
     translate(x, y) { tx += x; ty += y; },
-    fillText(t, x, y) { drawn.push(['text', t, Math.round(tx + x), Math.round(ty + y)]); },
+    fillText(t, x, y) { drawn.push(['text', t, Math.round(tx + x), Math.round(ty + y), ctx.direction, ctx.font]); },
     fillRect(x, y, w) { drawn.push(['rect', Math.round(tx + x), Math.round(w)]); },
     createLinearGradient: () => ({ addColorStop() {} }),
   };
@@ -38,7 +39,7 @@ beforeAll(async () => {
     }
   });
   vi.resetModules();
-  ({ layoutText, rasterizeText } = await import('../src/engine/text.js'));
+  ({ layoutText, rasterizeText, fontString } = await import('../src/engine/text.js'));
 });
 afterAll(() => vi.unstubAllGlobals());
 
@@ -152,5 +153,34 @@ describe('underline', () => {
     const rects = drawn.filter((d) => d[0] === 'rect');
     // One stretch per letter and one under the space: no hole between the words.
     expect(rects.length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('Persian / RTL caption rendering', () => {
+  it('adds Persian-capable system font fallbacks only when Persian/Arabic script is present', () => {
+    const latin = fontString(style({ font: 'Poppins' }), 72, 'Hello world!');
+    expect(latin).toBe("400 72px 'Poppins', sans-serif");
+    const persian = fontString(style({ font: 'Poppins' }), 72, 'سلام world!');
+    expect(persian).toContain("'Poppins'");
+    expect(persian).toMatch(/Tahoma|Vazirmatn|Segoe UI|Noto Sans Arabic/);
+  });
+
+  it('draws Persian and mixed Farsi-English lines with rtl direction and keeps pure English ltr', () => {
+    drawn.length = 0;
+    rasterizeText({ text: 'Hello world!', style: style({ font: 'Poppins' }) }, 1, 1);
+    const ltrDraw = drawn.filter((d) => d[0] === 'text');
+    expect(ltrDraw).toHaveLength(1);
+    expect(ltrDraw[0][4]).toBe('ltr');
+    expect(ltrDraw[0][5]).toBe("400 100px 'Poppins', sans-serif");
+
+    drawn.length = 0;
+    rasterizeText({ text: 'Hello\nسلام world!', style: style({ font: 'Poppins' }) }, 1, 1);
+    const mixedDraws = drawn.filter((d) => d[0] === 'text');
+    expect(mixedDraws).toHaveLength(2);
+    expect(mixedDraws[0][1]).toBe('Hello');
+    expect(mixedDraws[0][4]).toBe('ltr');
+    expect(mixedDraws[1][1]).toBe('سلام world!');
+    expect(mixedDraws[1][4]).toBe('rtl');
+    expect(mixedDraws[1][5]).toMatch(/Tahoma|Vazirmatn|Segoe UI|Noto Sans Arabic/);
   });
 });
