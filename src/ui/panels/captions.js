@@ -19,6 +19,7 @@ import { prefs, setPref } from '../prefs.js';
 import {
   LANGUAGES, CAPTION_POSITIONS, STT_RATE, groupWords, buildCaptionClips, lineCharsFor, captionCues,
   parseSubtitles, subtitleText, toSrt, mixdown, transcribeMix, clipsForScope, errorMessage, wrapCaption,
+  splitForTranscription,
 } from '../../media/transcribe.js';
 import { encodeWav } from '../../media/wav.js';
 import { downloadBlob } from '../../storage/bundle.js';
@@ -82,10 +83,10 @@ async function askReplace(store, { signal } = {}) {
 }
 
 /** Put caption cues (seconds) on one new text track in a single undo step. */
-function applyCaptions(ctx, cues, { mode, preset, position, wrap = true, label = 'Generate captions', captionStyle = null }) {
+function applyCaptions(ctx, cues, { mode, preset, position, wrap = true, label = 'Generate captions', captionStyle = null, offset = 0 }) {
   const { store } = ctx;
   const p = TEXT_PRESETS.find((x) => x.id === preset);
-  const clips = buildCaptionClips(cues, { presetId: preset, position, lineChars: wrap ? lineCharsFor(p, store.project.settings.width) : 0 });
+  const clips = buildCaptionClips(cues, { presetId: preset, position, lineChars: wrap ? lineCharsFor(p, store.project.settings.width) : 0, offset });
   if (!clips.length) return 0;
   const look = CAPTION_STYLES.find((x) => x.id === captionStyle);
   if (look) for (const c of clips) applyCaptionStyle(c, look, DEFAULT_TEXT_STYLE, store.project.settings.width);
@@ -211,6 +212,14 @@ export const GEMINI_SRT_PROMPT = [
   'Do not include any introduction, explanation, or extra text outside the .srt cues.',
 ].join('\n');
 
+function formatRangeTime(sec) {
+  const total = Math.max(0, Math.round(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
+}
+
 function autoPanel(ctx, opts, save) {
   const { store } = ctx;
   const scope = segmented({
@@ -223,6 +232,11 @@ function autoPanel(ctx, opts, save) {
   const exportBtn = h('button.btn.primary.block', { type: 'button' }, icon('download', 16), 'Export audio (.wav)');
   const copyBtn = h('button.btn.block', { type: 'button' }, icon('copy', 16), 'Copy prompt');
   const openGemini = h('a.btn.block', { href: GEMINI_APP_URL, target: '_blank', rel: 'noopener noreferrer' }, icon('share', 16), 'Open Gemini');
+
+  const partsList = h('div.cap-parts', { hidden: true, role: 'list', 'aria-label': 'Audio parts' });
+  const partSelectId = `cap-part-${Math.random().toString(36).slice(2, 7)}`;
+  const partSelect = h('select.select.cap-part-select', { id: partSelectId });
+  const partField = h('div.field.select-field.cap-part-field', { hidden: true }, h('label.field-label', { for: partSelectId }, 'Audio part'), partSelect);
 
   const pasteInput = h('textarea.cap-paste', {
     rows: 4,
@@ -238,7 +252,64 @@ function autoPanel(ctx, opts, save) {
   let job = null;
   let picker = null;
   let disposed = false;
+  let parts = [];
+  let partsSource = null;
+  let activePartIndex = 0;
   const current = (task) => !disposed && job === task && !task.controller.signal.aborted && editingContext(store) === task.source;
+
+  function syncActivePartRow() {
+    for (const row of partsList.querySelectorAll('.cap-part-row')) {
+      row.classList.toggle('active', Number(row.dataset.part) === activePartIndex);
+    }
+  }
+
+  function setParts(nextParts, source) {
+    parts = nextParts;
+    partsSource = source;
+    activePartIndex = 0;
+    const multi = parts.length > 1;
+    partsList.hidden = !multi;
+    partField.hidden = !multi;
+    if (!multi) {
+      partsList.replaceChildren();
+      partSelect.replaceChildren();
+      return;
+    }
+    const rows = [];
+    const options = [];
+    for (const p of parts) {
+      const range = `${formatRangeTime(p.offset)} – ${formatRangeTime(p.end)}`;
+      const dlBtn = h('button.btn.small', { type: 'button' }, icon('download', 14), 'Download');
+      dlBtn.addEventListener('click', () => {
+        downloadBlob(p.wav, p.filename);
+        activePartIndex = p.index;
+        partSelect.value = String(p.index);
+        syncActivePartRow();
+        toast(`Part ${p.index + 1} (${range}) downloaded.`, { kind: 'info' });
+      });
+      rows.push(h('div.cap-part-row', { role: 'listitem', 'data-part': String(p.index) },
+        h('div.cap-part-info',
+          h('span.cap-part-name', `Part ${p.index + 1}`),
+          h('span.cap-part-range', range),
+        ),
+        dlBtn,
+      ));
+      options.push(h('option', { value: String(p.index) }, `Part ${p.index + 1} (${range})`));
+    }
+    partsList.replaceChildren(...rows);
+    partSelect.replaceChildren(...options);
+    partSelect.value = '0';
+    syncActivePartRow();
+  }
+
+  partSelect.addEventListener('change', () => {
+    activePartIndex = Number(partSelect.value) || 0;
+    syncActivePartRow();
+  });
+
+  const offPartsContext = store.on('change', () => {
+    if (parts.length && editingContext(store) !== partsSource) setParts([], null);
+  });
 
   function setBusy(busy) {
     exportBtn.disabled = busy;
@@ -298,13 +369,38 @@ function autoPanel(ctx, opts, save) {
         onProgress: (f) => { if (current(task)) setStep(0, f); },
       });
       if (!current(task)) return;
-      setStep(1, 0.5);
-      announce(STEPS[1]);
-      const wav = encodeWav([samples], STT_RATE);
-      if (!current(task)) return;
-      setStep(1, 1);
-      downloadBlob(wav, `${store.project.name || 'captions'}-audio.wav`);
-      toast('Audio exported. Upload it to Gemini with the copied prompt.', { kind: 'success' });
+      const pieces = splitForTranscription(samples, STT_RATE);
+      const baseName = store.project.name || 'captions';
+      if (pieces.length === 1) {
+        setParts([], null);
+        setStep(1, 0.5);
+        announce(STEPS[1]);
+        const wav = encodeWav([pieces[0].samples], STT_RATE);
+        if (!current(task)) return;
+        setStep(1, 1);
+        downloadBlob(wav, `${baseName}-audio.wav`);
+        toast('Audio exported. Upload it to Gemini with the copied prompt.', { kind: 'success' });
+      } else {
+        setStep(1, 0);
+        announce(STEPS[1]);
+        const nextParts = [];
+        for (let i = 0; i < pieces.length; i++) {
+          if (!current(task)) return;
+          const piece = pieces[i];
+          const wav = encodeWav([piece.samples], STT_RATE);
+          nextParts.push({
+            index: i,
+            offset: piece.offset,
+            end: piece.offset + piece.samples.length / STT_RATE,
+            wav,
+            filename: `${baseName}-part-${i + 1}.wav`,
+          });
+          setStep(1, (i + 1) / pieces.length);
+        }
+        if (!current(task)) return;
+        setParts(nextParts, task.source);
+        toast(`Audio split into ${nextParts.length} parts. Download each part and import its captions below.`, { kind: 'success' });
+      }
     } catch (err) {
       if (!current(task)) return;
       if (err?.name === 'AbortError') toast(err.message, { kind: 'info' });
@@ -328,7 +424,7 @@ function autoPanel(ctx, opts, save) {
     }
   });
 
-  async function commitCues(cues, task, { focusTarget, hadFocus, successMessage, onApplied }) {
+  async function commitCues(cues, task, { focusTarget, hadFocus, successMessage, onApplied, offset = 0 }) {
     const mode = await askReplace(store, { signal: task.controller.signal });
     if (!mode || !current(task)) {
       finish(task);
@@ -342,9 +438,14 @@ function autoPanel(ctx, opts, save) {
       wrap: false,
       label: 'Import captions',
       captionStyle: opts.captionStyle,
+      offset,
     });
     if (n) onApplied?.();
     toast(successMessage(n), { kind: 'success' });
+  }
+
+  function currentPartOffset() {
+    return parts.length > 1 && editingContext(store) === partsSource ? (parts[activePartIndex]?.offset ?? 0) : 0;
   }
 
   async function importSubtitleText(raw, { focusTarget = applyBtn } = {}) {
@@ -354,6 +455,7 @@ function autoPanel(ctx, opts, save) {
       toast("No valid captions were found. Paste Gemini's .srt output or load a .srt/.vtt file.", { kind: 'error' });
       return;
     }
+    const offset = currentPartOffset();
     const task = beginJob(CONTEXT_CHANGED);
     const hadFocus = document.activeElement === focusTarget;
     setBusy(true);
@@ -361,6 +463,7 @@ function autoPanel(ctx, opts, save) {
       await commitCues(cues, task, {
         focusTarget,
         hadFocus,
+        offset,
         successMessage: (n) => `Added ${n} caption${n === 1 ? '' : 's'}.`,
         onApplied: () => { pasteInput.value = ''; },
       });
@@ -371,6 +474,7 @@ function autoPanel(ctx, opts, save) {
 
   async function readAndApplyFile(file, existingTask = null) {
     if (!file || disposed) return;
+    const offset = currentPartOffset();
     const task = existingTask || beginJob('Subtitle import cancelled because the open timeline changed.');
     task.reading = true;
     const hadFocus = document.activeElement === loadBtn;
@@ -392,6 +496,7 @@ function autoPanel(ctx, opts, save) {
       await commitCues(cues, task, {
         focusTarget: loadBtn,
         hadFocus,
+        offset,
         successMessage: (n) => `Imported ${n} caption${n === 1 ? '' : 's'}.`,
       });
     } finally {
@@ -453,9 +558,11 @@ function autoPanel(ctx, opts, save) {
       exportBtn,
       h('div.cap-btn-row', copyBtn, openGemini),
       progress,
+      partsList,
     ),
     h('div.cap-step-card',
       h('span.cap-step-title', '2. Paste or drop .srt captions'),
+      partField,
       pasteWrap,
       applyBtn,
     ),
@@ -469,6 +576,7 @@ function autoPanel(ctx, opts, save) {
     dispose() {
       disposed = true;
       picker = null;
+      offPartsContext?.();
       cancelJob();
     },
   };

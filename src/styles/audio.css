@@ -393,6 +393,52 @@
   justify-content: flex-end;
 }
 
+.cap-parts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.cap-parts[hidden],
+.cap-part-field[hidden] {
+  display: none;
+}
+
+.cap-part-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+}
+
+.cap-part-row.active {
+  border-color: var(--accent);
+}
+
+.cap-part-info {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cap-part-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cap-part-range {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Lyrics from music. */
 .lyr-form .field[hidden],
 .lyr-empty[hidden] {
