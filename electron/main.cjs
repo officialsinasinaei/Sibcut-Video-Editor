@@ -1,7 +1,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, protocol, net, shell } = require('electron');
 const { registerStorageIpc } = require('./storage-ipc.cjs');
 const { registerMediaIpc } = require('./media-ipc.cjs');
 const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
@@ -232,6 +232,28 @@ function registerIpcHandlers() {
     platform: process.platform,
     arch: process.arch,
   }));
+
+  ipcMain.handle('sibcut:clipboard-copy-file', async (_event, payload = {}) => {
+    const raw = payload?.bytes;
+    const bytes = raw instanceof Uint8Array ? raw : ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : raw instanceof ArrayBuffer ? new Uint8Array(raw) : null;
+    if (!bytes || !bytes.byteLength) throw new Error('Audio bytes are required.');
+    const safeName = path.basename(String(payload?.fileName || 'audio.wav')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'audio.wav';
+    const dir = path.join(app.getPath('temp'), 'sibcut-clipboard');
+    await fs.promises.mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, safeName);
+    await fs.promises.writeFile(filePath, bytes);
+    if (process.platform === 'win32') {
+      // DROPFILES (CF_HDROP): 20-byte header (pFiles=20, fWide=1) + UTF-16LE path + double NUL.
+      const pathBuf = Buffer.from(`${filePath}\0\0`, 'utf16le');
+      const dropBuf = Buffer.alloc(20 + pathBuf.length);
+      dropBuf.writeUInt32LE(20, 0);
+      dropBuf.writeUInt32LE(1, 16);
+      pathBuf.copy(dropBuf, 20);
+      clipboard.writeBuffer('CF_HDROP', dropBuf);
+      return { ok: true, filePath };
+    }
+    return { ok: false, filePath };
+  });
 
   registerStorageIpc(ipcMain);
   registerMediaIpc(ipcMain);

@@ -4,7 +4,9 @@
  */
 import { h } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
-import { sliderField } from '../controls.js';
+import { selectField, sliderField } from '../controls.js';
+import { FONTS } from '../../model/catalog.js';
+import { DEFAULT_TEXT_STYLE } from '../../model/project.js';
 import { createScope, propSection } from './common.js';
 import { DB_MIN, DB_MAX, gainToDb, dbToGain } from './audio.js';
 
@@ -76,6 +78,50 @@ export function multiView(ctx) {
       if (c) f.set(gainToDb(c.volume));
     });
     fields.push(f.el);
+  }
+  const withTextStyle = list.filter((c) => c.type === 'text' && c.style);
+  if (withTextStyle.length) {
+    const fontOptions = () => [
+      ...FONTS.map((f) => ({ value: f.id, label: f.label })),
+      ...(store.project.fonts || []).map((f) => ({ value: f.family, label: f.name })),
+    ];
+    const font = selectField({
+      label: 'Font',
+      options: fontOptions(),
+      value: withTextStyle[0].style.font || DEFAULT_TEXT_STYLE.font,
+      onChange: (v) => {
+        actions.editSelected('Font', (c) => {
+          if (c.type !== 'text' || !c.style) return false;
+          c.style.font = v;
+        });
+      },
+    });
+    scope.bind(() => {
+      const c = first((x) => x.type === 'text' && x.style);
+      if (c) font.set(c.style.font || DEFAULT_TEXT_STYLE.font);
+    });
+    fields.push(font.el);
+
+    const size = sliderField({
+      label: 'Font size',
+      min: 12,
+      max: 200,
+      value: Math.round(withTextStyle[0].style.size || DEFAULT_TEXT_STYLE.size),
+      onInput: (v, final) => {
+        actions.editSelected('Font size', (c) => {
+          if (c.type !== 'text' || !c.style) return false;
+          c.style.size = v;
+          if (c.keyframes) delete c.keyframes.size;
+        }, { coalesce: 'multi-font-size' });
+        if (final) store.seal();
+      },
+    });
+    size.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 'px'));
+    scope.bind(() => {
+      const c = first((x) => x.type === 'text' && x.style);
+      if (c) size.set(Math.round(c.style.size || DEFAULT_TEXT_STYLE.size));
+    });
+    fields.push(size.el);
   }
   const del = h('button.btn.small.danger', { type: 'button' }, icon('trash', 14), `Delete ${list.length} clips`);
   del.addEventListener('click', () => actions.deleteSelected());

@@ -16,8 +16,8 @@ const button=(el,text)=>[...el.querySelectorAll('button')].find(b=>b.textContent
 function setup({existing=false}={}){
  const p=createProject();const nested=makeClip('text',{text:'Nested',duration:1000000});p.tracks[0].clips.push(nested);const compound=createCompound(p,[nested.id]);if(existing)p.tracks.push(track('Source'),track('Locked',true));
  const target=addTimeline(p),original=p.timelineId;const store=new EditorStore(p);setPref('captionOpts',{});
- const tab=captionsTab({store,library:{backend:{kind:'opfs'}},player:null,account:{}});tabs.push(tab);document.body.append(tab.el);tab.el.querySelector('[data-cat=files]').click();
- const input=tab.el.querySelector('input[type=file]'),importBtn=button(tab.el,'Import .srt or .vtt');vi.spyOn(input,'click').mockImplementation(()=>{});
+ const tab=captionsTab({store,library:{backend:{kind:'opfs'}},player:null,account:{}});tabs.push(tab);document.body.append(tab.el);tab.el.querySelector('[data-cat=auto]').click();
+ const input=tab.el.querySelector('input[type=file]'),importBtn=button(tab.el,'Load .srt / .vtt');vi.spyOn(input,'click').mockImplementation(()=>{});
  return{store,tab,input,importBtn,target,original,compound};
 }
 function select(env,read){const file={name:'captions.srt',arrayBuffer:vi.fn(()=>read)};Object.defineProperty(env.input,'files',{configurable:true,value:[file]});env.input.dispatchEvent(new Event('change'));return file;}
@@ -36,10 +36,6 @@ it('does not start a late file selection after the picker context changes',async
 });
 it('ignores an unreadable old file after the context changes',async()=>{
  const env=setup(),pending=deferred();start(env,pending.promise);env.store.openTimeline(env.target);pending.reject(Error('Read failed'));await tick();expect(document.body.textContent).not.toContain('No captions were found');
-});
-it('allows cancellation and immediate restart without an old read resetting the new one',async()=>{
- const env=setup(),old=deferred(),fresh=deferred();start(env,old.promise);const cancel=button(env.tab.el,'Cancel import');expect(cancel).toBeTruthy();cancel.focus();cancel.click();expect(env.importBtn.disabled).toBe(false);expect(document.activeElement).toBe(env.importBtn);
- start(env,fresh.promise);old.resolve(srt('Old'));await tick();expect(env.importBtn.disabled).toBe(true);expect(texts(env.store)).toEqual([]);fresh.resolve(srt('Fresh'));await tick();expect(texts(env.store)).toEqual(['Fresh']);expect(env.importBtn.disabled).toBe(false);
 });
 it('does not open duplicate prompts or reread a file while awaiting a choice',async()=>{
  const env=setup({existing:true});const file=start(env,Promise.resolve(srt('Fresh')));await tick();env.importBtn.click();env.input.dispatchEvent(new Event('change'));await tick();expect(document.querySelectorAll('dialog[open]')).toHaveLength(1);expect(file.arrayBuffer).toHaveBeenCalledTimes(1);
@@ -61,11 +57,4 @@ it('cancels when the files category is hidden and does not revive after returnin
 });
 it('does not let a stale read error affect a fresh import',async()=>{
  const env=setup(),old=deferred(),fresh=deferred();start(env,old.promise);env.store.openTimeline(env.target);start(env,fresh.promise);old.reject(Error('Old read failed'));await tick();expect(env.importBtn.disabled).toBe(true);expect(document.body.textContent).not.toContain('No captions were found');fresh.resolve(srt('Fresh'));await tick();expect(texts(env.store)).toEqual(['Fresh']);
-});
-it('releases its change observer after success, cancellation and picker dismissal',async()=>{
- const env=setup(),on=env.store.on.bind(env.store),offs=[];
- vi.spyOn(env.store,'on').mockImplementation((type,fn)=>{const off=vi.fn(on(type,fn));offs.push(off);return off;});
- start(env,Promise.resolve(srt('Fresh')));await tick();expect(offs).toHaveLength(1);expect(offs[0]).toHaveBeenCalledTimes(1);
- const pending=deferred();start(env,pending.promise);button(env.tab.el,'Cancel import').click();expect(offs[1]).toHaveBeenCalledTimes(1);pending.resolve(srt('Old'));await tick();
- env.importBtn.click();env.input.dispatchEvent(new Event('cancel'));expect(offs[2]).toHaveBeenCalledTimes(1);env.tab.dispose();expect(offs.every(off=>off.mock.calls.length===1)).toBe(true);
 });

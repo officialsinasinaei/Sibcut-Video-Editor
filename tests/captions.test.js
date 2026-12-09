@@ -5,6 +5,7 @@ import {
   mixdown,
 } from '../src/media/transcribe.js';
 import { captionsTab, GEMINI_SRT_PROMPT } from '../src/ui/panels/captions.js';
+import { multiView } from '../src/ui/inspector/multi.js';
 import { EditorStore } from '../src/model/store.js';
 import { createActions } from '../src/ui/actions.js';
 import { setPref } from '../src/ui/prefs.js';
@@ -737,5 +738,83 @@ describe('Farsi / RTL captions', () => {
     boxes[0].dispatchEvent(new Event('input', { bubbles: true }));
     expect(boxes[0].dir).toBe('rtl');
     tab.dispose?.();
+  });
+
+  it('removes Caption files tab, supports font/size/words-per-caption before Apply, and copies audio to desktop clipboard', async () => {
+    setPref('captionOpts', {});
+    const copyFile = vi.fn(async () => ({ ok: true, filePath: 'C:\\temp\\audio.wav' }));
+    const prevDesktop = window.sibcutDesktop;
+    window.sibcutDesktop = { isDesktop: true, clipboard: { copyFile } };
+    try {
+      const p = fixture();
+      onMain(p, clip('video', 0, 6));
+      const store = new EditorStore(p);
+      const ctx = { store, player: null, library: { backend: { kind: 'local' }, mediaBlob: async () => new Blob([new Uint8Array(100)]) }, account: {} };
+      ctx.actions = createActions(ctx);
+      const tab = captionsTab(ctx);
+      document.body.append(tab.el);
+      tab.el.querySelector('[data-cat=auto]')?.click();
+
+      expect(tab.el.querySelector('[data-cat=files]')).toBeNull();
+      expect([...tab.el.querySelectorAll('.asset-cat')].some((b) => b.textContent === 'Caption files')).toBe(false);
+
+      const copyAudioBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Copy audio'));
+      expect(copyAudioBtn).toBeTruthy();
+      copyAudioBtn.click();
+      await vi.waitFor(() => expect(copyFile).toHaveBeenCalledTimes(1));
+      expect(copyFile.mock.calls[0][0].fileName).toMatch(/-audio\.wav$/);
+
+      const selects = [...tab.el.querySelectorAll('select.select')];
+      const fontSelect = selects.find((s) => [...s.options].some((o) => o.value === 'Poppins'));
+      expect(fontSelect).toBeTruthy();
+      fontSelect.value = 'Poppins';
+      fontSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+      const numInputs = [...tab.el.querySelectorAll('input[type=range]')];
+      const sizeInput = numInputs.find((i) => Number(i.max) === 140);
+      const wordsInput = numInputs.find((i) => Number(i.max) === 8);
+      expect(sizeInput).toBeTruthy();
+      expect(wordsInput).toBeTruthy();
+
+      sizeInput.value = '42';
+      sizeInput.dispatchEvent(new Event('input', { bubbles: true }));
+      wordsInput.value = '1';
+      wordsInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const ta = tab.el.querySelector('textarea.cap-paste');
+      ta.value = '```srt\n1\n00:00:00,000 --> 00:00:00,500\nسلام\n\n2\n00:00:00,500 --> 00:00:01,000\nدنیا\n```';
+      const applyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Apply captions'));
+      applyBtn.click();
+
+      await vi.waitFor(() => expect(store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption)).toHaveLength(2));
+      const added = store.project.tracks.flatMap((t) => t.clips).filter((c) => c.caption);
+      expect(added.map((c) => c.text)).toEqual(['سلام', 'دنیا']);
+      expect(added[0].style.font).toBe('Poppins');
+      expect(added[0].style.size).toBe(42);
+      expect(added[1].style.font).toBe('Poppins');
+      expect(added[1].style.size).toBe(42);
+
+      // Multi-clip inspector lets user change Font and Font size together after Apply
+      store.select([added[0].id, added[1].id]);
+      const multi = multiView({ store, actions: ctx.actions });
+      document.body.append(multi.el);
+      const multiFont = [...multi.el.querySelectorAll('select.select')].find((s) => [...s.options].some((o) => o.value === 'Inter'));
+      const multiSize = [...multi.el.querySelectorAll('input[type=range]')].find((i) => Number(i.max) === 200);
+      expect(multiFont).toBeTruthy();
+      expect(multiSize).toBeTruthy();
+      multiFont.value = 'Inter';
+      multiFont.dispatchEvent(new Event('change', { bubbles: true }));
+      multiSize.value = '60';
+      multiSize.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(added[0].style.font).toBe('Inter');
+      expect(added[1].style.font).toBe('Inter');
+      expect(added[0].style.size).toBe(60);
+      expect(added[1].style.size).toBe(60);
+      multi.scope.dispose();
+      tab.dispose?.();
+    } finally {
+      if (prevDesktop === undefined) delete window.sibcutDesktop;
+      else window.sibcutDesktop = prevDesktop;
+    }
   });
 });

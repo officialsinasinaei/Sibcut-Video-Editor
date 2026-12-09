@@ -9,7 +9,7 @@ import { icon } from '../../lib/icons.js';
 import { US } from '../../lib/time.js';
 import { uid } from '../../lib/ids.js';
 import { makeClip, DEFAULT_TEXT_STYLE } from '../../model/project.js';
-import { TEXT_PRESETS } from '../../model/catalog.js';
+import { FONTS, TEXT_PRESETS } from '../../model/catalog.js';
 import * as T from '../../model/timeline.js';
 import { tabLayout, emptyState } from './common.js';
 import { selectField, segmented, sliderField, switchField } from '../controls.js';
@@ -18,11 +18,12 @@ import { showMenu } from '../menu.js';
 import { prefs, setPref } from '../prefs.js';
 import {
   LANGUAGES, CAPTION_POSITIONS, STT_RATE, groupWords, buildCaptionClips, lineCharsFor, captionCues,
-  parseSubtitles, subtitleText, toSrt, mixdown, transcribeMix, clipsForScope, errorMessage, wrapCaption,
+  parseSubtitles, segmentsToWords, subtitleText, toSrt, mixdown, transcribeMix, clipsForScope, errorMessage, wrapCaption,
   splitForTranscription,
 } from '../../media/transcribe.js';
 import { encodeWav } from '../../media/wav.js';
 import { downloadBlob } from '../../storage/bundle.js';
+import { getDesktopClipboard } from '../../desktop/bridge.js';
 import { aiAvailable, synthesize, addSpeechToTimeline } from '../../media/tts.js';
 import { lyricsFromClip, songClips, LYRIC_STYLE } from '../../media/lyrics.js';
 import { transcriptPanel } from './transcript.js';
@@ -34,7 +35,7 @@ import { applyTextDir } from '../../engine/text-layout.js';
 import { tileGrid, tile } from './common.js';
 import '../../styles/audio.css';
 
-const DEFAULT_OPTS = { language: 'auto', scope: 'main', preset: 'yellow-caption', maxWords: 5, position: 'bottom', lyricsStyle: LYRIC_STYLE, lyricsPosition: 'bottom', lyricsIsolate: true };
+const DEFAULT_OPTS = { language: 'auto', scope: 'main', preset: 'yellow-caption', font: null, fontSize: null, maxWords: 5, position: 'bottom', lyricsStyle: LYRIC_STYLE, lyricsPosition: 'bottom', lyricsIsolate: true };
 
 const isCaption = (c) => c.type === 'text' && c.caption;
 const editingContext = (store) => JSON.stringify([store.project.id, store.project.timelineId, ...(store.nest || []).map((f) => f.id)]);
@@ -82,14 +83,34 @@ async function askReplace(store, { signal } = {}) {
   }
 }
 
+function presetSize(presetId) {
+  const p = TEXT_PRESETS.find((x) => x.id === presetId);
+  return Math.round(p?.style?.size || DEFAULT_TEXT_STYLE.size);
+}
+
 /** Put caption cues (seconds) on one new text track in a single undo step. */
-function applyCaptions(ctx, cues, { mode, preset, position, wrap = true, label = 'Generate captions', captionStyle = null, offset = 0 }) {
+function applyCaptions(ctx, cues, { mode, preset, position, font = null, fontSize = null, wrap = true, label = 'Generate captions', captionStyle = null, offset = 0 }) {
   const { store } = ctx;
   const p = TEXT_PRESETS.find((x) => x.id === preset);
-  const clips = buildCaptionClips(cues, { presetId: preset, position, lineChars: wrap ? lineCharsFor(p, store.project.settings.width) : 0, offset });
+  const effectivePreset = p ? {
+    ...p,
+    style: {
+      ...(p.style || {}),
+      ...(font ? { font } : {}),
+      ...(fontSize ? { size: fontSize } : {}),
+    },
+  } : null;
+  const clips = buildCaptionClips(cues, { presetId: preset, position, lineChars: wrap ? lineCharsFor(effectivePreset, store.project.settings.width) : 0, offset });
   if (!clips.length) return 0;
   const look = CAPTION_STYLES.find((x) => x.id === captionStyle);
   if (look) for (const c of clips) applyCaptionStyle(c, look, DEFAULT_TEXT_STYLE, store.project.settings.width);
+  if (font || fontSize) {
+    for (const c of clips) {
+      if (!c.style) continue;
+      if (font) c.style.font = font;
+      if (fontSize) c.style.size = fontSize;
+    }
+  }
   store.update(label, (proj) => {
     if (mode === 'replace') for (const t of proj.tracks) t.clips = t.clips.filter((c) => !isCaption(c) || t.locked);
     const track = T.addTrack(proj, 'text');
@@ -150,14 +171,40 @@ function fieldRow(label, control, id) {
   return h('div.field', h('span.field-label', { id }, label), control);
 }
 
-/** Style and position controls bound to opts (shared by auto and import). */
-function styleControls(opts, save) {
+/** Style, font, size and position controls bound to opts. */
+function styleControls(opts, save, project = null) {
+  const fontOptions = () => [
+    { value: '', label: 'Default (style)' },
+    ...FONTS.map((f) => ({ value: f.id, label: f.label })),
+    ...((project?.fonts || []).map((f) => ({ value: f.family, label: f.name }))),
+  ];
+  const size = sliderField({
+    label: 'Size',
+    min: 18,
+    max: 140,
+    value: opts.fontSize || presetSize(opts.preset),
+    onInput: (v) => {
+      opts.fontSize = v;
+      save();
+    },
+  });
+  size.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 'px'));
   const style = selectField({
     label: 'Style',
     options: TEXT_PRESETS.map((p) => ({ value: p.id, label: p.label })),
     value: opts.preset,
     onChange: (v) => {
       opts.preset = v;
+      if (!opts.fontSize) size.set(presetSize(v));
+      save();
+    },
+  });
+  const font = selectField({
+    label: 'Font',
+    options: fontOptions(),
+    value: opts.font || '',
+    onChange: (v) => {
+      opts.font = v || null;
       save();
     },
   });
@@ -172,9 +219,11 @@ function styleControls(opts, save) {
     },
   });
   return {
-    els: [style.el, fieldRow('Position', pos.el, posId)],
+    els: [style.el, font.el, size.el, fieldRow('Position', pos.el, posId)],
     sync() {
       style.set(opts.preset);
+      font.set(opts.font || '');
+      size.set(opts.fontSize || presetSize(opts.preset));
       pos.set(opts.position);
     },
   };
@@ -206,11 +255,26 @@ function signInState(ctx, title, text) {
 
 export const GEMINI_APP_URL = 'https://gemini.google.com/app';
 export const GEMINI_SRT_PROMPT = [
-  'Transcribe the attached audio verbatim in its original spoken language (Farsi/Persian, English, or mixed Farsi-English) without translating.',
-  'Output ONLY a valid SubRip (.srt) subtitle file inside a fenced ```srt code block with accurate, strictly non-overlapping timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm; each cue must start at or after the previous cue ends).',
-  'Break speech into natural, readable phrase-level cues (1 to 2 short lines, roughly 4 to 8 words per cue) with proper Persian and English punctuation.',
+  'Transcribe the attached audio verbatim word by word in its original spoken language (Farsi/Persian, English, or mixed Farsi-English) without translating.',
+  'Output ONLY a valid SubRip (.srt) subtitle file inside a fenced ```srt code block with ONE word per cue and accurate, strictly non-overlapping timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm; each cue must start at or after the previous cue ends).',
+  'Attach trailing punctuation (such as commas, periods, or Persian ؟/،) to the word it follows, and keep numbers and English words exact.',
   'Do not include any introduction, explanation, or extra text outside the ```srt code block.',
 ].join('\n');
+
+async function deliverAudioFile(blob, filename) {
+  const clipBridge = getDesktopClipboard();
+  if (clipBridge?.copyFile) {
+    try {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const res = await clipBridge.copyFile({ bytes, fileName: filename });
+      if (res?.ok) return 'clipboard';
+    } catch {
+      // Fall back to file download if clipboard copy fails.
+    }
+  }
+  downloadBlob(blob, filename);
+  return 'download';
+}
 
 function formatRangeTime(sec) {
   const total = Math.max(0, Math.round(sec));
@@ -228,8 +292,19 @@ function autoPanel(ctx, opts, save) {
     value: opts.scope,
     onChange: (v) => { opts.scope = v; save(); },
   });
-  const styles = styleControls(opts, save);
-  const exportBtn = h('button.btn.primary.block', { type: 'button' }, icon('download', 16), 'Export audio (.wav)');
+  const styles = styleControls(opts, save, store.project);
+  const words = sliderField({
+    label: 'Words per caption',
+    min: 1,
+    max: 8,
+    value: Math.min(8, Math.max(1, opts.maxWords || 5)),
+    onInput: (v) => {
+      opts.maxWords = v;
+      save();
+    },
+  });
+  const canCopyAudio = Boolean(getDesktopClipboard()?.copyFile);
+  const exportBtn = h('button.btn.primary.block', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 16), canCopyAudio ? 'Copy audio' : 'Export audio (.wav)');
   const copyBtn = h('button.btn.block', { type: 'button' }, icon('copy', 16), 'Copy prompt');
   const openGemini = h('a.btn.block', { href: GEMINI_APP_URL, target: '_blank', rel: 'noopener noreferrer' }, icon('share', 16), 'Open Gemini');
 
@@ -279,13 +354,13 @@ function autoPanel(ctx, opts, save) {
     const options = [];
     for (const p of parts) {
       const range = `${formatRangeTime(p.offset)} – ${formatRangeTime(p.end)}`;
-      const dlBtn = h('button.btn.small', { type: 'button' }, icon('download', 14), 'Download');
-      dlBtn.addEventListener('click', () => {
-        downloadBlob(p.wav, p.filename);
+      const dlBtn = h('button.btn.small', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 14), canCopyAudio ? 'Copy' : 'Download');
+      dlBtn.addEventListener('click', async () => {
+        const via = await deliverAudioFile(p.wav, p.filename);
         activePartIndex = p.index;
         partSelect.value = String(p.index);
         syncActivePartRow();
-        toast(`Part ${p.index + 1} (${range}) downloaded.`, { kind: 'info' });
+        toast(via === 'clipboard' ? `Part ${p.index + 1} (${range}) copied. Paste it in Gemini.` : `Part ${p.index + 1} (${range}) downloaded.`, { kind: 'info' });
       });
       rows.push(h('div.cap-part-row', { role: 'listitem', 'data-part': String(p.index) },
         h('div.cap-part-info',
@@ -378,8 +453,8 @@ function autoPanel(ctx, opts, save) {
         const wav = encodeWav([pieces[0].samples], STT_RATE);
         if (!current(task)) return;
         setStep(1, 1);
-        downloadBlob(wav, `${baseName}-audio.wav`);
-        toast('Audio exported. Upload it to Gemini with the copied prompt.', { kind: 'success' });
+        const via = await deliverAudioFile(wav, `${baseName}-audio.wav`);
+        toast(via === 'clipboard' ? 'Audio copied. Press Ctrl+V in Gemini with the copied prompt.' : 'Audio exported. Upload it to Gemini with the copied prompt.', { kind: 'success' });
       } else {
         setStep(1, 0);
         announce(STEPS[1]);
@@ -399,7 +474,7 @@ function autoPanel(ctx, opts, save) {
         }
         if (!current(task)) return;
         setParts(nextParts, task.source);
-        toast(`Audio split into ${nextParts.length} parts. Download each part and import its captions below.`, { kind: 'success' });
+        toast(`Audio split into ${nextParts.length} parts. ${canCopyAudio ? 'Copy' : 'Download'} each part and import its captions below.`, { kind: 'success' });
       }
     } catch (err) {
       if (!current(task)) return;
@@ -431,11 +506,32 @@ function autoPanel(ctx, opts, save) {
       if (!disposed && hadFocus && editingContext(store) === task.source) focusTarget.focus();
       return;
     }
-    const n = applyCaptions(ctx, cues, {
+    const p = TEXT_PRESETS.find((x) => x.id === opts.preset);
+    const effectivePreset = p ? {
+      ...p,
+      style: {
+        ...(p.style || {}),
+        ...(opts.font ? { font: opts.font } : {}),
+        ...(opts.fontSize ? { size: opts.fontSize } : {}),
+      },
+    } : null;
+    const lineChars = lineCharsFor(effectivePreset, store.project.settings.width);
+    const maxW = Math.min(8, Math.max(1, opts.maxWords || 5));
+    const maxChars = Math.min(lineChars * 2, 84);
+    const isWordByWord = cues.every((c) => String(c.text || '').trim().split(/\s+/).filter(Boolean).length <= 1);
+    let grouped = cues;
+    if (isWordByWord) {
+      grouped = groupWords(segmentsToWords(cues), { maxWords: maxW, maxChars, maxGap: 0.8 });
+    } else if (cues.some((c) => String(c.text || '').trim().split(/\s+/).filter(Boolean).length > maxW)) {
+      grouped = cues.flatMap((c) => groupWords(segmentsToWords([c]), { maxWords: maxW, maxChars, maxGap: 0.8 }));
+    }
+    const n = applyCaptions(ctx, grouped, {
       mode,
       preset: opts.preset,
       position: opts.position,
-      wrap: false,
+      font: opts.font,
+      fontSize: opts.fontSize,
+      wrap: true,
       label: 'Import captions',
       captionStyle: opts.captionStyle,
       offset,
@@ -558,11 +654,14 @@ function autoPanel(ctx, opts, save) {
   });
 
   const el = h('div.cap-form',
-    h('p.asset-hint', 'Export your timeline audio, transcribe it in Gemini, then paste or drop the .srt output below.'),
+    h('p.asset-hint', canCopyAudio
+      ? 'Copy your timeline audio, paste it into Gemini with the prompt, then paste or drop the .srt output below.'
+      : 'Export your timeline audio, transcribe it in Gemini, then paste or drop the .srt output below.'),
     fieldRow('Listen to', scope.el, 'cap-scope'),
     styles.els,
+    words.el,
     h('div.cap-step-card',
-      h('span.cap-step-title', '1. Export audio & open Gemini'),
+      h('span.cap-step-title', canCopyAudio ? '1. Copy audio & open Gemini' : '1. Export audio & open Gemini'),
       exportBtn,
       h('div.cap-btn-row', copyBtn, openGemini),
       progress,
@@ -580,6 +679,7 @@ function autoPanel(ctx, opts, save) {
     el,
     sync() {
       styles.sync();
+      words.set(Math.min(8, Math.max(1, opts.maxWords || 5)));
     },
     onHide() {
       picker = null;
@@ -1425,7 +1525,6 @@ export function captionsTab(ctx) {
     transcript: () => transcriptPanel(ctx, opts, save, { onCaptions: captionsFromTranscript }),
     list: () => listPanel(ctx, opts),
     styles: () => stylesPanel(ctx, opts, save),
-    files: () => filesPanel(ctx, opts, save),
   };
   const layout = tabLayout({
     title: 'Captions',
@@ -1436,7 +1535,6 @@ export function captionsTab(ctx) {
       { id: 'transcript', label: 'Transcript' },
       { id: 'list', label: 'Captions' },
       { id: 'styles', label: 'Styles' },
-      { id: 'files', label: 'Caption files' },
     ],
     render(cat) {
       if (activeCat && activeCat !== cat) panels[activeCat]?.onHide?.();
