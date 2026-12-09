@@ -58,3 +58,9 @@ it('cancels when the files category is hidden and does not revive after returnin
 it('does not let a stale read error affect a fresh import',async()=>{
  const env=setup(),old=deferred(),fresh=deferred();start(env,old.promise);env.store.openTimeline(env.target);start(env,fresh.promise);old.reject(Error('Old read failed'));await tick();expect(env.importBtn.disabled).toBe(true);expect(document.body.textContent).not.toContain('No captions were found');fresh.resolve(srt('Fresh'));await tick();expect(texts(env.store)).toEqual(['Fresh']);
 });
+it('releases its change observer after success and picker dismissal',async()=>{
+ const env=setup(),on=env.store.on.bind(env.store),offs=[];
+ vi.spyOn(env.store,'on').mockImplementation((type,fn)=>{const off=vi.fn(on(type,fn));offs.push(off);return off;});
+ start(env,Promise.resolve(srt('Fresh')));await tick();expect(offs).toHaveLength(1);expect(offs[0]).toHaveBeenCalledTimes(1);
+ env.importBtn.click();env.input.dispatchEvent(new Event('cancel'));expect(offs[1]).toHaveBeenCalledTimes(1);env.tab.dispose();expect(offs.every(off=>off.mock.calls.length===1)).toBe(true);
+});

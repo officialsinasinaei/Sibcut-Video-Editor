@@ -543,8 +543,10 @@ describe('Generate captions in the Captions tab', () => {
     tab.dispose?.();
   });
 
-  it('instructs Gemini to output non-overlapping timestamps inside a fenced srt code block', () => {
-    expect(GEMINI_SRT_PROMPT).toMatch(/non-overlapping/i);
+  it('instructs Gemini to output word-by-word srt with English words kept in English inside a fenced srt code block', () => {
+    expect(GEMINI_SRT_PROMPT).toMatch(/word by word/i);
+    expect(GEMINI_SRT_PROMPT).not.toMatch(/non-overlapping/i);
+    expect(GEMINI_SRT_PROMPT).toMatch(/English script/i);
     expect(GEMINI_SRT_PROMPT).toContain('```srt');
   });
 
@@ -771,7 +773,7 @@ describe('Farsi / RTL captions', () => {
       fontSelect.dispatchEvent(new Event('change', { bubbles: true }));
 
       const numInputs = [...tab.el.querySelectorAll('input[type=range]')];
-      const sizeInput = numInputs.find((i) => Number(i.max) === 140);
+      const sizeInput = numInputs.find((i) => Number(i.max) === 200);
       const wordsInput = numInputs.find((i) => Number(i.max) === 8);
       expect(sizeInput).toBeTruthy();
       expect(wordsInput).toBeTruthy();
@@ -810,9 +812,48 @@ describe('Farsi / RTL captions', () => {
       expect(added[1].style.font).toBe('Inter');
       expect(added[0].style.size).toBe(60);
       expect(added[1].style.size).toBe(60);
+
+      // Close subtitle gaps extends first caption to meet second caption
+      const gapBtn = [...multi.el.querySelectorAll('button')].find((b) => b.textContent === 'Close subtitle gaps');
+      expect(gapBtn).toBeTruthy();
+      // Create a gap by shifting added[1] later
+      store.update('Shift', () => { added[1].start = added[0].start + added[0].duration + 400_000; });
+      gapBtn.click();
+      expect(added[0].start + added[0].duration).toBe(added[1].start);
+
       multi.scope.dispose();
       tab.dispose?.();
     } finally {
+      if (prevDesktop === undefined) delete window.sibcutDesktop;
+      else window.sibcutDesktop = prevDesktop;
+    }
+  });
+
+  it('never falls back to download in Desktop Shell if clipboard copy fails', async () => {
+    setPref('captionOpts', {});
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+    const copyFile = vi.fn(async () => ({ ok: false }));
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
+    const prevDesktop = window.sibcutDesktop;
+    window.sibcutDesktop = { isDesktop: true, clipboard: { copyFile } };
+    try {
+      const p = fixture();
+      onMain(p, clip('video', 0, 6));
+      const store = new EditorStore(p);
+      const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+      ctx.actions = createActions(ctx);
+      const tab = captionsTab(ctx);
+      document.body.append(tab.el);
+      tab.el.querySelector('[data-cat=auto]')?.click();
+
+      const copyAudioBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Copy audio'));
+      copyAudioBtn.click();
+      await vi.waitFor(() => expect(copyFile).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Couldn't copy audio"));
+      expect(createObjectURL).not.toHaveBeenCalled();
+      tab.dispose?.();
+    } finally {
+      createObjectURL.mockRestore();
       if (prevDesktop === undefined) delete window.sibcutDesktop;
       else window.sibcutDesktop = prevDesktop;
     }

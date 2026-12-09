@@ -9,7 +9,7 @@ import { icon } from '../../lib/icons.js';
 import { US } from '../../lib/time.js';
 import { uid } from '../../lib/ids.js';
 import { makeClip, DEFAULT_TEXT_STYLE } from '../../model/project.js';
-import { FONTS, TEXT_PRESETS } from '../../model/catalog.js';
+import { fontOptions, TEXT_PRESETS } from '../../model/catalog.js';
 import * as T from '../../model/timeline.js';
 import { tabLayout, emptyState } from './common.js';
 import { selectField, segmented, sliderField, switchField } from '../controls.js';
@@ -88,18 +88,27 @@ function presetSize(presetId) {
   return Math.round(p?.style?.size || DEFAULT_TEXT_STYLE.size);
 }
 
-/** Put caption cues (seconds) on one new text track in a single undo step. */
-function applyCaptions(ctx, cues, { mode, preset, position, font = null, fontSize = null, wrap = true, label = 'Generate captions', captionStyle = null, offset = 0 }) {
-  const { store } = ctx;
-  const p = TEXT_PRESETS.find((x) => x.id === preset);
-  const effectivePreset = p ? {
+function resolvePreset(presetId, { font = null, fontSize = null } = {}) {
+  const p = TEXT_PRESETS.find((x) => x.id === presetId);
+  if (!p) return null;
+  return {
     ...p,
     style: {
       ...(p.style || {}),
       ...(font ? { font } : {}),
       ...(fontSize ? { size: fontSize } : {}),
     },
-  } : null;
+  };
+}
+
+function clampWords(n) {
+  return Math.min(8, Math.max(1, n || 5));
+}
+
+/** Put caption cues (seconds) on one new text track in a single undo step. */
+function applyCaptions(ctx, cues, { mode, preset, position, font = null, fontSize = null, wrap = true, label = 'Generate captions', captionStyle = null, offset = 0 }) {
+  const { store } = ctx;
+  const effectivePreset = resolvePreset(preset, { font, fontSize });
   const clips = buildCaptionClips(cues, { presetId: preset, position, lineChars: wrap ? lineCharsFor(effectivePreset, store.project.settings.width) : 0, offset });
   if (!clips.length) return 0;
   const look = CAPTION_STYLES.find((x) => x.id === captionStyle);
@@ -173,15 +182,10 @@ function fieldRow(label, control, id) {
 
 /** Style, font, size and position controls bound to opts. */
 function styleControls(opts, save, project = null) {
-  const fontOptions = () => [
-    { value: '', label: 'Default (style)' },
-    ...FONTS.map((f) => ({ value: f.id, label: f.label })),
-    ...((project?.fonts || []).map((f) => ({ value: f.family, label: f.name }))),
-  ];
   const size = sliderField({
     label: 'Size',
-    min: 18,
-    max: 140,
+    min: 12,
+    max: 200,
     value: opts.fontSize || presetSize(opts.preset),
     onInput: (v) => {
       opts.fontSize = v;
@@ -195,13 +199,14 @@ function styleControls(opts, save, project = null) {
     value: opts.preset,
     onChange: (v) => {
       opts.preset = v;
-      if (!opts.fontSize) size.set(presetSize(v));
+      opts.fontSize = null;
+      size.set(presetSize(v));
       save();
     },
   });
   const font = selectField({
     label: 'Font',
-    options: fontOptions(),
+    options: fontOptions(project, { includeDefault: true }),
     value: opts.font || '',
     onChange: (v) => {
       opts.font = v || null;
@@ -256,21 +261,19 @@ function signInState(ctx, title, text) {
 export const GEMINI_APP_URL = 'https://gemini.google.com/app';
 export const GEMINI_SRT_PROMPT = [
   'Transcribe the attached audio verbatim word by word in its original spoken language (Farsi/Persian, English, or mixed Farsi-English) without translating.',
-  'Output ONLY a valid SubRip (.srt) subtitle file inside a fenced ```srt code block with ONE word per cue and accurate, strictly non-overlapping timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm; each cue must start at or after the previous cue ends).',
-  'Attach trailing punctuation (such as commas, periods, or Persian ؟/،) to the word it follows, and keep numbers and English words exact.',
+  'Output ONLY a valid SubRip (.srt) subtitle file inside a fenced ```srt code block with ONE word per cue and accurate timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm).',
+  'Keep English words spoken inside Farsi sentences in English script (Latin letters) exactly as heard—do not transliterate them into Persian.',
+  'Attach trailing punctuation (such as commas, periods, or Persian ؟/،) to the word it follows, and keep numbers exact.',
   'Do not include any introduction, explanation, or extra text outside the ```srt code block.',
 ].join('\n');
 
 async function deliverAudioFile(blob, filename) {
   const clipBridge = getDesktopClipboard();
   if (clipBridge?.copyFile) {
-    try {
-      const bytes = new Uint8Array(await blob.arrayBuffer());
-      const res = await clipBridge.copyFile({ bytes, fileName: filename });
-      if (res?.ok) return 'clipboard';
-    } catch {
-      // Fall back to file download if clipboard copy fails.
-    }
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const res = await clipBridge.copyFile({ bytes, fileName: filename });
+    if (!res?.ok) throw new Error("Couldn't copy audio to the Windows clipboard.");
+    return 'clipboard';
   }
   downloadBlob(blob, filename);
   return 'download';
@@ -297,7 +300,7 @@ function autoPanel(ctx, opts, save) {
     label: 'Words per caption',
     min: 1,
     max: 8,
-    value: Math.min(8, Math.max(1, opts.maxWords || 5)),
+    value: clampWords(opts.maxWords),
     onInput: (v) => {
       opts.maxWords = v;
       save();
@@ -354,20 +357,24 @@ function autoPanel(ctx, opts, save) {
     const options = [];
     for (const p of parts) {
       const range = `${formatRangeTime(p.offset)} – ${formatRangeTime(p.end)}`;
-      const dlBtn = h('button.btn.small', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 14), canCopyAudio ? 'Copy' : 'Download');
-      dlBtn.addEventListener('click', async () => {
-        const via = await deliverAudioFile(p.wav, p.filename);
-        activePartIndex = p.index;
-        partSelect.value = String(p.index);
-        syncActivePartRow();
-        toast(via === 'clipboard' ? `Part ${p.index + 1} (${range}) copied. Paste it in Gemini.` : `Part ${p.index + 1} (${range}) downloaded.`, { kind: 'info' });
+      const partActionBtn = h('button.btn.small', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 14), canCopyAudio ? 'Copy' : 'Download');
+      partActionBtn.addEventListener('click', async () => {
+        try {
+          const via = await deliverAudioFile(p.wav, p.filename);
+          activePartIndex = p.index;
+          partSelect.value = String(p.index);
+          syncActivePartRow();
+          toast(via === 'clipboard' ? `Part ${p.index + 1} (${range}) copied. Paste it in Gemini.` : `Part ${p.index + 1} (${range}) downloaded.`, { kind: 'info' });
+        } catch (err) {
+          toast(errorMessage(err, "Couldn't copy audio."), { kind: 'error' });
+        }
       });
       rows.push(h('div.cap-part-row', { role: 'listitem', 'data-part': String(p.index) },
         h('div.cap-part-info',
           h('span.cap-part-name', `Part ${p.index + 1}`),
           h('span.cap-part-range', range),
         ),
-        dlBtn,
+        partActionBtn,
       ));
       options.push(h('option', { value: String(p.index) }, `Part ${p.index + 1} (${range})`));
     }
@@ -506,17 +513,9 @@ function autoPanel(ctx, opts, save) {
       if (!disposed && hadFocus && editingContext(store) === task.source) focusTarget.focus();
       return;
     }
-    const p = TEXT_PRESETS.find((x) => x.id === opts.preset);
-    const effectivePreset = p ? {
-      ...p,
-      style: {
-        ...(p.style || {}),
-        ...(opts.font ? { font: opts.font } : {}),
-        ...(opts.fontSize ? { size: opts.fontSize } : {}),
-      },
-    } : null;
+    const effectivePreset = resolvePreset(opts.preset, { font: opts.font, fontSize: opts.fontSize });
     const lineChars = lineCharsFor(effectivePreset, store.project.settings.width);
-    const maxW = Math.min(8, Math.max(1, opts.maxWords || 5));
+    const maxW = clampWords(opts.maxWords);
     const maxChars = Math.min(lineChars * 2, 84);
     const isWordByWord = cues.every((c) => String(c.text || '').trim().split(/\s+/).filter(Boolean).length <= 1);
     let grouped = cues;
@@ -679,7 +678,7 @@ function autoPanel(ctx, opts, save) {
     el,
     sync() {
       styles.sync();
-      words.set(Math.min(8, Math.max(1, opts.maxWords || 5)));
+      words.set(clampWords(opts.maxWords));
     },
     onHide() {
       picker = null;
@@ -1133,130 +1132,6 @@ function listPanel(ctx, opts) {
     translation?.close();
     cancelRead();
     offs.forEach((off) => off());
-  } };
-}
-
-function filesPanel(ctx, opts, save) {
-  const { store } = ctx;
-  const input = h('input', { type: 'file', accept: '.srt,.vtt,text/vtt,application/x-subrip', hidden: true, tabindex: '-1', 'aria-hidden': 'true' });
-  const importBtn = h('button.btn.primary.block', { type: 'button' }, icon('import', 16), 'Import .srt or .vtt');
-  const exportBtn = h('button.btn.block', { type: 'button' }, icon('download', 16), 'Export captions (.srt)');
-  const styles = styleControls(opts, save);
-  const cancel = h('button.btn.small', { type: 'button' }, 'Cancel import');
-  const reading = h('div', { hidden: true }, h('p.asset-hint', { role: 'status' }, 'Reading subtitle file…'), cancel);
-  let job = null, picker = null, disposed = false;
-  const current = (task) => !disposed && job === task && !task.controller.signal.aborted && editingContext(store) === task.source;
-  function stopReading() {
-    const hadFocus = reading.contains(document.activeElement);
-    reading.hidden = true;
-    importBtn.disabled = false;
-    if (hadFocus) importBtn.focus();
-  }
-  function finish(task) {
-    if (job !== task) return;
-    job = null;
-    task.off();
-    stopReading();
-  }
-  function cancelJob(message) {
-    if (!job) return;
-    const task = job;
-    finish(task);
-    task.controller.abort();
-    if (message && !disposed) toast(message, { kind: 'info' });
-  }
-  function begin() {
-    const task = { controller: new AbortController(), source: editingContext(store), reading: false };
-    job = task;
-    task.off = store.on('change', () => {
-      if (!current(task)) cancelJob('Subtitle import cancelled because the open timeline changed.');
-    });
-    return task;
-  }
-  importBtn.addEventListener('click', () => {
-    if (job || disposed) return;
-    picker = begin();
-    input.click();
-  });
-  input.addEventListener('cancel', () => {
-    const task = picker;
-    picker = null;
-    if (task && job === task) cancelJob();
-  });
-  cancel.addEventListener('click', () => cancelJob('Subtitle import cancelled.'));
-  input.addEventListener('change', async () => {
-    const file = input.files?.[0];
-    input.value = '';
-    const selected = picker;
-    picker = null;
-    // A late native-picker result still belongs to the context that opened it.
-    if (disposed || (selected && !current(selected)) || job?.reading) return;
-    if (!file) {
-      if (selected) cancelJob();
-      return;
-    }
-    const task = selected || begin();
-    task.reading = true;
-    const hadFocus = document.activeElement === importBtn;
-    importBtn.disabled = true;
-    reading.hidden = false;
-    if (hadFocus) cancel.focus();
-    try {
-      let cues;
-      try {
-        const text = await subtitleText(file);
-        if (!current(task)) return;
-        cues = parseSubtitles(text);
-      } catch {
-        cues = [];
-      }
-      if (!current(task)) return;
-      stopReading();
-      if (!cues.length) {
-        toast(`No captions were found in ${file.name}.`, { kind: 'error' });
-        return;
-      }
-      const mode = await askReplace(store, { signal: task.controller.signal });
-      if (!mode || !current(task)) return;
-      const n = applyCaptions(ctx, cues, { mode, preset: opts.preset, position: opts.position, wrap: false, label: 'Import captions', captionStyle: opts.captionStyle });
-      if (!n) {
-        toast('No valid timed captions were found.', { kind: 'error' });
-        return;
-      }
-      toast(`Imported ${n} caption${n === 1 ? '' : 's'}.`, { kind: 'success' });
-    } finally {
-      finish(task);
-    }
-  });
-  exportBtn.addEventListener('click', () => {
-    const cues = captionCues(store.project);
-    if (!cues.length) {
-      toast('There are no captions to export yet.', { kind: 'info' });
-      return;
-    }
-    const blob = new Blob([toSrt(cues)], { type: 'application/x-subrip' });
-    const a = h('a', { href: URL.createObjectURL(blob), download: `${store.project.name || 'captions'}.srt` });
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    announce('Captions exported');
-  });
-  const el = h('div.cap-form',
-    h('p.asset-hint', 'Bring in captions from a subtitle file, or save this project\'s captions as an .srt file.'),
-    styles.els,
-    importBtn,
-    input,
-    reading,
-    h('hr.cap-sep'),
-    exportBtn,
-  );
-  return { el, sync: () => styles.sync(), onHide() {
-    picker = null;
-    cancelJob();
-  }, dispose() {
-    disposed = true;
-    cancelJob();
   } };
 }
 

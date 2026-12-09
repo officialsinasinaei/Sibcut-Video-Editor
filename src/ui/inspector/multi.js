@@ -5,8 +5,9 @@
 import { h } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import { selectField, sliderField } from '../controls.js';
-import { FONTS } from '../../model/catalog.js';
+import { fontOptions } from '../../model/catalog.js';
 import { DEFAULT_TEXT_STYLE } from '../../model/project.js';
+import { toast } from '../dialog.js';
 import { createScope, propSection } from './common.js';
 import { DB_MIN, DB_MAX, gainToDb, dbToGain } from './audio.js';
 
@@ -81,13 +82,9 @@ export function multiView(ctx) {
   }
   const withTextStyle = list.filter((c) => c.type === 'text' && c.style);
   if (withTextStyle.length) {
-    const fontOptions = () => [
-      ...FONTS.map((f) => ({ value: f.id, label: f.label })),
-      ...(store.project.fonts || []).map((f) => ({ value: f.family, label: f.name })),
-    ];
     const font = selectField({
       label: 'Font',
-      options: fontOptions(),
+      options: fontOptions(store.project),
       value: withTextStyle[0].style.font || DEFAULT_TEXT_STYLE.font,
       onChange: (v) => {
         actions.editSelected('Font', (c) => {
@@ -123,13 +120,41 @@ export function multiView(ctx) {
     });
     fields.push(size.el);
   }
+  const selectedCaptions = list.filter((c) => c.type === 'text' && c.caption);
+  const closeGaps = selectedCaptions.length >= 2 ? h('button.btn.small', { type: 'button' }, 'Close subtitle gaps') : null;
+  if (closeGaps) {
+    closeGaps.addEventListener('click', () => {
+      const sel = store.selection;
+      let closed = 0;
+      store.update('Close subtitle gaps', (proj) => {
+        for (const t of proj.tracks) {
+          if (t.locked) continue;
+          const caps = t.clips.filter((c) => sel.has(c.id) && c.type === 'text' && c.caption).sort((a, b) => a.start - b.start);
+          if (caps.length < 2) continue;
+          const allClips = [...t.clips].sort((a, b) => a.start - b.start);
+          for (let i = 0; i < caps.length - 1; i++) {
+            const cur = caps[i];
+            const nextCap = caps[i + 1];
+            const curEnd = cur.start + cur.duration;
+            const blocker = allClips.find((x) => x.id !== cur.id && x.start >= curEnd && x.start < nextCap.start);
+            const targetEnd = blocker ? blocker.start : nextCap.start;
+            if (targetEnd > curEnd) {
+              cur.duration = targetEnd - cur.start;
+              closed++;
+            }
+          }
+        }
+      });
+      toast(closed ? `Closed ${closed} subtitle gap${closed === 1 ? '' : 's'}.` : 'No gaps between selected subtitles.', { kind: closed ? 'success' : 'info' });
+    });
+  }
   const del = h('button.btn.small.danger', { type: 'button' }, icon('trash', 14), `Delete ${list.length} clips`);
   del.addEventListener('click', () => actions.deleteSelected());
 
   const el = h('div.multi-view',
     h('div.multi-summary', icon('layers', 20), h('div', h('p.multi-count', `${list.length} clips selected`), h('p.muted', breakdown))),
     fields.length ? propSection('Shared settings', [...fields, h('p.insp-empty', 'Changes apply to every selected clip and replace their keyframes for that setting.')]) : null,
-    h('div.insp-actions', del),
+    h('div.insp-actions', closeGaps, del),
   );
   return { el, scope };
 }
