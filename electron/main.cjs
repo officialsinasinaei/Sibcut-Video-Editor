@@ -1,7 +1,8 @@
 const path = require('node:path');
 const fs = require('node:fs');
+const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, clipboard, dialog, ipcMain, protocol, net, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('electron');
 const { registerStorageIpc } = require('./storage-ipc.cjs');
 const { registerMediaIpc } = require('./media-ipc.cjs');
 const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
@@ -243,13 +244,14 @@ function registerIpcHandlers() {
     const filePath = path.join(dir, safeName);
     await fs.promises.writeFile(filePath, bytes);
     if (process.platform === 'win32') {
-      // DROPFILES (CF_HDROP): 20-byte header (pFiles=20, fWide=1) + UTF-16LE path + double NUL.
-      const pathBuf = Buffer.from(`${filePath}\0\0`, 'utf16le');
-      const dropBuf = Buffer.alloc(20 + pathBuf.length);
-      dropBuf.writeUInt32LE(20, 0);
-      dropBuf.writeUInt32LE(1, 16);
-      pathBuf.copy(dropBuf, 20);
-      clipboard.writeBuffer('CF_HDROP', dropBuf);
+      await new Promise((resolve, reject) => {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', 'Set-Clipboard -LiteralPath $env:SIBCUT_CLIPBOARD_FILE'],
+          { env: { ...process.env, SIBCUT_CLIPBOARD_FILE: filePath }, windowsHide: true },
+          (err) => (err ? reject(err) : resolve()),
+        );
+      });
       return { ok: true, filePath };
     }
     return { ok: false, filePath };
