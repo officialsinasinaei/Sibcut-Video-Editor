@@ -30,7 +30,7 @@ import { translateLines, emojiForLines, keywordsForLines } from '../../media/tra
 import { CAPTION_STYLES, applyCaptionStyle } from '../../model/caption-styles.js';
 import { pickKeywords } from '../../model/text-marks.js';
 import { lookCanvas, hoverAnimateLook } from '../text-thumbs.js';
-import { isRtlText } from '../../engine/text-layout.js';
+import { applyTextDir } from '../../engine/text-layout.js';
 import { tileGrid, tile } from './common.js';
 import '../../styles/audio.css';
 
@@ -207,9 +207,9 @@ function signInState(ctx, title, text) {
 export const GEMINI_APP_URL = 'https://gemini.google.com/app';
 export const GEMINI_SRT_PROMPT = [
   'Transcribe the attached audio verbatim in its original spoken language (Farsi/Persian, English, or mixed Farsi-English) without translating.',
-  'Output ONLY a valid SubRip (.srt) subtitle file with accurate timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm).',
+  'Output ONLY a valid SubRip (.srt) subtitle file inside a fenced ```srt code block with accurate, strictly non-overlapping timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm; each cue must start at or after the previous cue ends).',
   'Break speech into natural, readable phrase-level cues (1 to 2 short lines, roughly 4 to 8 words per cue) with proper Persian and English punctuation.',
-  'Do not include any introduction, explanation, or extra text outside the .srt cues.',
+  'Do not include any introduction, explanation, or extra text outside the ```srt code block.',
 ].join('\n');
 
 function formatRangeTime(sec) {
@@ -440,7 +440,11 @@ function autoPanel(ctx, opts, save) {
       captionStyle: opts.captionStyle,
       offset,
     });
-    if (n) onApplied?.();
+    if (!n) {
+      toast('No valid timed captions were found.', { kind: 'error' });
+      return;
+    }
+    onApplied?.();
     toast(successMessage(n), { kind: 'success' });
   }
 
@@ -448,60 +452,64 @@ function autoPanel(ctx, opts, save) {
     return parts.length > 1 && editingContext(store) === partsSource ? (parts[activePartIndex]?.offset ?? 0) : 0;
   }
 
-  async function importSubtitleText(raw, { focusTarget = applyBtn } = {}) {
-    if (job || disposed) return;
-    const cues = parseSubtitles(raw);
-    if (!cues.length) {
-      toast("No valid captions were found. Paste Gemini's .srt output or load a .srt/.vtt file.", { kind: 'error' });
-      return;
-    }
+  async function runImportJob({
+    existingTask = null,
+    cancelMessage = CONTEXT_CHANGED,
+    focusTarget,
+    reading = false,
+    cues = null,
+    read = null,
+    emptyMessage,
+    successMessage,
+    onApplied,
+  }) {
+    if (disposed || (!existingTask && job)) return;
     const offset = currentPartOffset();
-    const task = beginJob(CONTEXT_CHANGED);
+    const task = existingTask || beginJob(cancelMessage);
+    if (reading) task.reading = true;
     const hadFocus = document.activeElement === focusTarget;
     setBusy(true);
     try {
-      await commitCues(cues, task, {
-        focusTarget,
-        hadFocus,
-        offset,
-        successMessage: (n) => `Added ${n} caption${n === 1 ? '' : 's'}.`,
-        onApplied: () => { pasteInput.value = ''; },
-      });
+      const resolvedCues = cues ?? await read(task);
+      if (!current(task)) return;
+      if (!resolvedCues.length) {
+        toast(emptyMessage, { kind: 'error' });
+        return;
+      }
+      await commitCues(resolvedCues, task, { focusTarget, hadFocus, offset, successMessage, onApplied });
     } finally {
       finish(task);
     }
   }
 
-  async function readAndApplyFile(file, existingTask = null) {
+  function importSubtitleText(raw, { focusTarget = applyBtn } = {}) {
+    return runImportJob({
+      focusTarget,
+      cues: parseSubtitles(raw),
+      emptyMessage: "No valid captions were found. Paste Gemini's .srt output or load a .srt/.vtt file.",
+      successMessage: (n) => `Added ${n} caption${n === 1 ? '' : 's'}.`,
+      onApplied: () => { pasteInput.value = ''; },
+    });
+  }
+
+  function readAndApplyFile(file, existingTask = null) {
     if (!file || disposed) return;
-    const offset = currentPartOffset();
-    const task = existingTask || beginJob('Subtitle import cancelled because the open timeline changed.');
-    task.reading = true;
-    const hadFocus = document.activeElement === loadBtn;
-    setBusy(true);
-    try {
-      let cues;
-      try {
-        const text = await subtitleText(file);
-        if (!current(task)) return;
-        cues = parseSubtitles(text);
-      } catch {
-        cues = [];
-      }
-      if (!current(task)) return;
-      if (!cues.length) {
-        toast(`No captions were found in ${file.name}.`, { kind: 'error' });
-        return;
-      }
-      await commitCues(cues, task, {
-        focusTarget: loadBtn,
-        hadFocus,
-        offset,
-        successMessage: (n) => `Imported ${n} caption${n === 1 ? '' : 's'}.`,
-      });
-    } finally {
-      finish(task);
-    }
+    return runImportJob({
+      existingTask,
+      cancelMessage: 'Subtitle import cancelled because the open timeline changed.',
+      focusTarget: loadBtn,
+      reading: true,
+      read: async (task) => {
+        try {
+          const text = await subtitleText(file);
+          return current(task) ? parseSubtitles(text) : [];
+        } catch {
+          return [];
+        }
+      },
+      emptyMessage: `No captions were found in ${file.name}.`,
+      successMessage: (n) => `Imported ${n} caption${n === 1 ? '' : 's'}.`,
+    });
   }
 
   applyBtn.addEventListener('click', () => {
@@ -572,6 +580,10 @@ function autoPanel(ctx, opts, save) {
     el,
     sync() {
       styles.sync();
+    },
+    onHide() {
+      picker = null;
+      cancelJob();
     },
     dispose() {
       disposed = true;
@@ -897,8 +909,9 @@ function listPanel(ctx, opts) {
   function makeRow(c, i, all) {
     const label = shortTime(c.start);
     const time = h('button.cap-time', { type: 'button', 'aria-label': `Go to caption at ${label}` }, label);
-    const text = h('textarea.cap-text', { rows: 1, 'aria-label': `Caption at ${label}`, spellcheck: true, dir: isRtlText(c.text) ? 'rtl' : 'ltr' });
+    const text = h('textarea.cap-text', { rows: 1, 'aria-label': `Caption at ${label}`, spellcheck: true });
     text.value = c.text;
+    applyTextDir(text, c.text);
     const merge = h('button.icon-btn.small', { type: 'button', 'aria-label': 'Merge with next caption', 'data-tip': 'Merge with next', disabled: i === all.length - 1 }, icon('link', 14));
     const del = h('button.icon-btn.small', { type: 'button', 'aria-label': 'Delete caption', 'data-tip': 'Delete' }, icon('trash', 14));
     const goTo = () => {
@@ -908,7 +921,7 @@ function listPanel(ctx, opts) {
     time.addEventListener('click', goTo);
     text.addEventListener('focus', goTo);
     text.addEventListener('input', () => {
-      text.dir = isRtlText(text.value) ? 'rtl' : 'ltr';
+      applyTextDir(text, text.value);
       fit(text);
       edit(c.id, text.value);
     });
@@ -963,7 +976,7 @@ function listPanel(ctx, opts) {
         const r = rows.get(c.id);
         if (r && document.activeElement !== r.text && r.text.value !== c.text) {
           r.text.value = c.text;
-          r.text.dir = isRtlText(c.text) ? 'rtl' : 'ltr';
+          applyTextDir(r.text, c.text);
           fit(r.text);
         }
       }
@@ -1106,6 +1119,10 @@ function filesPanel(ctx, opts, save) {
       const mode = await askReplace(store, { signal: task.controller.signal });
       if (!mode || !current(task)) return;
       const n = applyCaptions(ctx, cues, { mode, preset: opts.preset, position: opts.position, wrap: false, label: 'Import captions', captionStyle: opts.captionStyle });
+      if (!n) {
+        toast('No valid timed captions were found.', { kind: 'error' });
+        return;
+      }
       toast(`Imported ${n} caption${n === 1 ? '' : 's'}.`, { kind: 'success' });
     } finally {
       finish(task);
@@ -1134,7 +1151,10 @@ function filesPanel(ctx, opts, save) {
     h('hr.cap-sep'),
     exportBtn,
   );
-  return { el, sync: () => styles.sync(), dispose() {
+  return { el, sync: () => styles.sync(), onHide() {
+    picker = null;
+    cancelJob();
+  }, dispose() {
     disposed = true;
     cancelJob();
   } };
@@ -1364,6 +1384,7 @@ export function captionsTab(ctx) {
   const opts = { ...DEFAULT_OPTS, ...(prefs().captionOpts || {}) };
   const save = () => setPref('captionOpts', { ...opts });
   const panels = {};
+  let activeCat = null;
   let captionJob = null, disposed = false;
   function cancelCaptionJob() {
     if (!captionJob) return;
@@ -1418,6 +1439,8 @@ export function captionsTab(ctx) {
       { id: 'files', label: 'Caption files' },
     ],
     render(cat) {
+      if (activeCat && activeCat !== cat) panels[activeCat]?.onHide?.();
+      activeCat = cat;
       const p = (panels[cat] ||= make[cat]());
       p.sync?.();
       return p.el;
