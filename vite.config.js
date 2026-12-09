@@ -17,10 +17,11 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    pool: 'vmThreads',
     include: ['tests/**/*.test.js'],
     setupFiles: ['tests/setup.js'],
     // Accessibility scans of whole panels and the audio and optical flow
     // renders take a few seconds each; leave room on busy machines.
-    testTimeout: 20_000,
+    testTimeout: 30_000,
   },
 });

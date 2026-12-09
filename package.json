@@ -13,8 +13,8 @@
     "dev": "npm run build:worker && vite",
     "dev:desktop": "node tools/dev-desktop.mjs",
     "build": "npm run build:worker && vite build",
-    "build:desktop:dir": "npm run build && electron-builder --win --x64 --dir",
-    "build:desktop:nsis": "npm run build && electron-builder --win nsis --x64 --publish never",
+    "build:desktop:dir": "node tools/check-desktop-lock.mjs && npm run build && electron-builder --win --x64 --dir",
+    "build:desktop:nsis": "node tools/check-desktop-lock.mjs && npm run build && electron-builder --win nsis --x64 --publish never",
     "build:desktop:release": "npm run build && electron-builder --win nsis --x64 --publish always",
     "fetch:ffmpeg": "node tools/fetch-ffmpeg.mjs",
     "build:worker": "vite build --config vite.worker.config.js",
@@ -23,7 +23,8 @@
     "test:watch": "vitest",
     "build:wasm": "node tools/build-wasm.mjs",
     "check:licenses": "node tools/check-licenses.mjs",
-    "prebuild": "npm run check:licenses"
+    "check:electron": "node tools/check-electron-api.mjs",
+    "prebuild": "npm run check:licenses && npm run check:electron"
   },
   "dependencies": {
     "@fontsource/anton": "5.3.0",
