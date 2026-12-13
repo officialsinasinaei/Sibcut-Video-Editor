@@ -7,7 +7,7 @@
  * The field is optional: clips without effects have no effects key, so
  * projects saved before it existed load unchanged.
  */
-import { EFFECT_PARAMS, effectDefaults, normalizeEffectParams, clampEffectParam, effectIsOff } from './effect-params.js';
+import { EFFECT_PARAMS, effectDefaults, normalizeEffectParams, clampEffectParam, effectIsOff, evalEffectParams, effectParamDefs } from './effect-params.js';
 
 export const MAX_CLIP_EFFECTS = 5;
 
@@ -48,11 +48,58 @@ function tidy(clip) {
   if (clip.effects && !clip.effects.length) delete clip.effects;
 }
 
+/** Remap fx<i>.* keyframe keys using indexMap(oldIndex) -> newIndex | -1 (drop). */
+function remapEffectKeyframes(clip, indexMap) {
+  const kf = clip?.keyframes;
+  if (!kf) return;
+  const moved = [];
+  for (const prop of Object.keys(kf)) {
+    const m = /^fx(\d+)\.(.+)$/.exec(prop);
+    if (!m) continue;
+    const next = indexMap(Number(m[1]));
+    const keys = kf[prop];
+    delete kf[prop];
+    if (next >= 0) moved.push([`fx${next}.${m[2]}`, keys]);
+  }
+  for (const [prop, keys] of moved) kf[prop] = keys;
+  if (!Object.keys(kf).length) delete clip.keyframes;
+}
+
+/** Keep matching numeric params.* keyframes when switching an effect clip's type; drop the rest. */
+export function carryEffectClipKeyframes(clip, nextEffect) {
+  const kf = clip?.keyframes;
+  if (!kf) return;
+  const defs = new Map(effectParamDefs(nextEffect).filter((d) => d.type !== 'color').map((d) => [d.key, d]));
+  for (const prop of Object.keys(kf)) {
+    if (!prop.startsWith('params.')) continue;
+    const d = defs.get(prop.slice(7));
+    if (!d) delete kf[prop];
+    else for (const k of kf[prop]) k.v = clampEffectParam(nextEffect, d.key, k.v);
+  }
+  if (!Object.keys(kf).length) delete clip.keyframes;
+}
+
+/** Drop all params.* keyframes from an effect clip (used on Reset). */
+export function resetEffectClipKeyframes(clip) {
+  const kf = clip?.keyframes;
+  if (!kf) return;
+  for (const prop of Object.keys(kf)) if (prop.startsWith('params.')) delete kf[prop];
+  if (!Object.keys(kf).length) delete clip.keyframes;
+}
+
+export function clearClipEffects(clip) {
+  if (!clip?.effects?.length) return false;
+  delete clip.effects;
+  remapEffectKeyframes(clip, () => -1);
+  return true;
+}
+
 export function removeClipEffect(clip, index) {
   const list = clip?.effects;
   if (!list || index < 0 || index >= list.length) return false;
   list.splice(index, 1);
   tidy(clip);
+  remapEffectKeyframes(clip, (i) => (i === index ? -1 : i > index ? i - 1 : i));
   return true;
 }
 
@@ -64,6 +111,12 @@ export function moveClipEffect(clip, from, to) {
   if (dest === from) return false;
   const [item] = list.splice(from, 1);
   list.splice(dest, 0, item);
+  remapEffectKeyframes(clip, (i) => {
+    if (i === from) return dest;
+    if (from < dest && i > from && i <= dest) return i - 1;
+    if (from > dest && i >= dest && i < from) return i + 1;
+    return i;
+  });
   return true;
 }
 
@@ -87,8 +140,21 @@ export function setClipEffectParam(clip, index, key, value) {
 }
 
 /** Effects that actually render: on, known and not dialed down to nothing. */
-export function activeClipEffects(clip) {
+export function activeClipEffects(clip, local = null) {
   const list = clip?.effects;
   if (!list?.length) return [];
-  return list.filter((e) => !e.off && isKnownEffect(e.id) && !effectIsOff(e.id, e.params));
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (e.off || !isKnownEffect(e.id)) continue;
+    const params = evalEffectParams(e.id, e.params, clip.keyframes, `fx${i}.`, local);
+    if (effectIsOff(e.id, params)) continue;
+    out.push(params === e.params ? e : { ...e, params });
+  }
+  return out;
+}
+
+/** Evaluate an effect-track clip's params at clip-local time. */
+export function keyedEffectParams(clip, local) {
+  return evalEffectParams(clip.effect, clip.params, clip.keyframes, 'params.', local);
 }

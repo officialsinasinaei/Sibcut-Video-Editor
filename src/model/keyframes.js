@@ -5,6 +5,8 @@
  * may retain its original easing interval in curve, without adding visible keys.
  */
 
+import { effectParamDefs, clampEffectParam } from './effect-params.js';
+
 export const KEYFRAME_PROPS = ['x', 'y', 'scale', 'rotation', 'opacity', 'volume'];
 
 /**
@@ -16,7 +18,12 @@ export function baseValue(clip, prop) {
   if (prop.startsWith('adjust.')) return clip.adjust?.[prop.slice(7)] ?? 0;
   if (prop === 'opacity' || prop === 'volume') return clip[prop];
   const field = dottedField(clip, prop);
-  if (field) return field.obj?.[field.key] ?? 0;
+  if (field) {
+    const val = field.obj?.[field.key];
+    if (val !== undefined) return val;
+    if (field.effectId) return effectParamDefs(field.effectId).find((d) => d.key === field.key)?.def ?? 0;
+    return 0;
+  }
   if (prop === 'sx' || prop === 'sy') return clip.transform?.[prop] ?? 1;
   return clip.transform?.[prop];
 }
@@ -24,6 +31,7 @@ export function baseValue(clip, prop) {
 /**
  * Object and key behind a dotted prop other than adjust.*: mask<i>.<key>
  * reads clip.masks[i], remove<i>.<key> the object removal region i,
+ * fx<i>.<key> reads clip.effects[i].params, params.<key> reads clip.params,
  * <field>.<key> reads clip[field] (relight.angle, ...).
  */
 function dottedField(clip, prop) {
@@ -35,6 +43,14 @@ function dottedField(clip, prop) {
   if (m) return { obj: clip.masks?.[Number(m[1])], key };
   const r = /^remove(\d+)$/.exec(head);
   if (r) return { obj: clip.removal?.regions?.[Number(r[1])], key };
+  const fx = /^fx(\d+)$/.exec(head);
+  if (fx) {
+    const e = clip.effects?.[Number(fx[1])];
+    return { obj: e?.params, key, effectId: e?.id, ensure: () => (e ? (e.params ||= {}) : null) };
+  }
+  if (head === 'params' && clip.type === 'effect') {
+    return { obj: clip.params, key, effectId: clip.effect, ensure: () => (clip.params ||= {}) };
+  }
   const obj = clip[head];
   return { obj: obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : null, key };
 }
@@ -43,10 +59,13 @@ export function setBaseValue(clip, prop, value) {
   if (prop.startsWith('adjust.')) {
     if (clip.adjust) clip.adjust[prop.slice(7)] = value;
   } else if (prop === 'opacity' || prop === 'volume') clip[prop] = value;
-  else if (dottedField(clip, prop)) {
+  else {
     const f = dottedField(clip, prop);
-    if (f.obj) f.obj[f.key] = value;
-  } else if (clip.transform) clip.transform[prop] = value;
+    if (f) {
+      const obj = f.obj || f.ensure?.();
+      if (obj) obj[f.key] = f.effectId ? (clampEffectParam(f.effectId, f.key, value) ?? value) : value;
+    } else if (clip.transform) clip.transform[prop] = value;
+  }
 }
 
 const BACK = 1.70158;

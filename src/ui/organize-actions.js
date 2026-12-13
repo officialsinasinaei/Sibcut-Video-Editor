@@ -41,7 +41,7 @@ export const ATTRIBUTE_GROUPS = [
   { id: 'filter', label: 'Filter', keys: ['filter'], types: ['video', 'image'] },
   { id: 'stylize', label: 'Style look', keys: ['stylize'], types: ['video', 'image'] },
   { id: 'animation', label: 'Animations', keys: ['animIn', 'animOut', 'animLoop'], types: ['video', 'image', 'text', 'sticker', 'avatar'] },
-  { id: 'effects', label: 'Clip effects', keys: ['effects'], types: ['video', 'image', 'text', 'sticker', 'avatar'] },
+  { id: 'effects', label: 'Clip effects', keys: ['effects'], kfPrefix: 'fx', types: ['video', 'image', 'text', 'sticker', 'avatar'] },
   { id: 'speed', label: 'Speed', keys: ['smoothSlow'], speed: true, types: ['video', 'audio'] },
   { id: 'audio', label: 'Volume and fades', keys: ['volume', 'fadeIn', 'fadeOut', 'muted'], kf: ['volume'], types: ['video', 'audio'] },
   { id: 'audioFx', label: 'Audio effects', keys: ['audioFx', 'keepPitch'], types: ['video', 'audio'] },

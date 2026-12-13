@@ -125,4 +125,16 @@ describe('keyframe panel view', () => {
     panel.dispose();
     panel.el.remove();
   });
+
+  it('exposes and labels effect parameters for effect clips and per-clip effect stacks', () => {
+    const fxClip = clip('effect', 0, 3, { effect: 'soft-focus', params: { strength: 60, radius: 45 } });
+    expect(animatableProps(fxClip)).toEqual(['params.strength', 'params.radius']);
+    expect(propLabel('params.strength', fxClip)).toBe('Soft focus — Diffusion');
+    expect(propLabel('params.radius', fxClip)).toBe('Soft focus — Radius');
+
+    const vClip = clip('video', 0, 4, { effects: [{ id: 'duotone', params: { strength: 100, dark: '#1b1464', light: '#ff8a5c' } }] });
+    expect(animatableProps(vClip)).toContain('fx0.strength');
+    expect(animatableProps(vClip)).not.toContain('fx0.dark');
+    expect(propLabel('fx0.strength', vClip)).toBe('1. Duotone — Amount');
+  });
 });

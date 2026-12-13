@@ -7,7 +7,7 @@
 import { h } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import { EFFECTS, EFFECT_CATEGORIES } from '../../model/catalog.js';
-import { effectParamDefs } from '../../model/effect-params.js';
+import { effectParamDefs, snapEffectParam } from '../../model/effect-params.js';
 import { MAX_CLIP_EFFECTS, setClipEffectParam } from '../../model/clip-effects.js';
 import { slider, color, propSection, createScope, note, uidFor, keepFocus } from './common.js';
 import '../../styles/effects.css';
@@ -37,13 +37,23 @@ export function scopedView(view) {
  *  getParams(clip) -> params object (or null when the effect is gone)
  *  setParam(clip, key, value) -> false when it could not be applied
  */
-export function effectParamFields(view, { id, getParams, setParam, keyPrefix, title = effectLabel(id) }) {
+export function effectParamFields(view, { id, getParams, setParam, keyPrefix, kfPrefix, title = effectLabel(id) }) {
   return effectParamDefs(id).map((d) => {
     const label = `${title}: ${d.label.toLowerCase()}`;
     const value = (c) => getParams(c)?.[d.key] ?? d.def;
     const set = (v, final) => view.edit(label, (c) => setParam(c, d.key, v), { key: `${keyPrefix}-${d.key}`, final });
     if (d.type === 'color') return color(view, { label: d.label, get: value, set }).el;
-    return slider(view, { label: d.label, min: d.min, max: d.max, step: d.step || 1, unit: d.unit || '', get: (c) => Number(value(c)), set }).el;
+    const prop = kfPrefix + d.key;
+    return slider(view, {
+      label: d.label,
+      min: d.min,
+      max: d.max,
+      step: d.step || 1,
+      unit: d.unit || '',
+      prop,
+      get: () => snapEffectParam(d, view.valueOf(prop)),
+      set: (v, final) => view.animate(prop, v, { label, final, key: `${keyPrefix}-${d.key}` }),
+    }).el;
   });
 }
 
@@ -96,6 +106,7 @@ export function clipEffectsTab(view) {
       id: e.id,
       title: name,
       keyPrefix: `cfx-${i}`,
+      kfPrefix: `fx${i}.`,
       getParams: (c) => (c.effects?.[i]?.id === e.id ? c.effects[i].params : null),
       setParam: (c, key, v) => (c.effects?.[i]?.id === e.id ? setClipEffectParam(c, i, key, v) : false),
     });

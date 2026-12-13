@@ -2,6 +2,7 @@
 import { h } from '../../lib/dom.js';
 import { EFFECTS, EFFECT_CATEGORIES } from '../../model/catalog.js';
 import { carryEffectParams, clampEffectParam, effectDefaults } from '../../model/effect-params.js';
+import { carryEffectClipKeyframes, resetEffectClipKeyframes } from '../../model/clip-effects.js';
 import { propSection } from './common.js';
 import { groupedSelect } from './filter-clip.js';
 import { scopedView, effectParamFields } from './clip-effects.js';
@@ -18,6 +19,7 @@ export function effectTab(view) {
       // Keep a custom name; follow the effect when the name is the old label.
       if (!c.name || c.name === effectLabel(c.effect)) c.name = effectLabel(v);
       c.params = carryEffectParams(v, c.params);
+      carryEffectClipKeyframes(c, v);
       c.effect = v;
     }),
   });
@@ -35,6 +37,7 @@ export function effectTab(view) {
     params.replaceChildren(...effectParamFields(scoped.view, {
       id: c.effect,
       keyPrefix: 'fx',
+      kfPrefix: 'params.',
       getParams: (x) => x.params,
       setParam: (x, key, v) => {
         const val = clampEffectParam(x.effect, key, v);
@@ -49,6 +52,7 @@ export function effectTab(view) {
   return h('div', propSection('Effect', [pick.el, params], {
     onReset: () => view.edit('Reset effect', (c) => {
       c.params = effectDefaults(c.effect);
+      resetEffectClipKeyframes(c);
     }),
   }));
 }

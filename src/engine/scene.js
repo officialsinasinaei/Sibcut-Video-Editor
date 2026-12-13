@@ -21,7 +21,7 @@ import { evaluateMasks } from '../model/masks.js';
 import { pictureSizeFor } from '../model/picture-size.js';
 import { layerExtras, enhanceAt } from '../model/clip-extras.js';
 import { removalAt } from '../model/removal.js';
-import { activeClipEffects } from '../model/clip-effects.js';
+import { activeClipEffects, keyedEffectParams } from '../model/clip-effects.js';
 import { smoothSlowAt } from '../model/slow-motion.js';
 import { styleEffect } from '../model/stylize.js';
 import { avatarPose } from './avatar-motion.js';
@@ -231,7 +231,7 @@ export function clipLayer(project, clip, t, trackIndex) {
   // The clip's own effect stack (rendered on this clip only, see engine/fx-render.js),
   // after its style look (model/stylize.js).
   const look = layer.kind === 'media' ? styleEffect(clip.stylize) : null;
-  const fx = look ? [look, ...activeClipEffects(clip)] : activeClipEffects(clip);
+  const fx = look ? [look, ...activeClipEffects(clip, local)] : activeClipEffects(clip, local);
   if (fx.length) {
     layer.effects = fx;
     const timing = contentTime(clip, local, 'effects');
@@ -398,7 +398,7 @@ export function evaluate(project, t, { includeHidden = false } = {}) {
     }
     if (track.kind === 'effect') {
       const timing = contentTime(clip, t - clip.start, 'trackEffect');
-      layers.push({ kind: 'effect', clip, effect: clip.effect, params: clip.params, local: timing.local, duration: timing.duration, trackIndex: ti });
+      layers.push({ kind: 'effect', clip, effect: clip.effect, params: keyedEffectParams(clip, t - clip.start), local: timing.local, duration: timing.duration, trackIndex: ti });
     } else if (track.kind === 'filter') {
       layers.push({ kind: 'filter', clip, filter: clip.filter, intensity: clip.intensity, trackIndex: ti });
     } else if (track.kind === 'adjust') {

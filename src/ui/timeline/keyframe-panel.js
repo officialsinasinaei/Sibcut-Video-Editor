@@ -8,6 +8,8 @@ import { h, announce, clamp } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import { US, timecode, snapToFrame } from '../../lib/time.js';
 import { valueAt, baseValue, setKey, keyIndexAt, keepLastKeyValue } from '../../model/keyframes.js';
+import { EFFECTS } from '../../model/catalog.js';
+import { effectParamDefs } from '../../model/effect-params.js';
 import * as T from '../../model/timeline.js';
 import { showMenu } from '../menu.js';
 import { EASE_LABELS, easeLabel } from '../organize-actions.js';
@@ -18,12 +20,27 @@ const NAMES = {
   'style.colorR': 'Text color (red)', 'style.colorG': 'Text color (green)', 'style.colorB': 'Text color (blue)',
 };
 
+const effectName = (id) => EFFECTS.find((e) => e.id === id)?.label || 'Effect';
+
 /** Readable name for a keyframe property id. */
-export function propLabel(prop) {
+export function propLabel(prop, clip = null) {
   if (NAMES[prop]) return NAMES[prop];
   const [group, key] = prop.includes('.') ? prop.split('.') : [null, prop];
   const words = (s) => s.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^\w/, (c) => c.toUpperCase());
   if (group === 'adjust') return words(key);
+  if (group === 'params' && clip?.type === 'effect') {
+    const def = effectParamDefs(clip.effect).find((d) => d.key === key);
+    return `${effectName(clip.effect)} — ${def ? def.label : words(key)}`;
+  }
+  if (group && /^fx\d+$/.test(group)) {
+    const idx = Number(group.slice(2));
+    const fx = clip?.effects?.[idx];
+    if (fx) {
+      const def = effectParamDefs(fx.id).find((d) => d.key === key);
+      return `${idx + 1}. ${effectName(fx.id)} — ${def ? def.label : words(key)}`;
+    }
+    return `Effect ${idx + 1} — ${words(key)}`;
+  }
   if (group && /^mask\d+$/.test(group)) return `Mask ${Number(group.slice(4)) + 1} ${words(key).toLowerCase()}`;
   if (group && /^remove\d+$/.test(group)) return `Removal region ${Number(group.slice(6)) + 1} ${key === 'x' || key === 'y' ? `position ${key.toUpperCase()}` : words(key).toLowerCase()}`;
   return group ? `${words(group)} ${words(key).toLowerCase()}` : words(key);
@@ -32,10 +49,18 @@ export function propLabel(prop) {
 /** Properties a clip can animate from this panel (beyond those already keyed). */
 export function animatableProps(clip) {
   if (clip.type === 'audio') return ['volume'];
+  if (clip.type === 'effect') {
+    return effectParamDefs(clip.effect).filter((d) => d.type !== 'color').map((d) => `params.${d.key}`);
+  }
   const out = [];
   if (clip.transform) out.push('x', 'y', 'scale', 'rotation', 'opacity');
   if (clip.type === 'video') out.push('volume');
   if (clip.adjust) out.push(...Object.keys(clip.adjust).map((k) => `adjust.${k}`));
+  if (clip.effects?.length) {
+    clip.effects.forEach((e, i) => {
+      for (const d of effectParamDefs(e.id)) if (d.type !== 'color') out.push(`fx${i}.${d.key}`);
+    });
+  }
   return out;
 }
 
@@ -110,7 +135,7 @@ export function createKeyframePanel(ctx, timeline) {
     const c = store.selected?.clip;
     if (!c) return;
     const have = new Set([...Object.keys(c.keyframes || {}), ...extra]);
-    const items = animatableProps(c).filter((p) => !have.has(p)).map((p) => ({ label: propLabel(p), onSelect: () => addKeyAtPlayhead(c.id, p) }));
+    const items = animatableProps(c).filter((p) => !have.has(p)).map((p) => ({ label: propLabel(p, c), onSelect: () => addKeyAtPlayhead(c.id, p) }));
     showMenu(addBtn, items.length ? items : [{ label: 'Every property already has a lane', disabled: true }], { label: 'Add property' });
   });
 
@@ -207,14 +232,15 @@ export function createKeyframePanel(ctx, timeline) {
     body.replaceChildren(...props.map((prop) => {
       const keys = c.keyframes[prop] || [];
       const atKey = keyIndexAt(c.keyframes, prop, local, tol()) >= 0;
-      const kfBtn = h(`button.icon-btn.small.kf-toggle${atKey ? '.on' : ''}`, { type: 'button', 'aria-pressed': String(atKey), 'aria-label': `${atKey ? 'Remove' : 'Add'} ${propLabel(prop)} keyframe at the playhead`, 'data-tip': atKey ? 'Remove keyframe' : 'Add keyframe' }, icon('keyframe', 12));
+      const name = propLabel(prop, c);
+      const kfBtn = h(`button.icon-btn.small.kf-toggle${atKey ? '.on' : ''}`, { type: 'button', 'aria-pressed': String(atKey), 'aria-label': `${atKey ? 'Remove' : 'Add'} ${name} keyframe at the playhead`, 'data-tip': atKey ? 'Remove keyframe' : 'Add keyframe' }, icon('keyframe', 12));
       kfBtn.addEventListener('click', () => {
         if (atKey) actions.editClip(c.id, 'Remove keyframe', (cc) => deleteKey(cc, prop, local, tol()));
         else addKeyAtPlayhead(c.id, prop);
       });
       kfBtn.dataset.nav = 'toggle';
-      const prev = h('button.icon-btn.small', { type: 'button', 'aria-label': `Previous ${propLabel(prop)} keyframe`, 'data-nav': 'prev' }, icon('chevronLeft', 12));
-      const next = h('button.icon-btn.small', { type: 'button', 'aria-label': `Next ${propLabel(prop)} keyframe`, 'data-nav': 'next' }, icon('chevronRight', 12));
+      const prev = h('button.icon-btn.small', { type: 'button', 'aria-label': `Previous ${name} keyframe`, 'data-nav': 'prev' }, icon('chevronLeft', 12));
+      const next = h('button.icon-btn.small', { type: 'button', 'aria-label': `Next ${name} keyframe`, 'data-nav': 'next' }, icon('chevronRight', 12));
       prev.addEventListener('click', () => {
         const k = [...keys].reverse().find((x) => x.t < local - tol());
         if (k) store.seek(c.start + k.t);
@@ -223,7 +249,7 @@ export function createKeyframePanel(ctx, timeline) {
         const k = keys.find((x) => x.t > local + tol());
         if (k) store.seek(c.start + k.t);
       });
-      const label = h('div.kf-label', { style: { width: `${g.headerW}px` } }, h('span.kf-name', { title: propLabel(prop) }, propLabel(prop)), h('span.kf-nav', prev, kfBtn, next));
+      const label = h('div.kf-label', { style: { width: `${g.headerW}px` } }, h('span.kf-name', { title: name }, name), h('span.kf-nav', prev, kfBtn, next));
       const cv = h('canvas.kf-curve', { 'aria-hidden': 'true' });
       const lane = h('div.kf-lane', { 'data-prop': prop },
         h('div.kf-span', { style: { left: `${x0}px`, width: `${Math.max(2, wpx)}px` } }),
@@ -234,7 +260,7 @@ export function createKeyframePanel(ctx, timeline) {
             type: 'button',
             'data-t': String(k.t),
             'data-ease': k.ease || 'linear',
-            'aria-label': `${propLabel(prop)} keyframe at ${timecode(c.start + k.t, store.fps)}, ${easeLabel(k.ease || 'linear')}`,
+            'aria-label': `${name} keyframe at ${timecode(c.start + k.t, store.fps)}, ${easeLabel(k.ease || 'linear')}`,
             style: { left: `${x0 + (k.t / US) * g.pps}px` },
           });
         }),

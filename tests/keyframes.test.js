@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { valueAt, ease, EASINGS, setKey, removeKey, keyIndexAt, keyTimes, splitKeyframes, shiftKeyframes, scaleKeyframes, cubicEase, cubicName, parseCubic, isEase } from '../src/model/keyframes.js';
+import { valueAt, ease, EASINGS, setKey, removeKey, keyIndexAt, keyTimes, splitKeyframes, shiftKeyframes, scaleKeyframes, cubicEase, cubicName, parseCubic, isEase, baseValue, setBaseValue } from '../src/model/keyframes.js';
 
 const k = (t, v, e = 'linear') => ({ t, v, ease: e });
 
@@ -178,5 +178,20 @@ describe('springy and custom easings', () => {
     expect(isEase('cubic(0,0,1,1)')).toBe(true);
     expect(isEase('wobble')).toBe(false);
     expect(ease('wobble', 0.3)).toBeCloseTo(0.3);
+  });
+});
+
+describe('effect parameter keyframes', () => {
+  it('reads and writes baseValue for effect clips and per-clip effect stacks with default fallbacks', () => {
+    const fxClip = { id: 'e1', type: 'effect', effect: 'soft-focus', params: { strength: 80 } };
+    expect(baseValue(fxClip, 'params.strength')).toBe(80);
+    expect(baseValue(fxClip, 'params.radius')).toBe(45); // soft-focus default radius
+    setBaseValue(fxClip, 'params.radius', 70);
+    expect(fxClip.params.radius).toBe(70);
+
+    const videoClip = { id: 'v1', type: 'video', effects: [{ id: 'blur', params: {} }] };
+    expect(baseValue(videoClip, 'fx0.strength')).toBe(50); // blur default strength
+    setBaseValue(videoClip, 'fx0.strength', 25);
+    expect(videoClip.effects[0].params.strength).toBe(25);
   });
 });

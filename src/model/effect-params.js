@@ -14,6 +14,7 @@
  */
 
 import { BODY_EFFECT_PARAMS } from './body-effects.js';
+import { valueAt } from './keyframes.js';
 
 const pct = (key, label, def, extra = {}) => ({ key, label, min: 0, max: 100, step: 1, unit: '%', def, ...extra });
 const strength = (def = 50, label = 'Strength', extra = {}) => pct('strength', label, def, { zeroOff: true, ...extra });
@@ -172,6 +173,32 @@ export function effectIsOff(id, params) {
     if (d.zeroOff && Number(params?.[d.key] ?? d.def) <= 0) return true;
   }
   return false;
+}
+
+/** Snap and clamp a numeric parameter value to its definition's step and range. */
+export function snapEffectParam(d, v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return d.def;
+  const snapped = d.step && d.step > 1 ? d.min + Math.round((n - d.min) / d.step) * d.step : n;
+  return Math.min(d.max, Math.max(d.min, snapped));
+}
+
+/**
+ * Evaluate an effect's params at clip-local time `local`, interpolating any
+ * keyframed numeric params under `keyframes[prefix + key]` and snapping
+ * stepped params to their step. Returns `params` unchanged when nothing is keyed.
+ */
+export function evalEffectParams(id, params, keyframes, prefix, local) {
+  if (!keyframes || local == null) return params;
+  let out = null;
+  for (const d of effectParamDefs(id)) {
+    if (d.type === 'color') continue;
+    const prop = prefix + d.key;
+    if (!keyframes[prop]?.length) continue;
+    out ||= { ...effectDefaults(id), ...(params || {}) };
+    out[d.key] = snapEffectParam(d, valueAt(keyframes, prop, local, out[d.key] ?? d.def));
+  }
+  return out || params;
 }
 
 function hexToRgb(hex) {

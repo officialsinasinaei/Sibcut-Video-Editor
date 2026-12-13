@@ -247,9 +247,11 @@ describe('editing keeps clip effects', () => {
   it('copies clip effects as an attribute group', () => {
     const a = makeClip('video', { assetId: 'vid' });
     addClipEffect(a, 'snow');
+    a.keyframes = { 'fx0.strength': [{ t: 0, v: 30, ease: 'linear' }] };
     const b = makeClip('text');
     applyAttributes(b, captureAttributes(a), ['effects'], a.duration);
     expect(b.effects).toEqual(a.effects);
+    expect(b.keyframes?.['fx0.strength']).toEqual(a.keyframes['fx0.strength']);
   });
 });
 
@@ -283,6 +285,27 @@ describe('scene', () => {
     const tr = evaluate(p, s(4)).find((l) => l.kind === 'transition');
     expect(tr.to.effects[0].id).toBe('bloom');
     expect(tr.from.effects).toBeUndefined();
+  });
+
+  it('evaluates keyframed effect parameters for clip effects and effect track clips', () => {
+    const p = fixture();
+    const [v] = onMain(p, clip('video', 0, 4));
+    addClipEffect(v, 'blur', { strength: 50 });
+    addClipEffect(v, 'mirror', { strength: 0 });
+    v.keyframes = {
+      'fx0.strength': [{ t: 0, v: 0, ease: 'linear' }, { t: s(2), v: 100, ease: 'linear' }],
+      'fx1.strength': [{ t: 0, v: 0, ease: 'linear' }, { t: s(2), v: 100, ease: 'linear' }],
+    };
+    // At t=0, blur is at 0 (zeroOff -> skipped) and mirror snaps to 0
+    expect(evaluate(p, 0)[0].effects).toEqual([{ id: 'mirror', params: { strength: 0 } }]);
+    // At t=1s, blur is 50 and mirror snaps to 100 (0.5 * 100 = 50 -> rounds to 100 at >50, let's check t=1.2s)
+    expect(evaluate(p, s(1))[0].effects[0]).toEqual({ id: 'blur', params: { strength: 50 } });
+    expect(evaluate(p, s(1.2))[0].effects[1]).toEqual({ id: 'mirror', params: { strength: 100 } });
+
+    const fx = clip('effect', 0, 3, { effect: 'blur', params: { strength: 10 } });
+    fx.keyframes = { 'params.strength': [{ t: 0, v: 20, ease: 'linear' }, { t: s(2), v: 80, ease: 'linear' }] };
+    addClip(p, fx);
+    expect(evaluate(p, s(1)).find((l) => l.kind === 'effect').params.strength).toBe(50);
   });
 });
 
@@ -414,5 +437,63 @@ describe('clip effects in the editor', () => {
     expect(live(env.fx.id).params).toEqual({ strength: 70, threshold: 55 });
     expect(field('Threshold')).toBeTruthy();
     expect(field('Amount')).toBeFalsy();
+  });
+
+  it('moves, removes, and clears fx<i> keyframes with the per-clip effect stack', () => {
+    const v = clip('video', 0, 5);
+    addClipEffect(v, 'blur');
+    addClipEffect(v, 'vignette');
+    addClipEffect(v, 'sharpen');
+    v.keyframes = {
+      'fx0.strength': [{ t: 0, v: 10, ease: 'linear' }],
+      'fx1.strength': [{ t: 0, v: 20, ease: 'linear' }],
+      'fx2.strength': [{ t: 0, v: 30, ease: 'linear' }],
+      opacity: [{ t: 0, v: 1, ease: 'linear' }],
+    };
+    expect(moveClipEffect(v, 0, 2)).toBe(true);
+    expect(v.keyframes['fx0.strength'][0].v).toBe(20);
+    expect(v.keyframes['fx1.strength'][0].v).toBe(30);
+    expect(v.keyframes['fx2.strength'][0].v).toBe(10);
+
+    expect(removeClipEffect(v, 1)).toBe(true);
+    expect(v.keyframes['fx0.strength'][0].v).toBe(20);
+    expect(v.keyframes['fx1.strength'][0].v).toBe(10);
+    expect('fx2.strength' in v.keyframes).toBe(false);
+    expect(v.keyframes.opacity[0].v).toBe(1);
+  });
+
+  it('adds keyframe buttons to numeric effect sliders, keeps matching keys on effect switch, and clears on reset', () => {
+    env.store.select(env.fx.id);
+    env.store.seek(0);
+    const amount = field('Amount');
+    const kfBtn = amount.querySelector('.kf-btn');
+    expect(kfBtn).toBeTruthy();
+    kfBtn.click();
+    expect(live(env.fx.id).keyframes['params.strength']).toHaveLength(1);
+
+    // Move playhead and adjust slider to add a second keyframe
+    env.store.seek(s(1));
+    drag(amount.querySelector('input[type=range]'), [80]);
+    expect(live(env.fx.id).keyframes['params.strength']).toHaveLength(2);
+
+    // Switch effect from blur -> bloom: strength is shared so keyframe stays
+    const sel = field('Effect').querySelector('select');
+    sel.value = 'bloom';
+    sel.dispatchEvent(new Event('change'));
+    expect(live(env.fx.id).keyframes['params.strength']).toHaveLength(2);
+
+    // Reset clears effect keyframes
+    env.el.querySelector('[aria-label="Reset effect"], [title="Reset"], .insp-reset, button[data-tip="Reset"]')?.click();
+    expect(live(env.fx.id).keyframes?.['params.strength']).toBeUndefined();
+
+    // Per-clip effect stack: numeric sliders get keyframe buttons, color pickers do not
+    env.store.select(env.v.id);
+    env.ctx.actions.addClipEffect(env.v.id, 'duotone');
+    env.ctx.inspector.showTab('clipfx');
+    const duotoneAmt = field('Amount');
+    expect(duotoneAmt.querySelector('.kf-btn')).toBeTruthy();
+    duotoneAmt.querySelector('.kf-btn').click();
+    expect(live(env.v.id).keyframes['fx0.strength']).toHaveLength(1);
+    expect(field('Shadows').querySelector('.kf-btn')).toBeFalsy();
   });
 });
