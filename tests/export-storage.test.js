@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WritableStream as NodeWritableStream } from 'node:stream/web';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,9 +7,16 @@ import { createRequire } from 'node:module';
 import { exportProject } from '../src/engine/exporter.js';
 import { fixture, clip, onMain } from './helpers.js';
 
+if (typeof globalThis.WritableStream !== 'function') {
+  globalThis.WritableStream = NodeWritableStream;
+}
+
 const require = createRequire(import.meta.url);
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  if (typeof window !== 'undefined') delete window.sibcutDesktop;
+});
 
 function temporaryStorage({ writeError } = {}) {
   const chunks = [];
@@ -244,7 +252,7 @@ describe('Desktop StreamTarget in exporter.js', () => {
       close: vi.fn((streamId) => handlers.close(null, { streamId })),
       abort: vi.fn((streamId) => handlers.abort(null, { streamId })),
     };
-    vi.stubGlobal('window', { sibcutDesktop: { isDesktop: true, exportStream } });
+    window.sibcutDesktop = { isDesktop: true, exportStream };
     return exportStream;
   }
 
