@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { US } from '../src/lib/time.js';
 import {
   outputSize, videoBitrate, frameCount, frameTime, estimateSize, reconcile, audioCodecFor, safeFileName, formatBytes,
-  describeError, CONTAINERS, DEFAULT_SETTINGS, encoderDelay,
+  describeError, CONTAINERS, DEFAULT_SETTINGS, encoderDelay, QUALITY_MODES, SPEED_PRESETS, BIT_DEPTHS, VIDEO_CODECS,
 } from '../src/engine/exporter.js';
 
 describe('output size', () => {
@@ -230,5 +230,55 @@ describe('audio export failures', () => {
     const library = { mediaBlob: vi.fn().mockRejectedValue(error) };
     await expect(exportProject(p, library, { audioFormat: 'wav' }, { kind: 'audio' })).rejects.toThrow('Audio file is offline');
     expect(library.mediaBlob).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('pro formats, quality modes, and bit depth reconciliation', () => {
+  it('exposes QUALITY_MODES, SPEED_PRESETS, BIT_DEPTHS, MKV container, and ProRes codecs', () => {
+    expect(QUALITY_MODES.map((m) => m.value)).toEqual(['crf', 'bitrate', 'lossless']);
+    expect(SPEED_PRESETS.map((p) => p.value)).toEqual(['fastest', 'balanced', 'max']);
+    expect(BIT_DEPTHS.map((b) => b.value)).toEqual([8, 10]);
+
+    expect(VIDEO_CODECS.map((c) => c.value)).toEqual(['avc', 'hevc', 'vp9', 'av1', 'prores', 'prores_hq']);
+    expect(CONTAINERS.mkv).toMatchObject({
+      ext: 'mkv',
+      mime: 'video/x-matroska',
+      video: ['avc', 'hevc', 'vp9', 'av1'],
+    });
+    expect(CONTAINERS.mov.video).toEqual(['avc', 'hevc', 'prores', 'prores_hq']);
+  });
+
+  it('reconciles ProRes codecs to MOV and 10-bit', () => {
+    const caps = {
+      video: ['avc', 'hevc', 'vp9', 'av1', 'prores', 'prores_hq'],
+      tenBitCodecs: ['hevc', 'prores', 'prores_hq'],
+    };
+    expect(reconcile({ ...DEFAULT_SETTINGS, codec: 'prores', format: 'mp4', bitDepth: 8 }, caps, 'codec')).toMatchObject({
+      codec: 'prores',
+      format: 'mov',
+      bitDepth: 10,
+    });
+    expect(reconcile({ ...DEFAULT_SETTINGS, codec: 'prores_hq', format: 'mkv', bitDepth: 8 }, caps, 'codec')).toMatchObject({
+      codec: 'prores_hq',
+      format: 'mov',
+      bitDepth: 10,
+    });
+  });
+
+  it('keeps MKV with compatible codecs and falls back bitDepth to 8 when 10-bit is unsupported', () => {
+    const caps = {
+      video: ['avc', 'hevc', 'vp9', 'av1'],
+      tenBitCodecs: ['hevc', 'av1'],
+    };
+    expect(reconcile({ ...DEFAULT_SETTINGS, codec: 'hevc', format: 'mkv', bitDepth: 10 }, caps, 'format')).toMatchObject({
+      codec: 'hevc',
+      format: 'mkv',
+      bitDepth: 10,
+    });
+    expect(reconcile({ ...DEFAULT_SETTINGS, codec: 'avc', format: 'mkv', bitDepth: 10 }, caps, 'codec')).toMatchObject({
+      codec: 'avc',
+      format: 'mkv',
+      bitDepth: 8,
+    });
   });
 });

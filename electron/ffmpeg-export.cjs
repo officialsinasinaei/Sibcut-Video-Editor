@@ -1,5 +1,5 @@
 const fs = require('node:fs');
-const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 
@@ -21,6 +21,7 @@ const SOFTWARE_VIDEO_ENCODERS = [
   'libvpx-vp9',
   'libsvtav1',
   'libaom-av1',
+  'prores_ks',
 ];
 
 const CODEC_PREFERENCES = {
@@ -28,6 +29,8 @@ const CODEC_PREFERENCES = {
   hevc: ['hevc_nvenc', 'hevc_amf', 'hevc_qsv', 'libx265'],
   vp9: ['vp9_qsv', 'libvpx-vp9'],
   av1: ['av1_nvenc', 'av1_amf', 'av1_qsv', 'libsvtav1', 'libaom-av1'],
+  prores: ['prores_ks'],
+  prores_hq: ['prores_ks'],
 };
 
 const AUDIO_FORMAT_FILTERS = {
@@ -41,6 +44,8 @@ const VIDEO_FORMAT_FILTERS = {
   mp4: { name: 'MP4 Video', extensions: ['mp4'] },
   mov: { name: 'QuickTime Movie', extensions: ['mov'] },
   webm: { name: 'WebM Video', extensions: ['webm'] },
+  mkv: { name: 'Matroska Video', extensions: ['mkv'] },
+  gif: { name: 'Animated GIF', extensions: ['gif'] },
 };
 
 function isHardwareEncoder(encoder) {
@@ -60,12 +65,152 @@ function resolveFfmpegPath({ isPackaged = false, resourcesPath = process.resourc
   return 'ffmpeg';
 }
 
-function selectVideoEncoder(codec, availableEncoders) {
+function selectVideoEncoder(codec, availableEncoders, { bitDepth = 8, tenBitEncoders = null, encoderBackend = 'auto' } = {}) {
   const prefs = CODEC_PREFERENCES[codec] || CODEC_PREFERENCES.avc;
   const set = availableEncoders ? new Set(availableEncoders) : null;
-  const chosen = set ? prefs.find((enc) => set.has(enc)) : prefs[prefs.length - 1];
-  const encoder = chosen || prefs[prefs.length - 1];
+  let candidates = set ? prefs.filter((enc) => set.has(enc)) : [...prefs];
+  if (encoderBackend === 'ffmpeg_hw') {
+    candidates = candidates.filter(isHardwareEncoder);
+    if (!candidates.length) {
+      throw new Error(`No hardware encoder available for ${codec}`);
+    }
+  } else if (encoderBackend === 'ffmpeg_sw') {
+    candidates = candidates.filter((enc) => !isHardwareEncoder(enc));
+    if (!candidates.length) {
+      throw new Error(`No software encoder available for ${codec}`);
+    }
+  }
+  if (Number(bitDepth) === 10 && Array.isArray(tenBitEncoders)) {
+    const tenBitSet = new Set(tenBitEncoders);
+    const tenBitMatch = candidates.find((enc) => tenBitSet.has(enc));
+    if (tenBitMatch) {
+      return { encoder: tenBitMatch, hardware: isHardwareEncoder(tenBitMatch) };
+    }
+  }
+  const encoder = candidates[0] || prefs[prefs.length - 1];
   return { encoder, hardware: isHardwareEncoder(encoder) };
+}
+
+const ENCODER_FAMILY_ARGS = {
+  x264_x265: {
+    lossless: () => ['-crf', '0'],
+    crf: (q) => ['-crf', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-preset', 'veryfast'],
+      balanced: ['-preset', 'medium'],
+      max: ['-preset', 'slow'],
+    },
+  },
+  svtav1: {
+    lossless: () => ['-crf', '0'],
+    crf: (q) => ['-crf', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-preset', '10'],
+      balanced: ['-preset', '6'],
+      max: ['-preset', '4'],
+    },
+  },
+  aom: {
+    lossless: () => ['-crf', '0'],
+    crf: (q) => ['-crf', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-cpu-used', '8'],
+      balanced: ['-cpu-used', '4'],
+      max: ['-cpu-used', '2'],
+    },
+  },
+  vp9: {
+    lossless: () => ['-lossless', '1', '-crf', '0', '-b:v', '0'],
+    crf: (q) => ['-crf', String(q), '-b:v', '0'],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-deadline', 'realtime', '-cpu-used', '4', '-row-mt', '1'],
+      balanced: ['-deadline', 'good', '-cpu-used', '2', '-row-mt', '1'],
+      max: ['-deadline', 'good', '-cpu-used', '0', '-row-mt', '1'],
+    },
+  },
+  nvenc: {
+    lossless: () => ['-rc', 'constqp', '-qp', '0'],
+    crf: (q) => ['-rc', 'vbr', '-cq', String(q), '-b:v', '0'],
+    bitrate: (b) => ['-b:v', String(Math.round(b)), '-rc', 'vbr'],
+    preset: {
+      fastest: ['-preset', 'p1'],
+      balanced: ['-preset', 'p4'],
+      max: ['-preset', 'p7'],
+    },
+  },
+  qsv: {
+    lossless: () => ['-qp', '0'],
+    crf: (q) => ['-global_quality', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-preset', 'veryfast'],
+      balanced: ['-preset', 'medium'],
+      max: ['-preset', 'veryslow'],
+    },
+  },
+  amf: {
+    lossless: () => ['-rc', 'cqp', '-qp_i', '0', '-qp_p', '0'],
+    crf: (q) => ['-rc', 'cqp', '-qp_i', String(q), '-qp_p', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: {
+      fastest: ['-quality', 'speed'],
+      balanced: ['-quality', 'balanced'],
+      max: ['-quality', 'quality'],
+    },
+  },
+  default: {
+    lossless: () => ['-crf', '0'],
+    crf: (q) => ['-crf', String(q)],
+    bitrate: (b) => ['-b:v', String(Math.round(b))],
+    preset: null,
+  },
+};
+
+function resolveEncoderFamily(encoder) {
+  if (encoder === 'libx264' || encoder === 'libx265') return 'x264_x265';
+  if (encoder === 'libsvtav1') return 'svtav1';
+  if (encoder === 'libaom-av1') return 'aom';
+  if (encoder === 'libvpx-vp9') return 'vp9';
+  if (/_nvenc$/i.test(encoder)) return 'nvenc';
+  if (/_qsv$/i.test(encoder)) return 'qsv';
+  if (/_amf$/i.test(encoder)) return 'amf';
+  return 'default';
+}
+
+function resolveOutputPixelFormat(codec, encoder, bitDepth) {
+  if (codec === 'prores' || codec === 'prores_hq' || encoder === 'prores_ks') {
+    return 'yuv422p10le';
+  }
+  if (Number(bitDepth) === 10) {
+    return isHardwareEncoder(encoder) ? 'p010le' : 'yuv420p10le';
+  }
+  return 'yuv420p';
+}
+
+function appendEncoderRateAndPresetArgs(args, { encoder, codec, bitrate, qualityMode, crf, speedPreset }) {
+  if (codec === 'prores' || codec === 'prores_hq' || encoder === 'prores_ks') {
+    args.push('-profile:v', codec === 'prores_hq' ? '3' : '2');
+    return;
+  }
+
+  const family = ENCODER_FAMILY_ARGS[resolveEncoderFamily(encoder)] || ENCODER_FAMILY_ARGS.default;
+  const presetKey = ['fastest', 'balanced', 'max'].includes(speedPreset) ? speedPreset : 'balanced';
+  const q = Number.isFinite(Number(crf)) ? Math.round(Number(crf)) : 20;
+
+  if (qualityMode === 'lossless') {
+    args.push(...family.lossless());
+  } else if (qualityMode === 'crf') {
+    args.push(...family.crf(q));
+  } else {
+    args.push(...family.bitrate(bitrate));
+  }
+
+  const presetArgs = family.preset?.[presetKey];
+  if (presetArgs) args.push(...presetArgs);
 }
 
 function buildFfmpegArgs(options) {
@@ -78,6 +223,11 @@ function buildFfmpegArgs(options) {
     codec = 'avc',
     format = 'mp4',
     bitrate = 10_000_000,
+    qualityMode = 'bitrate',
+    crf = 20,
+    speedPreset = 'balanced',
+    bitDepth = 8,
+    encoderBackend = 'auto',
     pixelFormat = 'rgba',
     flipY = true,
     hasAudio = false,
@@ -86,11 +236,35 @@ function buildFfmpegArgs(options) {
     sampleRate = 48000,
     channels = 2,
     availableEncoders = null,
+    tenBitEncoders = null,
     encoder: forcedEncoder = null,
+    loop = 0,
     title = '',
   } = options || {};
 
   if (!outputPath) throw new Error('outputPath is required');
+
+  if (kind === 'gif') {
+    const gifFps = Math.max(1, Number(fps) || 12);
+    const loopVal = loop === false || loop === null || Number(loop) < 0
+      ? -1
+      : (Number.isFinite(Number(loop)) && Number(loop) > 0 ? Math.round(Number(loop)) : 0);
+    const vf = `${flipY ? 'vflip,' : ''}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle`;
+    return [
+      '-y',
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-f', 'rawvideo',
+      '-pix_fmt', pixelFormat,
+      '-s', `${width}x${height}`,
+      '-r', String(gifFps),
+      '-i', 'pipe:0',
+      '-vf', vf,
+      '-loop', String(loopVal),
+      '-an',
+      outputPath,
+    ];
+  }
 
   if (kind === 'audio') {
     const args = [
@@ -120,7 +294,7 @@ function buildFfmpegArgs(options) {
 
   const selected = forcedEncoder
     ? { encoder: forcedEncoder, hardware: isHardwareEncoder(forcedEncoder) }
-    : selectVideoEncoder(codec, availableEncoders);
+    : selectVideoEncoder(codec, availableEncoders, { bitDepth, tenBitEncoders, encoderBackend });
 
   const args = [
     '-y',
@@ -134,35 +308,43 @@ function buildFfmpegArgs(options) {
   ];
 
   if (hasAudio && audioInput) {
-    args.push(
-      '-f', 's16le',
-      '-ar', String(sampleRate),
-      '-ac', String(channels),
-      '-i', audioInput,
-    );
+    args.push('-i', audioInput);
   }
 
+  const effectiveBitDepth = (
+    Number(bitDepth) === 10 &&
+    Array.isArray(tenBitEncoders) &&
+    !tenBitEncoders.includes(selected.encoder)
+  ) ? 8 : bitDepth;
+
+  const outPixFmt = resolveOutputPixelFormat(codec, selected.encoder, effectiveBitDepth);
   if (flipY) {
-    args.push('-vf', 'vflip,format=yuv420p');
+    args.push('-vf', `vflip,format=${outPixFmt}`);
   } else {
-    args.push('-pix_fmt', 'yuv420p');
+    args.push('-pix_fmt', outPixFmt);
   }
 
-  args.push('-c:v', selected.encoder, '-b:v', String(Math.round(bitrate)));
+  args.push('-c:v', selected.encoder);
+  appendEncoderRateAndPresetArgs(args, {
+    encoder: selected.encoder,
+    codec,
+    bitrate,
+    qualityMode,
+    crf,
+    speedPreset,
+  });
 
-  if (selected.encoder === 'libx264' || selected.encoder === 'libx265') {
-    args.push('-preset', 'medium');
-  } else if (/_nvenc$/i.test(selected.encoder)) {
-    args.push('-preset', 'p4', '-rc', 'vbr');
-  } else if (selected.encoder === 'libvpx-vp9') {
-    args.push('-row-mt', '1');
+  if (codec !== 'prores' && codec !== 'prores_hq') {
+    args.push('-g', String(Math.max(1, Math.round(fps * 2))));
   }
-
-  args.push('-g', String(Math.max(1, Math.round(fps * 2))));
 
   if (hasAudio && audioInput) {
-    if (format === 'webm') {
+    if (codec === 'prores' || codec === 'prores_hq') {
+      args.push('-c:a', 'pcm_s24le');
+    } else if (format === 'webm') {
       args.push('-c:a', 'libopus', '-b:a', '160k');
+    } else if (format === 'mkv' && qualityMode === 'lossless') {
+      args.push('-c:a', 'flac');
     } else {
       args.push('-c:a', 'aac', '-b:a', '192k');
     }
@@ -201,6 +383,9 @@ async function probeEncoders(ffmpegPath, execFn = defaultExecFile) {
       software: [],
       encoders: [],
       codecs: [],
+      tenBitEncoders: [],
+      tenBitCodecs: [],
+      encoderBitDepths: {},
       audio: [],
       audioFormats: ['wav'],
     };
@@ -233,8 +418,49 @@ async function probeEncoders(ffmpegPath, execFn = defaultExecFile) {
 
   const software = SOFTWARE_VIDEO_ENCODERS.filter((sw) => listed.has(sw));
   const encoders = [...hardware, ...software];
+
+  const tenBitResults = await Promise.all(
+    encoders.map(async (enc) => {
+      const tenBitPixFmt = enc === 'prores_ks'
+        ? 'yuv422p10le'
+        : isHardwareEncoder(enc) ? 'p010le' : 'yuv420p10le';
+      const helpRes = await execFn(ffmpegPath, ['-hide_banner', '-h', `encoder=${enc}`], 5000);
+      if (helpRes.ok) {
+        const match = /Supported pixel formats:\s*([^\r\n]+)/i.exec(helpRes.stdout || '');
+        if (match && !/\b(p010le|yuv420p10le|yuv422p10le)\b/.test(match[1])) {
+          return null;
+        }
+      }
+      const testRes = await execFn(ffmpegPath, [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-f', 'lavfi',
+        '-i', 'color=c=black:s=256x256:d=0.04',
+        '-frames:v', '1',
+        '-pix_fmt', tenBitPixFmt,
+        '-c:v', enc,
+        '-f', 'null',
+        '-',
+      ], 5000);
+      return testRes.ok ? enc : null;
+    }),
+  );
+  const tenBitEncoders = tenBitResults.filter(Boolean);
+  const tenBitSet = new Set(tenBitEncoders);
+  const encoderBitDepths = {};
+  for (const enc of encoders) {
+    if (enc === 'prores_ks') {
+      encoderBitDepths[enc] = tenBitSet.has(enc) ? [10] : [];
+    } else {
+      encoderBitDepths[enc] = tenBitSet.has(enc) ? [8, 10] : [8];
+    }
+  }
+
   const codecs = Object.keys(CODEC_PREFERENCES).filter((c) =>
     CODEC_PREFERENCES[c].some((enc) => encoders.includes(enc)),
+  );
+  const tenBitCodecs = Object.keys(CODEC_PREFERENCES).filter((c) =>
+    CODEC_PREFERENCES[c].some((enc) => tenBitSet.has(enc)),
   );
 
   const audio = [];
@@ -254,6 +480,9 @@ async function probeEncoders(ffmpegPath, execFn = defaultExecFile) {
     software,
     encoders,
     codecs,
+    tenBitEncoders,
+    tenBitCodecs,
+    encoderBitDepths,
     audio,
     audioFormats,
   };
@@ -287,6 +516,25 @@ function writeWithBackpressure(stream, chunk) {
       stream.once('drain', onDrain);
     }
   });
+}
+
+function buildWavHeader(dataBytes, sampleRate = 48000, channels = 2) {
+  const buf = Buffer.alloc(44);
+  const blockAlign = channels * 2;
+  const byteRate = sampleRate * blockAlign;
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVEfmt ', 8, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataBytes, 40);
+  return buf;
 }
 
 function endStream(stream) {
@@ -325,12 +573,14 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const { kind = 'video', format = 'mp4', audioFormat = 'wav', defaultName = 'Untitled' } = options;
     const filter = kind === 'audio'
       ? (AUDIO_FORMAT_FILTERS[audioFormat] || AUDIO_FORMAT_FILTERS.wav)
-      : (VIDEO_FORMAT_FILTERS[format] || VIDEO_FORMAT_FILTERS.mp4);
+      : kind === 'gif'
+        ? VIDEO_FORMAT_FILTERS.gif
+        : (VIDEO_FORMAT_FILTERS[format] || VIDEO_FORMAT_FILTERS.mp4);
     const ext = filter.extensions[0];
     const baseDir = app?.getPath ? app.getPath('videos') : process.cwd();
     const defaultPath = path.join(baseDir, `${defaultName}.${ext}`);
     const result = await dialog.showSaveDialog(win || undefined, {
-      title: kind === 'audio' ? 'Save Audio Export' : 'Save Video Export',
+      title: kind === 'audio' ? 'Save Audio Export' : kind === 'gif' ? 'Save GIF Export' : 'Save Video Export',
       defaultPath,
       filters: [filter, { name: 'All Files', extensions: ['*'] }],
     });
@@ -343,78 +593,49 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
       throw new Error(`FFmpeg binary not found or failed to run (${caps.ffmpegPath})`);
     }
     const sessionId = `ff-${++seq}-${Date.now()}`;
-    const hasAudioPipe = options.kind !== 'audio' && Boolean(options.hasAudio);
-    const audioPipeName = hasAudioPipe ? `\\\\.\\pipe\\sibcut-audio-${process.pid}-${sessionId}` : null;
-
-    let audioSocket = null;
-    let audioServer = null;
-    let audioConnectPromise = null;
-    const pendingAudioChunks = [];
-
-    if (audioPipeName) {
-      let resolveSocket;
-      let rejectSocket;
-      audioConnectPromise = new Promise((res, rej) => {
-        resolveSocket = res;
-        rejectSocket = rej;
-      });
-      audioServer = net.createServer((sock) => {
-        audioSocket = sock;
-        for (const chunk of pendingAudioChunks) {
-          sock.write(chunk);
-        }
-        pendingAudioChunks.length = 0;
-        resolveSocket(sock);
-      });
-      audioServer.once('error', (err) => rejectSocket(err));
-      await new Promise((res, rej) => {
-        audioServer.once('error', rej);
-        audioServer.listen(audioPipeName, () => {
-          audioServer.removeListener('error', rej);
-          res();
-        });
-      });
-    }
-
+    const hasTempWav = options.kind !== 'audio' && options.kind !== 'gif' && Boolean(options.hasAudio);
+    const sampleRate = options.sampleRate || 48000;
+    const channels = options.channels || 2;
     const selected = options.kind === 'audio'
       ? { encoder: options.audioFormat || 'wav', hardware: false }
-      : selectVideoEncoder(options.codec || 'avc', caps.encoders);
+      : options.kind === 'gif'
+        ? { encoder: 'gif', hardware: false }
+        : selectVideoEncoder(options.codec || 'avc', caps.encoders, {
+          bitDepth: options.bitDepth,
+          tenBitEncoders: caps.tenBitEncoders,
+          encoderBackend: options.encoderBackend,
+        });
 
-    const args = buildFfmpegArgs({
-      ...options,
-      audioInput: audioPipeName,
-      availableEncoders: caps.encoders,
-      encoder: options.kind === 'audio' ? undefined : selected.encoder,
-    });
-
-    const child = spawnFn(caps.ffmpegPath, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-
-    let stderr = '';
-    child.stderr?.on('data', (d) => {
-      if (stderr.length < 16_384) stderr += d.toString();
-    });
-
-    const exitPromise = new Promise((resolve, reject) => {
-      child.once('error', reject);
-      child.once('exit', (code, signal) => resolve({ code, signal }));
-    });
+    let tempWavPath = null;
+    let tempWavFd = null;
+    if (hasTempWav) {
+      tempWavPath = path.join(os.tmpdir(), `sibcut-audio-${process.pid}-${sessionId}.wav`);
+      tempWavFd = fs.openSync(tempWavPath, 'w');
+      fs.writeSync(tempWavFd, buildWavHeader(0, sampleRate, channels));
+    }
 
     const session = {
       id: sessionId,
       win,
+      options,
+      caps,
+      selected,
       outputPath: options.outputPath,
-      child,
-      audioServer,
-      audioConnectPromise,
-      pendingAudioChunks,
-      get audioSocket() { return audioSocket; },
-      exitPromise,
-      get stderr() { return stderr; },
+      sampleRate,
+      channels,
+      tempWavPath,
+      tempWavFd,
+      audioBytesWritten: 0,
+      child: null,
+      exitPromise: null,
+      stderr: '',
       canceled: false,
     };
+
+    if (!hasTempWav) {
+      spawnSessionProcess(session);
+    }
+
     sessions.set(sessionId, session);
     safeSetProgress(win, 0);
 
@@ -425,10 +646,63 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     };
   }
 
+  function spawnSessionProcess(session) {
+    if (session.child) return;
+    if (session.tempWavFd !== null) {
+      fs.writeSync(
+        session.tempWavFd,
+        buildWavHeader(session.audioBytesWritten, session.sampleRate, session.channels),
+        0,
+        44,
+        0,
+      );
+      fs.closeSync(session.tempWavFd);
+      session.tempWavFd = null;
+    }
+
+    const args = buildFfmpegArgs({
+      ...session.options,
+      audioInput: session.tempWavPath,
+      availableEncoders: session.caps.encoders,
+      tenBitEncoders: session.caps.tenBitEncoders,
+      encoder: (session.options.kind === 'audio' || session.options.kind === 'gif') ? undefined : session.selected.encoder,
+    });
+
+    const child = spawnFn(session.caps.ffmpegPath, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    child.stderr?.on('data', (d) => {
+      if (session.stderr.length < 16_384) session.stderr += d.toString();
+    });
+
+    session.exitPromise = new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    session.child = child;
+  }
+
+  function cleanupTempWav(session) {
+    if (session.tempWavFd !== null) {
+      try { fs.closeSync(session.tempWavFd); } catch {}
+      session.tempWavFd = null;
+    }
+    if (session.tempWavPath) {
+      try {
+        if (fs.existsSync(session.tempWavPath)) fs.unlinkSync(session.tempWavPath);
+      } catch {}
+    }
+  }
+
   async function writeVideo(sessionId, chunk, progress) {
     const session = sessions.get(sessionId);
     if (!session) throw new Error(`Unknown export session ${sessionId}`);
     if (session.canceled) throw new Error('Export canceled');
+    if (!session.child) {
+      spawnSessionProcess(session);
+    }
     await writeWithBackpressure(session.child.stdin, chunk);
     if (typeof progress === 'number' && Number.isFinite(progress)) {
       safeSetProgress(session.win, Math.max(0, Math.min(1, progress)));
@@ -439,13 +713,13 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const session = sessions.get(sessionId);
     if (!session) throw new Error(`Unknown export session ${sessionId}`);
     if (session.canceled) throw new Error('Export canceled');
-    if (session.audioConnectPromise) {
-      if (session.audioSocket) {
-        await writeWithBackpressure(session.audioSocket, chunk);
-      } else {
-        const buf = Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        session.pendingAudioChunks.push(buf);
+    if (session.tempWavPath) {
+      if (session.child || session.tempWavFd === null) {
+        throw new Error('Audio must be written before video frames');
       }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      fs.writeSync(session.tempWavFd, buf);
+      session.audioBytesWritten += buf.length;
     } else {
       await writeWithBackpressure(session.child.stdin, chunk);
     }
@@ -458,15 +732,10 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const session = sessions.get(sessionId);
     if (!session) throw new Error(`Unknown export session ${sessionId}`);
     try {
-      await endStream(session.child.stdin);
-      if (session.audioConnectPromise) {
-        const sock = await Promise.race([
-          session.audioConnectPromise.catch(() => null),
-          new Promise((r) => setTimeout(() => r(null), 1000)),
-        ]);
-        if (sock) await endStream(sock);
-        session.audioServer?.close();
+      if (!session.child) {
+        spawnSessionProcess(session);
       }
+      await endStream(session.child.stdin);
       const { code, signal } = await session.exitPromise;
       if (session.canceled) {
         throw new Error('Export canceled');
@@ -478,6 +747,7 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
       const stat = fs.statSync(session.outputPath);
       return { outputPath: session.outputPath, size: stat.size };
     } finally {
+      cleanupTempWav(session);
       safeSetProgress(session.win, -1);
       sessions.delete(sessionId);
     }
@@ -487,11 +757,12 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const session = sessions.get(sessionId);
     if (!session) return;
     session.canceled = true;
-    try { session.child.stdin?.destroy(); } catch {}
-    try { session.audioSocket?.destroy(); } catch {}
-    try { session.audioServer?.close(); } catch {}
-    try { session.child.kill('SIGKILL'); } catch {}
-    await session.exitPromise.catch(() => {});
+    if (session.child) {
+      try { session.child.stdin?.destroy(); } catch {}
+      try { session.child.kill('SIGKILL'); } catch {}
+      await session.exitPromise?.catch(() => {});
+    }
+    cleanupTempWav(session);
     try {
       if (session.outputPath && fs.existsSync(session.outputPath)) {
         fs.unlinkSync(session.outputPath);
@@ -540,6 +811,7 @@ module.exports = {
   HARDWARE_PROBE_ORDER,
   SOFTWARE_VIDEO_ENCODERS,
   CODEC_PREFERENCES,
+  VIDEO_FORMAT_FILTERS,
   isHardwareEncoder,
   resolveFfmpegPath,
   selectVideoEncoder,

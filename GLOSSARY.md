@@ -29,7 +29,7 @@ The Electron host process that provides the native Windows frame, File Explorer 
 _Avoid_: Wrapper, container, launcher
 
 **Export Engine**:
-The Windows rendering and encoding pipeline that produces final video/audio files using a bundled native FFmpeg binary.
+The rendering and encoding pipeline that produces final video, audio, GIF, and caption files via GPU-accelerated encoding or the bundled native encoder.
 _Avoid_: Exporter, transcoder, encoder
 
 **Portable Bundle**:

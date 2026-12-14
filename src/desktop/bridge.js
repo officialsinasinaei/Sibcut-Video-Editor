@@ -34,6 +34,10 @@ export function getFfmpegExportBridge() {
   return getDesktopBridge()?.ffmpegExport ?? null;
 }
 
+export function getExportStreamBridge() {
+  return getDesktopBridge()?.exportStream ?? null;
+}
+
 export function getDesktopLaunch() {
   return getDesktopBridge()?.launch ?? null;
 }

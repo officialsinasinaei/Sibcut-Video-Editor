@@ -73,6 +73,12 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     finish: (sessionId) => ipcRenderer.invoke('sibcut:ffmpeg-finish', { sessionId }),
     cancel: (sessionId) => ipcRenderer.invoke('sibcut:ffmpeg-cancel', { sessionId }),
   }),
+  exportStream: Object.freeze({
+    open: (options) => ipcRenderer.invoke('sibcut:export-stream-open', options),
+    write: (streamId, data, position) => ipcRenderer.invoke('sibcut:export-stream-write', { streamId, data, position }),
+    close: (streamId) => ipcRenderer.invoke('sibcut:export-stream-close', { streamId }),
+    abort: (streamId) => ipcRenderer.invoke('sibcut:export-stream-abort', { streamId }),
+  }),
   updater: Object.freeze({
     getStatus: () => ipcRenderer.invoke('sibcut:updater-status'),
     checkForUpdates: () => ipcRenderer.invoke('sibcut:updater-check'),

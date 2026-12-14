@@ -25,6 +25,7 @@ import { expandProject } from './compound.js';
 import { evaluate, audibleClips } from './scene.js';
 import { mixChunks, wavHeader, pcm16 } from './audio-mix.js';
 import { framePosition, needsBetween, FRAME_SNAP } from '../model/slow-motion.js';
+import { getExportStreamBridge } from '../desktop/bridge.js';
 
 /* Choices --------------------------------------------------------------------- */
 
@@ -45,18 +46,107 @@ export const BITRATE_LEVELS = [
   { value: 'custom', label: 'Custom' },
 ];
 
+export const QUALITY_MODES = [
+  { value: 'crf', label: 'Constant Quality (CRF)' },
+  { value: 'bitrate', label: 'Target Bitrate' },
+  { value: 'lossless', label: 'Lossless' },
+];
+
+export const SPEED_PRESETS = [
+  { value: 'fastest', label: 'Fastest' },
+  { value: 'balanced', label: 'Balanced' },
+  { value: 'max', label: 'Max Quality' },
+];
+
+export const BIT_DEPTHS = [
+  { value: 8, label: '8-bit' },
+  { value: 10, label: '10-bit' },
+];
+
+export const ENCODER_BACKENDS = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'webcodecs', label: 'WebCodecs GPU' },
+  { value: 'ffmpeg_hw', label: 'FFmpeg Hardware' },
+  { value: 'ffmpeg_sw', label: 'FFmpeg Software' },
+];
+
+export const EXPORT_PRESETS = [
+  {
+    id: 'best_fastest',
+    label: 'Best & Fastest',
+    description: 'Native resolution & FPS, MP4 / H.264',
+    nativeResolution: true,
+    nativeFps: true,
+    settings: {
+      format: 'mp4',
+      codec: 'avc',
+      qualityMode: 'bitrate',
+      bitrate: 'balanced',
+      speedPreset: 'fastest',
+      bitDepth: 8,
+      encoderBackend: 'auto',
+    },
+  },
+  {
+    id: 'high_quality_4k',
+    label: '4K / High Quality',
+    description: '4K, constant quality (CRF), HEVC',
+    settings: {
+      resolution: 2160,
+      format: 'mp4',
+      codec: 'hevc',
+      qualityMode: 'crf',
+      crf: 18,
+      bitrate: 'high',
+      speedPreset: 'balanced',
+      bitDepth: 8,
+      encoderBackend: 'auto',
+    },
+  },
+  {
+    id: 'small_web',
+    label: 'Small File / Web Share',
+    description: 'Compact MP4 / H.264 for fast sharing',
+    settings: {
+      format: 'mp4',
+      codec: 'avc',
+      qualityMode: 'bitrate',
+      bitrate: 'small',
+      speedPreset: 'balanced',
+      bitDepth: 8,
+      encoderBackend: 'auto',
+    },
+  },
+  {
+    id: 'pro_master',
+    label: 'Pro / Studio Master',
+    description: 'MOV / ProRes 422 / 10-bit',
+    settings: {
+      format: 'mov',
+      codec: 'prores',
+      qualityMode: 'crf',
+      speedPreset: 'max',
+      bitDepth: 10,
+      encoderBackend: 'auto',
+    },
+  },
+];
+
 export const VIDEO_CODECS = [
   { value: 'avc', label: 'H.264' },
   { value: 'hevc', label: 'HEVC' },
   { value: 'vp9', label: 'VP9' },
   { value: 'av1', label: 'AV1' },
+  { value: 'prores', label: 'ProRes 422' },
+  { value: 'prores_hq', label: 'ProRes 422 HQ' },
 ];
 
 /** Containers and the codecs each one carries in this app, most compatible first. */
 export const CONTAINERS = {
   mp4: { label: 'MP4', ext: 'mp4', mime: 'video/mp4', video: ['avc', 'hevc', 'av1'], audio: ['aac', 'opus'] },
-  mov: { label: 'MOV', ext: 'mov', mime: 'video/quicktime', video: ['avc', 'hevc'], audio: ['aac'] },
+  mov: { label: 'MOV', ext: 'mov', mime: 'video/quicktime', video: ['avc', 'hevc', 'prores', 'prores_hq'], audio: ['aac'] },
   webm: { label: 'WebM', ext: 'webm', mime: 'video/webm', video: ['vp9', 'av1'], audio: ['opus'] },
+  mkv: { label: 'MKV', ext: 'mkv', mime: 'video/x-matroska', video: ['avc', 'hevc', 'vp9', 'av1'], audio: ['aac', 'opus', 'flac'] },
 };
 
 /** Audio-only formats; codec null means our own WAV writer. */
@@ -72,7 +162,7 @@ export const WAV_MAX_US = Math.floor(((Math.floor((0xffffffff - 36) / 4) - 1) / 
 export const WAV_TOO_LONG = 'A WAV file can hold at most about 6 hours of sound. Choose M4A or OGG, or export a shorter part.';
 
 /** Default container for a codec (when the codec is chosen first). */
-export const CODEC_HOME = { avc: 'mp4', hevc: 'mp4', av1: 'mp4', vp9: 'webm' };
+export const CODEC_HOME = { avc: 'mp4', hevc: 'mp4', av1: 'mp4', vp9: 'webm', prores: 'mov', prores_hq: 'mov' };
 
 /** Rough compression efficiency relative to H.264 at equal visual quality. */
 const CODEC_EFFICIENCY = { avc: 1, hevc: 0.6, vp9: 0.65, av1: 0.5 };
@@ -85,6 +175,7 @@ export const AUDIO_BITRATE = { aac: 192_000, opus: 160_000 };
 export const DEFAULT_SETTINGS = Object.freeze({
   name: '',
   destination: 'device',
+  preset: 'best_fastest',
   video: true,
   resolution: 1080,
   bitrate: 'balanced',
@@ -95,6 +186,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   includeAudio: true,
   audio: false,
   audioFormat: 'wav',
+  qualityMode: 'bitrate',
+  crf: 20,
+  speedPreset: 'balanced',
+  bitDepth: 8,
+  encoderBackend: 'auto',
 });
 
 /* Pure helpers ---------------------------------------------------------------- */
@@ -184,6 +280,14 @@ export function reconcile(settings, caps, changed = 'format') {
     }
   }
   if (caps && !caps.audioFormats?.includes(s.audioFormat)) s.audioFormat = caps.audioFormats?.[0] || 'wav';
+  if (s.codec === 'prores' || s.codec === 'prores_hq') {
+    s.bitDepth = 10;
+  } else if (s.bitDepth !== undefined) {
+    s.bitDepth = Number(s.bitDepth) === 10 ? 10 : 8;
+    if (s.bitDepth === 10 && caps?.tenBitCodecs && !caps.tenBitCodecs.includes(s.codec)) {
+      s.bitDepth = 8;
+    }
+  }
   return s;
 }
 
@@ -686,11 +790,69 @@ async function abandoned(name) {
   return !Number.isFinite(made) || Date.now() - made > 24 * 3600 * 1000;
 }
 
+function createWritableSink(writable, { raw = false, outputPath = null, onAbort = null, getStats = null } = {}) {
+  const writeRaw = async (data) => {
+    const writer = writable.getWriter();
+    try {
+      await writer.write(data);
+    } finally {
+      writer.releaseLock();
+    }
+  };
+  return {
+    kind: 'file',
+    outputPath,
+    target: raw ? null : new StreamTarget(writable, { chunked: true }),
+    write: raw ? writeRaw : null,
+    finish: raw ? () => writable.close() : null,
+    stats: () => getStats?.() || null,
+    async result() {
+      return null;
+    },
+    async discard() {
+      if (onAbort) await onAbort().catch(() => {});
+      else await writable.abort?.().catch(() => {});
+    },
+  };
+}
+
+async function openDesktopStreamTarget(outputPath, { raw = false } = {}) {
+  const bridge = getExportStreamBridge();
+  if (!bridge) {
+    throw new Error('Desktop export stream bridge is unavailable.');
+  }
+  const { streamId, outputPath: resolvedPath } = await bridge.open({ outputPath });
+  let closedStats = null;
+  const writable = new WritableStream({
+    async write(chunk) {
+      if (chunk && typeof chunk === 'object' && 'data' in chunk) {
+        await bridge.write(streamId, chunk.data, chunk.position);
+      } else {
+        await bridge.write(streamId, chunk, undefined);
+      }
+    },
+    async close() {
+      closedStats = (await bridge.close(streamId)) || null;
+    },
+    async abort() {
+      await bridge.abort(streamId);
+    },
+  });
+  return createWritableSink(writable, {
+    raw,
+    outputPath: resolvedPath || outputPath,
+    onAbort: () => bridge.abort(streamId),
+    getStats: () => closedStats,
+  });
+}
+
 /**
- * Where encoded bytes go: memory for normal sizes, a temporary file in the
- * origin private file system for large ones so memory stays flat.
+ * Where encoded bytes go: Desktop file stream when outputPath/writable is given,
+ * memory for normal browser sizes, or a temporary OPFS file for large ones so memory stays flat.
  */
-async function openTarget(estimated, force, { raw = false } = {}) {
+async function openTarget(estimated, force, { raw = false, outputPath = null, writable = null } = {}) {
+  if (outputPath) return openDesktopStreamTarget(outputPath, { raw });
+  if (writable) return createWritableSink(writable, { raw });
   const wantFile = force === 'file' || (force !== 'memory' && estimated > LARGE_OUTPUT);
   if (wantFile && navigator.storage?.getDirectory) {
     let name = null;
@@ -768,20 +930,25 @@ async function openTarget(estimated, force, { raw = false } = {}) {
  * fires often; preview is an ImageBitmap about every 0.5 s (the receiver
  * closes it).
  */
-export async function exportProject(project, library, settings, { kind = 'video', onProgress, signal, target: forceTarget } = {}) {
+export async function exportProject(project, library, settings, { kind = 'video', onProgress, signal, target: forceTarget, outputPath, writable } = {}) {
   const snap = structuredClone(project);
   const s = { ...DEFAULT_SETTINGS, ...settings };
   const duration = projectDuration(snap);
   if (duration <= 0) throw new Error('The timeline is empty. Add some media before exporting.');
   checkAbort(signal);
   const base = safeFileName(s.name || snap.name);
-  return kind === 'audio' ? exportAudio(snap, library, s, duration, base, { onProgress, signal, forceTarget }) : exportVideo(snap, library, s, duration, base, { onProgress, signal, forceTarget });
+  return kind === 'audio'
+    ? exportAudio(snap, library, s, duration, base, { onProgress, signal, forceTarget, outputPath, writable })
+    : exportVideo(snap, library, s, duration, base, { onProgress, signal, forceTarget, outputPath, writable });
 }
 
-async function exportVideo(project, library, s, duration, base, { onProgress, signal, forceTarget }) {
+async function exportVideo(project, library, s, duration, base, { onProgress, signal, forceTarget, outputPath, writable }) {
   const container = CONTAINERS[s.format];
   if (!container) throw new Error(`Unknown format ${s.format}`);
   if (!container.video.includes(s.codec)) throw new Error(`${s.codec} cannot go in ${container.label}`);
+  if (s.format === 'mkv' || s.codec === 'prores' || s.codec === 'prores_hq') {
+    throw new Error(`${container.label} / ${s.codec} requires the native FFmpeg Export Engine.`);
+  }
   const fps = s.fps;
   const { width, height } = outputSize(project.settings.width, project.settings.height, s.resolution);
   const bitrate = videoBitrate({ width, height, fps, codec: s.codec, level: s.bitrate, customMbps: s.customMbps });
@@ -811,7 +978,7 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
   const audioLead = audioCodec ? await encoderDelay(audioCodec, { sampleRate, numberOfChannels: 2 }) : 0;
   checkAbort(signal);
   const estimated = estimateSize({ ...s, audio: false }, duration, { projW: project.settings.width, projH: project.settings.height });
-  const sink = await openTarget(estimated, forceTarget);
+  const sink = await openTarget(estimated, forceTarget, { outputPath, writable });
   const fileTarget = sink.kind === 'file';
   const format = s.format === 'webm' ? new WebMOutputFormat() : s.format === 'mov' ? new MovOutputFormat({ fastStart: fileTarget ? 'reserve' : 'in-memory' }) : new Mp4OutputFormat({ fastStart: fileTarget ? 'reserve' : 'in-memory' });
   const output = new Output({ format, target: sink.target });
@@ -907,7 +1074,30 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
     const blob = await sink.result(mimeType);
     checkAbort(signal);
     const elapsed = (performance.now() - started) / 1000;
-    return { kind: 'video', blob, release: () => sink.discard(), fileName: `${base}.${container.ext}`, mimeType, width, height, frames: total, duration, elapsed, fps: total / elapsed, codec: s.codec, audioCodec, bitrate, hardware: hw };
+    const stats = sink.stats?.();
+    const savedPath = stats?.outputPath || sink.outputPath;
+    return {
+      kind: 'video',
+      blob,
+      ...(savedPath ? {
+        filePath: savedPath,
+        outputPath: savedPath,
+        ...(stats?.size != null ? { size: stats.size } : {}),
+      } : {}),
+      release: () => sink.discard(),
+      fileName: `${base}.${container.ext}`,
+      mimeType,
+      width,
+      height,
+      frames: total,
+      duration,
+      elapsed,
+      fps: total / elapsed,
+      codec: s.codec,
+      audioCodec,
+      bitrate,
+      hardware: hw,
+    };
   } catch (err) {
     if (output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
     await sink.discard();
@@ -918,7 +1108,7 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
   }
 }
 
-async function exportAudio(project, library, s, duration, base, { onProgress, signal, forceTarget }) {
+async function exportAudio(project, library, s, duration, base, { onProgress, signal, forceTarget, outputPath, writable }) {
   const f = AUDIO_FORMATS[s.audioFormat];
   if (!f) throw new Error(`Unknown audio format ${s.audioFormat}`);
   const sampleRate = 48000;
@@ -932,13 +1122,29 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
   const result = (blob) => {
     checkAbort(signal);
     const elapsed = (performance.now() - started) / 1000;
-    return { kind: 'audio', blob, release: () => sink?.discard(), fileName: `${base}.${f.ext}`, mimeType: f.mime, frames: 0, duration, elapsed };
+    const stats = sink?.stats?.();
+    const savedPath = stats?.outputPath || sink?.outputPath;
+    return {
+      kind: 'audio',
+      blob,
+      ...(savedPath ? {
+        filePath: savedPath,
+        outputPath: savedPath,
+        ...(stats?.size != null ? { size: stats.size } : {}),
+      } : {}),
+      release: () => sink?.discard(),
+      fileName: `${base}.${f.ext}`,
+      mimeType: f.mime,
+      frames: 0,
+      duration,
+      elapsed,
+    };
   };
   if (!f.codec) {
     // A longer file's sizes would overflow the header and players would cut it short.
     if (duration > WAV_MAX_US) throw new Error(WAV_TOO_LONG);
     const totalFrames = Math.round((duration * sampleRate) / US);
-    sink = await openTarget(44 + totalFrames * channels * 2, forceTarget, { raw: true });
+    sink = await openTarget(44 + totalFrames * channels * 2, forceTarget, { raw: true, outputPath, writable });
     try {
       checkAbort(signal);
       await sink.write(wavHeader(totalFrames, channels, sampleRate));
@@ -961,7 +1167,7 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
   }
   checkAbort(signal);
   const estimated = estimateSize({ ...s, video: false, audio: true }, duration);
-  sink = await openTarget(estimated, forceTarget);
+  sink = await openTarget(estimated, forceTarget, { outputPath, writable });
   const format = s.audioFormat === 'm4a' ? new Mp4OutputFormat({ fastStart: sink.kind === 'file' ? false : 'in-memory' }) : s.audioFormat === 'ogg' ? new OggOutputFormat() : new FlacOutputFormat();
   const output = new Output({ format, target: sink.target });
   try {
