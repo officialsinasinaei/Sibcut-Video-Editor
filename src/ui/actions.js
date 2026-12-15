@@ -158,6 +158,7 @@ export function createActions(ctx) {
         removeAssetClips(p, [assetId]);
         delete p.assets[assetId];
       });
+      ctx.player?.forgetAsset?.(assetId);
       if (used) announce('Media and its clips deleted');
     },
 

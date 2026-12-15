@@ -155,12 +155,12 @@ describe('editor shell', () => {
 });
 
 describe('editor keyboard', () => {
-  it('leaves Space on a focused checkbox or radio to the control, and plays elsewhere', () => {
+  it('plays with Space on focused controls (checkbox, radio, button, range) and leaves typing fields and Enter alone', () => {
     const handled = [];
-    const fake = { ctx: { commands: { handleKey: (e) => handled.push(e.target.tagName + (e.target.type ? `:${e.target.type}` : '')) || true } } };
-    const press = (el) => {
+    const fake = { ctx: { commands: { handleKey: (e) => handled.push(`${e.key}:${e.target.tagName}${e.target.type ? `:${e.target.type}` : ''}`) || true } } };
+    const press = (el, key = ' ') => {
       document.body.append(el);
-      const e = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+      const e = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
       Object.defineProperty(e, 'target', { value: el });
       Editor.prototype.onKey.call(fake, e);
       el.remove();
@@ -170,10 +170,24 @@ describe('editor keyboard', () => {
     const sw = document.createElement('div');
     sw.setAttribute('role', 'checkbox');
     press(sw);
-    expect(handled).toEqual([]);
+    press(document.createElement('button'));
     press(Object.assign(document.createElement('input'), { type: 'range' }));
     press(document.createElement('div'));
-    expect(handled).toEqual(['INPUT:range', 'DIV']);
+    expect(handled).toEqual([
+      ' :INPUT:checkbox',
+      ' :INPUT:radio',
+      ' :DIV',
+      ' :BUTTON:submit',
+      ' :INPUT:range',
+      ' :DIV',
+    ]);
+    // Typing fields, <select>, and Enter on buttons/checkboxes are not intercepted.
+    handled.length = 0;
+    press(Object.assign(document.createElement('input'), { type: 'text' }));
+    press(document.createElement('select'));
+    press(document.createElement('button'), 'Enter');
+    press(Object.assign(document.createElement('input'), { type: 'checkbox' }), 'Enter');
+    expect(handled).toEqual([]);
   });
 });
 

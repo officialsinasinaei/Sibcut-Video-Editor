@@ -438,8 +438,13 @@ function restoreInto(target, src) {
   }
 }
 
+const isPlainObject = (v) => {
+  const p = Object.getPrototypeOf(v);
+  return p === null || p === Object.prototype || Object.getPrototypeOf(p) === null;
+};
+
 function restoreValue(cur, src) {
-  const plain = (v) => Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype;
+  const plain = (v) => Array.isArray(v) || isPlainObject(v);
   if (!isObject(src) || !isObject(cur) || !plain(src) || Array.isArray(cur) !== Array.isArray(src) || !plain(cur)) return src;
   restoreInto(cur, src);
   return cur;

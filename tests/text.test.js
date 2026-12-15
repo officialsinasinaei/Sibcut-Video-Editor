@@ -4,10 +4,10 @@ import { normTextExtras, caseOf, applyCase, COLOR_KEYS, textColorAt, hexToRgb, r
 import { TEXT_PRESETS, TEXT_EFFECTS, applyTextEffect, findTextLook } from '../src/model/text-presets.js';
 import { ANIMATIONS } from '../src/model/catalog.js';
 import { BUBBLES, bubbleGeometry, drawBubble, hasBubble, shade } from '../src/engine/bubbles.js';
-import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, MAX_ARC, bidiPositions, isRtlText, hasArabicScript } from '../src/engine/text-layout.js';
-import { TEXT_ANIMS, stagger, glyphState, activeWord, animKey, scrambleChar, hash01, isGlyphAnim, animMargin } from '../src/engine/text-anim.js';
+import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, MAX_ARC, bidiPositions, isRtlText, hasArabicScript, shapeArabicGraphemes, mirrorRtlChar, graphemes } from '../src/engine/text-layout.js';
+import { TEXT_ANIMS, stagger, glyphState, activeWord, animKey, scrambleChar, hash01, isGlyphAnim, animMargin, isWordLevelOnly } from '../src/engine/text-anim.js';
 import { applyAnimations, clipLayer } from '../src/engine/scene.js';
-import { TextCache } from '../src/engine/text.js';
+import { TextCache, layoutText, fontString } from '../src/engine/text.js';
 import { mockContext } from './canvas-mock.js';
 import { s } from './helpers.js';
 
@@ -503,6 +503,75 @@ describe('very large text rasters', () => {
       // Same box in project pixels (so the same place and size on screen) at either raster scale.
       expect(big.projW).toBeCloseTo(small.projW, -1);
       expect(big.projH).toBeCloseTo(small.projH, -1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('Farsi / Persian RTL shaping and animations', () => {
+  it('shapes Persian and Arabic letters into contextual presentation forms without breaking ligatures or ZWNJ', () => {
+    // سلام -> ﺳ (initial) + ﻼ (final Lam-Alef ligature) + ﻡ (isolated)
+    expect(shapeArabicGraphemes(graphemes('سلام'))).toEqual(['\uFEB3', '\uFEFC', '\uFEE1']);
+    // Persian-specific letters: پ چ ژ گ ک ی (گچ‌پژ)
+    expect(shapeArabicGraphemes(graphemes('پژواک'))).toEqual(['\uFB58', '\uFB8B', '\uFEED', '\uFE8D', '\uFB8E']);
+    expect(shapeArabicGraphemes(graphemes('گچ'))).toEqual(['\uFB94', '\uFB7B']);
+    // ZWNJ (نیم‌فاصله) in می‌خواهم breaks joining between ی and خ
+    expect(shapeArabicGraphemes(graphemes('می\u200Cخواهم'))).toEqual(['\uFEE3', '\uFBFD', '\uFEA7', '\uFEEE', '\uFE8D', '\uFEEB', '\uFEE2']);
+    // Lam-Alef ligature (سلام -> لا is not adjacent, test کالا -> ک + ا + لا)
+    expect(shapeArabicGraphemes(graphemes('بالا'))).toEqual(['\uFE91', '\uFE8E', '\uFEFB']);
+    expect(shapeArabicGraphemes(graphemes('بلا'))).toEqual(['\uFE91', '\uFEFC']);
+    // Diacritics stay attached without breaking joining
+    expect(shapeArabicGraphemes(graphemes('ب\u0651ا'))).toEqual(['\uFE91\u0651', '\uFE8E']);
+  });
+
+  it('mirrors paired brackets and guillemets in RTL runs and scrambles Farsi into Persian characters', () => {
+    expect(mirrorRtlChar('(')).toBe(')');
+    expect(mirrorRtlChar('«')).toBe('»');
+    expect(scrambleChar('س', 2, 4)).toMatch(/[\u0627-\u06CC\u06F0-\u06F9]/);
+    expect(isWordLevelOnly([{ id: 'word-pop' }, { id: 'karaoke' }])).toBe(true);
+    expect(isWordLevelOnly([{ id: 'letters-rise' }])).toBe(false);
+    expect(fontString(DEFAULT_TEXT_STYLE, 48, 'سلام')).toContain('Vazirmatn');
+  });
+
+  it('keeps Farsi words connected in word animations and shaped+RTL-ordered in letter/loop animations', () => {
+    const spy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => {
+      const ctx = mockContext();
+      return new Proxy(ctx, {
+        get(target, prop) {
+          if (prop === 'measureText') return (str) => ({ width: graphemes(str).length * 20 });
+          return target[prop];
+        },
+      });
+    });
+    try {
+      const farsiClip = textClip({ text: 'سلام دنیا' });
+      // Word-level animations (in/out/loop) keep whole connected words intact.
+      for (const anim of [[{ id: 'word-pop', phase: 'in', p: 0.6 }], [{ id: 'word-shrink', phase: 'out', p: 0.4 }], [{ id: 'karaoke', phase: 'loop', p: 0.3 }]]) {
+        const L = layoutText(farsiClip, 1, { anim });
+        const words = L.runs.filter((r) => !r.space);
+        expect(words).toHaveLength(2);
+        expect(words.every((w) => w.word && w.rtl)).toBe(true);
+        // First logical word ('سلام') sits to the right of second word ('دنیا').
+        expect(words[0].cx).toBeGreaterThan(words[1].cx);
+      }
+
+      // Character-level in/out/loop animations use connected Presentation Forms in visual RTL order.
+      for (const anim of [[{ id: 'letters-rise', phase: 'in', p: 0.5 }], [{ id: 'letters-sink', phase: 'out', p: 0.5 }], [{ id: 'wave', phase: 'loop', p: 0.5 }]]) {
+        const L = layoutText(farsiClip, 1, { anim });
+        const glyphs = L.runs.filter((r) => !r.space);
+        // 'سلام' (3 with Lam-Alef ligature ﻼ) + 'دنیا' (4) = 7 non-space glyphs, first glyph is '\uFEB3' on the far right.
+        expect(glyphs).toHaveLength(7);
+        expect(glyphs[0].text).toBe('\uFEB3');
+        expect(glyphs[1].text).toBe('\uFEFC');
+        expect(glyphs[0].cx).toBeGreaterThan(glyphs[1].cx);
+        expect(glyphs[2].cx).toBeGreaterThan(glyphs[3].cx);
+      }
+
+      // Plain RTL typewriter reveal keeps rtl=true so text grows right-to-left.
+      const plain = layoutText(farsiClip, 1, { reveal: 0.5 });
+      expect(plain.runs[0].plain).toBe(true);
+      expect(plain.runs[0].rtl).toBe(true);
     } finally {
       spy.mockRestore();
     }

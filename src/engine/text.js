@@ -15,8 +15,8 @@ import { drawSticker, STICKER_SIZE, isAnimatedSticker, stickerColor } from './st
 import { drawAvatar } from './avatars.js';
 import { poseKey } from './avatar-motion.js';
 import { caseOf, applyCase } from '../model/text-style.js';
-import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, bidiPositions, graphemes, lineOffsets, isRtlText, hasArabicScript } from './text-layout.js';
-import { glyphState, animKey, animMargin } from './text-anim.js';
+import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, bidiPositions, graphemes, lineOffsets, isRtlText, hasArabicScript, shapeArabicGraphemes, mirrorRtlChar } from './text-layout.js';
+import { glyphState, animKey, animMargin, isWordLevelOnly } from './text-anim.js';
 import { bubbleGeometry, drawBubble, hasBubble } from './bubbles.js';
 import { fontsVersion, onFontsChange } from './font-registry.js';
 
@@ -59,7 +59,7 @@ function rgba(hex, a) {
 export function visibleLines(text, style, reveal = 1) {
   let s = applyCase(text, caseOf(style));
   if (reveal < 1) {
-    const chars = [...s];
+    const chars = graphemes(s);
     s = chars.slice(0, Math.floor(chars.length * reveal)).join('');
   }
   return s.split('\n');
@@ -87,8 +87,11 @@ function glyphsFor(line, font, spacing) {
   if (g) return g;
   const p = probe();
   p.font = font;
-  g = lineGlyphs(line, (str) => {
-    setSpacing(p, spacing);
+  const arabic = hasArabicScript(line);
+  const srcLine = arabic ? shapeArabicGraphemes(graphemes(line)).join('') : line;
+  if ('direction' in p) p.direction = arabic ? 'ltr' : p.direction;
+  g = lineGlyphs(srcLine, (str) => {
+    setSpacing(p, arabic ? 0 : spacing);
     return p.measureText(str).width;
   }, (ch) => {
     setSpacing(p, 0);
@@ -150,13 +153,17 @@ export function layoutText(clip, scale, opts = {}) {
       return { plain: true, text: t, x: xFor(i), y: offY + lineH * (i + 0.5), w: widths[i], alpha: 1, rtl: isRtlText(t) };
     });
   } else {
+    const wordOnly = arc === 0 && revealCount === Infinity && (!anim || isWordLevelOnly(anim));
     const gl = lines.map((line, i) => {
       const x0 = xFor(i);
       const logical = glyphsFor(line, font, spacing);
       // Right-to-left letters are placed from the right, as the line is drawn whole.
       const xs = bidiPositions(logical);
-      const glyphs = logical.map((g, k) => ({ ...g, cx: x0 + (xs ? xs[k] : g.x) + g.w / 2 }));
-      return { y: offY + lineH * (i + 0.5), x0, w: widths[i], glyphs, joins: Boolean(lines.joins?.has(i)) };
+      const glyphs = logical.map((g, k) => {
+        const vx = x0 + (xs ? xs[k] : g.x);
+        return { ...g, vx, cx: vx + g.w / 2 };
+      });
+      return { y: offY + lineH * (i + 0.5), x0, w: widths[i], glyphs, dirs: xs?.dirs || null, joins: Boolean(lines.joins?.has(i)) };
     });
     totals = indexGlyphs(gl);
     // Curved text: place glyphs on circles, then make the bent block the content box.
@@ -178,12 +185,83 @@ export function layoutText(clip, scale, opts = {}) {
     runs = [];
     gl.forEach((l, li) => {
       const lineCx = l.x0 + l.w / 2;
+      if (wordOnly) {
+        for (let gi = 0; gi < l.glyphs.length;) {
+          const g = l.glyphs[gi];
+          if (/\s/.test(g.ch)) {
+            runs.push({
+              plain: false, word: false, rtl: false, text: g.ch,
+              cx: g.cx, cy: l.y, rot: 0, scale: 1, alpha: 1, blur: 0, w: g.w, adv: g.adv,
+              color: null, space: true,
+            });
+            gi++;
+            continue;
+          }
+          const dir = l.dirs?.[gi] || 'L';
+          if (dir !== 'R') {
+            const isR = false;
+            const run = {
+              plain: false, word: false, rtl: isR, text: g.ch,
+              cx: g.cx, cy: l.y, rot: 0, scale: 1, alpha: 1, blur: 0, w: g.w, adv: g.adv,
+              color: marks?.has(g.wi) ? style.highlightColor : null, space: false,
+            };
+            if (anim) {
+              const st = glyphState(anim, { ch: g.ch, ci: g.ci, wi: g.wi, cx: g.cx, lineCx }, totals, { size, highlight: style.highlightColor });
+              if (st) {
+                run.cx += st.dx; run.cy += st.dy; run.rot += st.rot;
+                run.scale = st.scale; run.alpha = st.alpha; run.blur = st.blur;
+                if (st.color) run.color = st.color;
+                if (st.ch) { run.text = st.ch; run.w = -1; }
+              }
+            }
+            runs.push(run);
+            gi++;
+            continue;
+          }
+          let gj = gi + 1;
+          while (gj < l.glyphs.length && l.glyphs[gj].wi === g.wi && (l.dirs?.[gj] || 'L') === dir && !/\s/.test(l.glyphs[gj].ch)) gj++;
+          let minX = Infinity;
+          let maxX = -Infinity;
+          let wordText = '';
+          for (let k = gi; k < gj; k++) {
+            const gk = l.glyphs[k];
+            minX = Math.min(minX, gk.vx);
+            maxX = Math.max(maxX, gk.vx + gk.adv);
+            wordText += dir === 'R' ? mirrorRtlChar(gk.ch) : gk.ch;
+          }
+          const w = maxX - minX;
+          const cx = (minX + maxX) / 2;
+          const run = {
+            plain: false, word: true, rtl: dir === 'R', text: wordText,
+            cx, cy: l.y, rot: 0, scale: 1, alpha: 1, blur: 0, w, adv: w,
+            color: marks?.has(g.wi) ? style.highlightColor : null, space: false,
+          };
+          if (anim) {
+            const st = glyphState(anim, { ch: wordText, ci: g.ci, wi: g.wi, cx, lineCx }, totals, { size, highlight: style.highlightColor });
+            if (st) {
+              run.cx += st.dx;
+              run.cy += st.dy;
+              run.rot += st.rot;
+              run.scale = st.scale;
+              run.alpha = st.alpha;
+              run.blur = st.blur;
+              if (st.color) run.color = st.color;
+            }
+          }
+          runs.push(run);
+          gi = gj;
+        }
+        return;
+      }
       l.glyphs.forEach((g, gi) => {
         if (offsets && offsets[li] + gi >= revealCount) return;
         const q = placed?.[li][gi];
+        const isR = l.dirs?.[gi] === 'R';
         const run = {
           plain: false,
-          text: g.ch,
+          word: false,
+          rtl: false,
+          text: isR ? mirrorRtlChar(g.ch) : g.ch,
           cx: q ? q.x + shiftX : g.cx,
           cy: q ? q.y + shiftY : l.y,
           rot: q ? q.rot : 0,
@@ -246,9 +324,12 @@ function eachRun(ctx, L, ox, oy, fn) {
     ctx.globalAlpha = r.alpha;
     if (r.plain) {
       if ('direction' in ctx) ctx.direction = r.rtl ? 'rtl' : 'ltr';
-      fn(r, L.padX + r.x, L.padY + r.y);
+      ctx.textAlign = r.rtl ? 'right' : 'left';
+      fn(r, L.padX + r.x + (r.rtl ? r.w : 0), L.padY + r.y);
       continue;
     }
+    ctx.textAlign = 'left';
+    if ('direction' in ctx) ctx.direction = r.word && r.rtl ? 'rtl' : 'ltr';
     ctx.translate(L.padX + r.cx, L.padY + r.cy);
     if (r.rot) ctx.rotate(r.rot);
     if (r.scale !== 1) ctx.scale(r.scale, r.scale);
@@ -307,7 +388,7 @@ function shadowOnly(ctx, L, dx, dy, blur, color) {
 function underline(ctx, L, r, x, y) {
   if (!L.style.underline || !r.text) return;
   const width = r.plain ? ctx.measureText(r.text).width : r.adv;
-  ctx.fillRect(x, y + L.size * 0.42, width, Math.max(1, L.size * 0.06));
+  ctx.fillRect(r.plain && r.rtl ? x - width : x, y + L.size * 0.42, width, Math.max(1, L.size * 0.06));
 }
 
 function gradientFor(ctx, L) {

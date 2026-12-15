@@ -8,8 +8,8 @@ import { h, announce, clamp } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { US, FRAME_SLACK } from '../lib/time.js';
 import * as T from '../model/timeline.js';
-import { CUTOUT_DEFAULT, MAX_STROKES, normalizeStrokes, strokeOverride, applyOverride, matteWindow } from '../model/cutout.js';
-import { SEG_SIZE, ready, segment, segmenterError } from '../media/segmenter.js';
+import { CUTOUT_DEFAULT, MAX_STROKES, normalizeStrokes, strokeOverride, applyOverride, matteWindow, quantizeMatte } from '../model/cutout.js';
+import { computeMatteDims, createMatteSession, ready, segmentFrame, segmenterError } from '../media/segmenter.js';
 import { segmented, sliderField } from './controls.js';
 import { toast } from './dialog.js';
 import { frameDialog, openFrameDialog } from './frame-dialog.js';
@@ -71,7 +71,7 @@ export const openCutoutRefine = frameDialog(async (ctx, clipId = ctx.store.selec
   let frame;
   try {
     const [ok, fr] = await abortable(() => Promise.all([ready({ retry: true }), sourceFrame(ctx, clip, t, signal)]), signal);
-    if (!ok) throw new Error(segmenterError() || 'Background removal could not start in this browser.');
+    if (!ok) throw new Error(segmenterError() || 'Cutout could not start on this device.');
     frame = fr;
   } catch (err) {
     if (isCurrentSource()) toast(err?.message || 'Could not read this clip.', { kind: 'error' });
@@ -82,13 +82,25 @@ export const openCutoutRefine = frameDialog(async (ctx, clipId = ctx.store.selec
   const { canvas } = frame;
   const aspect = canvas.width / canvas.height;
   // The model's matte for this frame.
-  const seg = h('canvas', { width: SEG_SIZE, height: SEG_SIZE });
-  seg.getContext('2d').drawImage(canvas, 0, 0, SEG_SIZE, SEG_SIZE);
-  const m = segment(seg);
-  if (!m) {
+  const { width: mw, height: mh, downsampleRatio } = computeMatteDims(canvas.width, canvas.height);
+  const seg = h('canvas', { width: mw, height: mh });
+  const segCtx = seg.getContext('2d', { willReadFrequently: true });
+  segCtx.drawImage(canvas, 0, 0, mw, mh);
+  const rgba = segCtx.getImageData(0, 0, mw, mh).data;
+  const tempSession = createMatteSession();
+  let rawMatte = null;
+  try {
+    rawMatte = await abortable(() => segmentFrame(rgba, mw, mh, tempSession, { downsampleRatio, flipY: false }), signal);
+  } finally {
+    tempSession.dispose();
+  }
+  if (!isCurrentSource()) return;
+  if (!rawMatte) {
     toast('Could not find people in this frame.', { kind: 'error' });
     return;
   }
+  const matteBytes = rawMatte.bytes ? Uint8ClampedArray.from(rawMatte.bytes) : quantizeMatte(rawMatte.data, new Uint8ClampedArray(rawMatte.data.length));
+  const m = { data: matteBytes, width: rawMatte.width, height: rawMatte.height };
 
   let strokes = normalizeStrokes(clip.cutout?.strokes);
   const [lo, hi] = matteWindow(clip.cutout || CUTOUT_DEFAULT);

@@ -855,18 +855,17 @@ describe('review page (reviewer flow)', () => {
     page.dispose();
   });
 
-  it('toggles a focused checkbox with Space instead of playing', async () => {
+  it('plays and pauses with Space even when a checkbox or button is focused', async () => {
     const { page, root } = await opened();
     const box = root.querySelector('#rv-show-resolved');
     box.focus();
     const e = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
     box.dispatchEvent(e);
-    expect(e.defaultPrevented).toBe(false);
-    expect(page.video.paused).toBe(true);
-    // Elsewhere Space still plays, and J/K/L work with the checkbox focused.
-    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+    expect(e.defaultPrevented).toBe(true);
     expect(page.video.paused).toBe(false);
-    page.video.pause();
+    // Space again pauses, and J/K/L work with the checkbox focused.
+    box.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+    expect(page.video.paused).toBe(true);
     page.seek(2_000_000);
     box.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', bubbles: true, cancelable: true }));
     expect(page.t).toBe(2_040_000);

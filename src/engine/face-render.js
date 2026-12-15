@@ -13,7 +13,7 @@
 import { detectFaces, faceModelReady, faceModelState, onFaceModelChange } from '../media/face-landmarks.js';
 import { HAIR_SIZE, segmentHair, hairModelReady, hairModelState, onHairModelChange } from '../media/hair-segmenter.js';
 import { trackFaces, warpPlan, packHandles, faceMasks, faceWidth, spotRadius, hairRegion } from './face-geometry.js';
-import { steadyMatte } from '../model/cutout.js';
+import { stabilizeBytes } from '../model/cutout.js';
 import { makeupMasks } from './makeup-geometry.js';
 import { poseModelReady, onPoseModelChange } from '../media/pose-landmarks.js';
 import { faceShapeAmounts, skinFixAmounts, hairColorOn, faceModelsFor, makeupAmounts } from '../model/retouch.js';
@@ -33,7 +33,13 @@ const makeCanvas = (w, h) => (typeof OffscreenCanvas === 'function' ? new Offscr
 /** The source time of a layer and a key that changes with the frame it shows. */
 export function frameOf(layer, info) {
   const src = info.source;
-  const sec = typeof src?.currentTime === 'number' ? src.currentTime : (layer.sourceTime || 0) / 1e6;
+  const sec = typeof info.mediaTime === 'number'
+    ? info.mediaTime
+    : typeof src?.__rvfcTime === 'number'
+      ? src.__rvfcTime
+      : typeof src?.currentTime === 'number'
+        ? src.currentTime
+        : (layer.sourceTime || 0) / 1e6;
   return { sec, key: `${info.key}|${info.version ?? ''}|${info.dynamic ? sec.toFixed(4) : ''}|${layer.sourceTime || 0}` };
 }
 
@@ -218,8 +224,8 @@ export class HairCache {
       return e || null;
     }
     if (!m) return e || null;
-    const near = e && Math.abs(e.sec - sec) < 0.25 && e.raw.length === m.data.length;
-    const raw = steadyMatte(m.data, near && e.rect.join() === rect.join() ? e.raw : null, 40);
+    const near = e && sec >= e.sec && (sec - e.sec) <= 0.25 && e.raw.length === m.data.length;
+    const raw = stabilizeBytes(m.data, near && e.rect.join() === rect.join() ? e.raw : null, 40);
     const luma = meanLuma(this.ctx.getImageData(0, 0, HAIR_SIZE, HAIR_SIZE).data, raw, HAIR_SIZE, HAIR_SIZE, m.width, m.height);
     if (!e) {
       e = { version: 0 };
@@ -274,8 +280,14 @@ export function rawTexture(comp, unit, key, version, w, h, internal, format, typ
   }
   gl.bindTexture(gl.TEXTURE_2D, t.tex);
   if (t.version !== version) {
-    comp._rawUpload(() => gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, data));
-    Object.assign(t, { version, w, h });
+    comp._rawUpload(() => {
+      if (t.w === w && t.h === h && t.internal === internal && t.format === format && t.type === type) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, format, type, data);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
+      }
+    });
+    Object.assign(t, { version, w, h, internal, format, type });
   }
   t.used = comp.frame;
   gl.activeTexture(gl.TEXTURE0);

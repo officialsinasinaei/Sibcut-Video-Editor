@@ -35,3 +35,11 @@ _Avoid_: Exporter, transcoder, encoder
 **Portable Bundle**:
 A self-contained `.zip` archive containing a **Project** and copies of all its **Media Assets** for backup or transfer between machines.
 _Avoid_: Exported project, archive
+
+**Cutout**:
+Automatic foreground extraction on a **Media Asset** that isolates a person from the background using a continuous **Alpha Matte**, optionally refined by user brush strokes.
+_Avoid_: Green screen, chroma key, mask
+
+**Alpha Matte**:
+A high-resolution, continuous per-pixel opacity map (`0` to `1`) representing foreground membership for **Cutout**, retouching, body effects, and selective color grading.
+_Avoid_: Binary mask, confidence blob

@@ -225,7 +225,7 @@ export function maskTab(view) {
     }
     if (type === 'text') {
       const id = `mask-text-${i}`;
-      const input = h('textarea.input.mask-text-input', { id, rows: 2, maxLength: 200, spellcheck: false }, m.text || '');
+      const input = h('textarea.input.mask-text-input', { id, rows: 2, maxLength: 200, spellcheck: false, dir: 'auto' }, m.text || '');
       input.addEventListener('input', () => editMask('Mask text', 'text', (t) => { t.text = input.value; }, false));
       input.addEventListener('change', () => view.store.seal());
       sub.bind(() => {

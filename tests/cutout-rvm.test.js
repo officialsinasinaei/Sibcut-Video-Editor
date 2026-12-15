@@ -1,0 +1,337 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+const segMocks = vi.hoisted(() => ({
+  state: 'ready',
+  segmentFrame: vi.fn(),
+  ready: vi.fn(async () => true),
+  disposeSpy: vi.fn(),
+  resetSpy: vi.fn(),
+  drawUpright: vi.fn(() => true),
+}));
+
+vi.mock('../src/media/segmenter.js', async (importOriginal) => {
+  const actual = await importOriginal();
+  let nextId = 1;
+  return {
+    ...actual,
+    segmenterState: () => segMocks.state,
+    ready: segMocks.ready,
+    createMatteSession: () => ({
+      id: `test-${nextId++}`,
+      pendingReset: true,
+      reset() {
+        this.pendingReset = true;
+        segMocks.resetSpy(this.id);
+      },
+      dispose() {
+        segMocks.disposeSpy(this.id);
+      },
+    }),
+    segmentFrame: segMocks.segmentFrame,
+  };
+});
+
+vi.mock('../src/engine/face-render.js', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    drawUpright: segMocks.drawUpright,
+  };
+});
+
+import * as cutoutModel from '../src/model/cutout.js';
+import { computeMatteDims, rgbaToNchw } from '../src/media/segmenter.js';
+import { LAYER_FS } from '../src/engine/shaders.js';
+import { MatteCache, prepareCutoutFrames } from '../src/engine/cutout.js';
+
+function makeFakeCache() {
+  const cache = new MatteCache();
+  const w = 512;
+  const h = 512;
+  const getImageData = vi.fn(() => ({ data: new Uint8ClampedArray(w * h * 4) }));
+  cache.input = { width: w, height: h };
+  cache.inputCtx = { getImageData };
+  cache.inputW = w;
+  cache.inputH = h;
+  return { cache, getImageData, w, h };
+}
+
+describe('RVM cutout architecture invariants', () => {
+  it('has completely removed legacy fillMatteHoles, shader band-aids, and dead uniforms', () => {
+    expect('fillMatteHoles' in cutoutModel).toBe(false);
+    expect(LAYER_FS).not.toMatch(/isWallLike/);
+    expect(LAYER_FS).not.toMatch(/refineAndDecontaminate/);
+    expect(LAYER_FS).not.toMatch(/u_matteTexel/);
+    expect(LAYER_FS).toMatch(/samplePersonMatte/);
+  });
+
+  it('computes fixed 512x512 matte dimensions for PP-MattingV2', () => {
+    expect(computeMatteDims(1920, 1080)).toEqual({ width: 512, height: 512, downsampleRatio: 1.0 });
+    expect(computeMatteDims(1080, 1920)).toEqual({ width: 512, height: 512, downsampleRatio: 1.0 });
+    expect(computeMatteDims(1280, 720)).toEqual({ width: 512, height: 512, downsampleRatio: 1.0 });
+    expect(computeMatteDims(320, 240)).toEqual({ width: 512, height: 512, downsampleRatio: 1.0 });
+  });
+
+  it('converts RGBA Uint8ClampedArray to normalized NCHW Float32Array [-1, 1]', () => {
+    const rgba = new Uint8ClampedArray([
+      255, 0, 0, 255,
+      0, 255, 0, 255,
+    ]);
+    const nchw = rgbaToNchw(rgba, 2, 1);
+    expect(nchw.length).toBe(6);
+    expect(nchw[0]).toBeCloseTo(1, 5);
+    expect(nchw[1]).toBeCloseTo(-1, 5);
+    expect(nchw[2]).toBeCloseTo(-1, 5);
+    expect(nchw[3]).toBeCloseTo(1, 5);
+    expect(nchw[4]).toBeCloseTo(-1, 5);
+    expect(nchw[5]).toBeCloseTo(-1, 5);
+  });
+});
+
+describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coalescing, and transitions', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    segMocks.state = 'ready';
+    segMocks.drawUpright.mockReturnValue(true);
+  });
+
+  it('preserves enclosed background pockets and continuous hair soft-alpha via prepare()', async () => {
+    const { cache, w, h } = makeFakeCache();
+    // Build a continuous alpha matte with a person torso/arms ring, soft 0.35 hair fringe, and 0.0 interior pocket.
+    const matte = new Float32Array(w * h);
+    for (let y = 2; y < 14; y++) {
+      for (let x = 2; x < 14; x++) matte[y * w + x] = 0.98;
+    }
+    matte[2 * w + 1] = 0.35; // soft hair strand
+    for (let y = 6; y < 10; y++) {
+      for (let x = 6; x < 10; x++) matte[y * w + x] = 0.0; // enclosed arms-on-hips pocket
+    }
+    segMocks.segmentFrame.mockResolvedValueOnce({ data: matte, width: w, height: h, inferenceMs: 12 });
+
+    const layer = { kind: 'media', clip: { id: 'c1' }, cutout: { feather: 25, shrink: 0, smooth: 0 } };
+    const info = { key: 'k1', dynamic: true, source: { currentTime: 0.0 }, width: w, height: h };
+    const entry = await cache.prepare(layer, info);
+
+    expect(entry).toBeTruthy();
+    // Bottom-to-top WebGL upload row order: row y maps to (h - 1 - y).
+    expect(entry.bytes[(h - 1 - 7) * w + 7]).toBe(0); // enclosed pocket stays 100% transparent
+    expect(entry.bytes[(h - 1 - 3) * w + 7]).toBe(250); // torso stays opaque
+    expect(entry.bytes[(h - 1 - 2) * w + 1]).toBe(Math.round(0.35 * 255)); // continuous soft hair alpha preserved
+
+    cache.dispose();
+    expect(segMocks.disposeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps recurrent state on sequential frames and calls session.reset() on backward seek and large jump', async () => {
+    const { cache, w, h } = makeFakeCache();
+    segMocks.segmentFrame.mockImplementation(async () => ({
+      data: new Float32Array(w * h).fill(0.5),
+      width: w,
+      height: h,
+      inferenceMs: 10,
+    }));
+
+    const layer = { kind: 'media', clip: { id: 'c1' }, cutout: { feather: 25, shrink: 0, smooth: 0 } };
+    const mkInfo = (t) => ({ key: 'k1', dynamic: true, source: { currentTime: t }, width: w, height: h });
+
+    await cache.prepare(layer, mkInfo(0.0));
+    expect(segMocks.resetSpy).toHaveBeenCalledTimes(1); // initial frame resets
+
+    await cache.prepare(layer, mkInfo(0.04)); // sequential forward (+40ms <= 0.25s)
+    expect(segMocks.resetSpy).toHaveBeenCalledTimes(1); // recurrent state kept!
+
+    await cache.prepare(layer, mkInfo(0.01)); // backward seek
+    expect(segMocks.resetSpy).toHaveBeenCalledTimes(2); // reset triggered!
+
+    await cache.prepare(layer, mkInfo(1.5)); // large forward jump (> 0.25s)
+    expect(segMocks.resetSpy).toHaveBeenCalledTimes(3); // reset triggered!
+    cache.dispose();
+  });
+
+  it('coalesces pending frames in get() without synchronous getImageData stalls and awaits in prepare()', async () => {
+    const { cache, getImageData, w, h } = makeFakeCache();
+    let resolveFirst;
+    segMocks.segmentFrame
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }))
+      .mockImplementation(async () => ({ data: new Float32Array(w * h).fill(0.8), width: w, height: h, inferenceMs: 8 }));
+
+    const layer = { kind: 'media', clip: { id: 'c1' }, cutout: { feather: 25, shrink: 0, smooth: 0 } };
+    const mkInfo = (t) => ({ key: 'k1', dynamic: true, source: { currentTime: t }, width: w, height: h });
+
+    // Frame 0 schedules on microtask: 0 synchronous getImageData calls!
+    expect(cache.get(layer, mkInfo(0.0))).toBeNull();
+    expect(getImageData).toHaveBeenCalledTimes(0);
+    await Promise.resolve();
+    expect(getImageData).toHaveBeenCalledTimes(1);
+
+    // Frames 1 and 2 arrive while inFlight: neither triggers synchronous getImageData!
+    expect(cache.get(layer, mkInfo(0.033))).toBeNull();
+    expect(cache.get(layer, mkInfo(0.066))).toBeNull();
+    expect(getImageData).toHaveBeenCalledTimes(1);
+
+    // Complete frame 0 and await export prepare() on frame 3
+    resolveFirst({ data: new Float32Array(w * h).fill(0.9), width: w, height: h, inferenceMs: 8 });
+    const prepared = await cache.prepare(layer, mkInfo(0.1));
+    expect(prepared).toBeTruthy();
+    expect(prepared.sec).toBeCloseTo(0.1, 5);
+    // Only 1 coalesced pending frame (0.066) + 1 prepare frame (0.1) ran after frame 0!
+    expect(segMocks.segmentFrame).toHaveBeenCalledTimes(3);
+    cache.dispose();
+  });
+
+  it('prepares cutout mattes inside transition layers during export', async () => {
+    const { cache, w, h } = makeFakeCache();
+    segMocks.segmentFrame.mockImplementation(async () => ({
+      data: new Float32Array(w * h).fill(0.75),
+      width: w,
+      height: h,
+      inferenceMs: 5,
+    }));
+
+    const comp = { _matteCache: cache };
+    const from = { kind: 'media', clip: { id: 'c-from', cutout: { feather: 25, shrink: 0, smooth: 0 } } };
+    const to = { kind: 'media', clip: { id: 'c-to', cutout: { feather: 25, shrink: 0, smooth: 0 } } };
+    const resolve = (l) => ({ key: l.clip.id, dynamic: true, source: { currentTime: 0.2 }, width: w, height: h });
+
+    await prepareCutoutFrames(comp, [{ kind: 'transition', from, to }], resolve);
+    expect(segMocks.segmentFrame).toHaveBeenCalledTimes(2);
+    expect(cache.entries.has('c-from')).toBe(true);
+    expect(cache.entries.has('c-to')).toBe(true);
+    cache.dispose();
+  });
+
+  it('enforces byte-budgeted LRU and zeroes evicted canvas memory while never returning wrong-frame mattes', async () => {
+    const { w, h } = makeFakeCache();
+    // 512x512 alpha = 262,144 B + thumb (192 B) + 100x100x4 owned canvas (40,000 B) ≈ 302 KB per packet.
+    const cache = new MatteCache({ maxBytes: 400_000 });
+    cache.input = { width: w, height: h };
+    cache.inputCtx = { getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4) }) };
+    cache.inputW = w;
+    cache.inputH = h;
+
+    segMocks.segmentFrame.mockImplementation(async () => ({
+      bytes: new Uint8Array(w * h).fill(200),
+      width: w,
+      height: h,
+      inferenceMs: 4,
+    }));
+
+    const layer = { kind: 'media', clip: { id: 'c1', cutout: { feather: 25, shrink: 0, smooth: 0 } } };
+    const canvas0 = { width: 100, height: 100 };
+    const canvas1 = { width: 100, height: 100 };
+
+    const p0 = await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: canvas0, ownsSourceCanvas: true, sec: 0, frameIdx: 0, width: 100, height: 100 });
+    expect(p0).toBeTruthy();
+    expect(cache.hasFrame('c1', 'a1', 0)).toBe(true);
+
+    // Storing packet 1 overflows 400 KB budget and must evict packet 0 + zero its canvas dimensions.
+    const p1 = await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: canvas1, ownsSourceCanvas: true, sec: 0.033, frameIdx: 1, width: 100, height: 100 });
+    expect(p1).toBeTruthy();
+    expect(cache.hasFrame('c1', 'a1', 0)).toBe(false);
+    expect(cache.hasFrame('c1', 'a1', 1)).toBe(true);
+    expect(canvas0.width).toBe(0);
+    expect(canvas0.height).toBe(0);
+    expect(cache.totalBytes).toBeLessThanOrEqual(400_000);
+
+    // Asking for evicted frame 0 via getExactPacket or get() must NEVER return frame 1's matte!
+    expect(cache.getExactPacket('c1', 'a1', 0, layer)).toBeNull();
+    expect(cache.get(layer, { key: 'vid:c1', source: { currentTime: 0 }, fps: 30, width: 100, height: 100 })).toBeNull();
+    cache.dispose();
+  });
+
+  it('shares compact asset alphas across clip splits, updates smooth lazily, caps frame window, and reconciles deletions', async () => {
+    const { w, h } = makeFakeCache();
+    // 2 frames of 1000x1000 canvas = 8 MB, exceeding 5 MB frame window while alpha budget stays 192 MB.
+    const cache = new MatteCache({ maxBytes: 200 * 1024 * 1024, maxFrameBytes: 5 * 1024 * 1024 });
+    cache.input = { width: w, height: h };
+    cache.inputCtx = { getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4) }) };
+    cache.inputW = w;
+    cache.inputH = h;
+
+    segMocks.segmentFrame
+      .mockResolvedValueOnce({ bytes: new Uint8Array(w * h).fill(100), width: w, height: h, inferenceMs: 2 })
+      .mockResolvedValueOnce({ bytes: new Uint8Array(w * h).fill(140), width: w, height: h, inferenceMs: 2 });
+
+    const asset = { id: 'asset-shared', width: 1000, height: 1000 };
+    const leftClip = { id: 'clip-left', cutout: { feather: 25, shrink: 0, smooth: 0 } };
+    const rightClip = { id: 'clip-right', cutout: { feather: 25, shrink: 0, smooth: 80 } };
+    const c0 = { width: 1000, height: 1000 };
+    const c1 = { width: 1000, height: 1000 };
+
+    await cache.inferFromCanvas({ clip: leftClip, cutout: leftClip.cutout, asset }, { assetId: asset.id, sourceCanvas: c0, ownsSourceCanvas: true, sec: 0, frameIdx: 0, width: 1000, height: 1000 });
+    await cache.inferFromCanvas({ clip: leftClip, cutout: leftClip.cutout, asset }, { assetId: asset.id, sourceCanvas: c1, ownsSourceCanvas: true, sec: 0.033, frameIdx: 1, width: 1000, height: 1000 });
+
+    // Frame window evicted c0 while keeping compact alpha 0 (< 600 KB total alphas).
+    expect(c0.width).toBe(0);
+    expect(cache.hasAlpha(asset.id, 0)).toBe(true);
+    expect(cache.hasAlpha(asset.id, 1)).toBe(true);
+    expect(cache.frameBytes).toBeLessThanOrEqual(5 * 1024 * 1024);
+    expect(cache.alphaBytes).toBeLessThan(600_000);
+
+    // A split/duplicate clip sharing asset-shared reuses alpha 1 with 0 ONNX calls and recomputes smooth lazily.
+    const c1Clone = { width: 100, height: 100 };
+    const pktRight = cache.pairCanvas({ clip: rightClip, cutout: rightClip.cutout, asset }, { assetId: asset.id, sourceCanvas: c1Clone, ownsSourceCanvas: true, sec: 0.033, frameIdx: 1, width: 100, height: 100 });
+    expect(pktRight).toBeTruthy();
+    expect(pktRight.bytes[0]).toBeLessThan(140); // stabilized toward frame 0's 100
+    expect(segMocks.segmentFrame).toHaveBeenCalledTimes(2);
+
+    // Reconcile drops removed clip entries & deleted assets.
+    cache.reconcile({ tracks: [{ clips: [rightClip] }], assets: { [asset.id]: asset } });
+    expect(cache.entries.has('clip-left')).toBe(false);
+    expect(cache.entries.has('clip-right')).toBe(true);
+    cache.reconcile({ tracks: [{ clips: [] }], assets: {} });
+    expect(cache.entries.size).toBe(0);
+    expect(cache.alphas.size).toBe(0);
+    cache.dispose();
+  });
+
+  it('evicts frames farthest from active playhead first while protecting active window and supporting scrubPreview bypass', async () => {
+    const { w, h } = makeFakeCache();
+    // Each alpha ~262 KB -> 850 KB alpha cap holds 3 alphas; storing 4th forces distance-weighted eviction.
+    const cache = new MatteCache({ maxBytes: 914_000, maxFrameBytes: 64_000 });
+    cache.protectedRadius = 60;
+    cache.input = { width: w, height: h };
+    cache.inputCtx = { getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4) }) };
+    cache.inputW = w;
+    cache.inputH = h;
+
+    segMocks.segmentFrame.mockImplementation(async (_r, width, height, _s, opts) => ({
+      bytes: new Uint8Array(width * height).fill(opts?.priority === 'urgent' ? 180 : 120),
+      width,
+      height,
+      inferenceMs: 3,
+    }));
+
+    const layer = { kind: 'media', clip: { id: 'c1', cutout: { feather: 25, shrink: 0, smooth: 0 } } };
+    const makeFakeCanvas = () => ({ width: 50, height: 50 });
+
+    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.67, frameIdx: 50, storeFrame: false, priority: 'urgent', seq: 1 });
+    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.70, frameIdx: 51, storeFrame: false, priority: 'urgent', seq: 2 });
+    cache.setPlayhead('a1', 51);
+    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 83.3, frameIdx: 2500, storeFrame: false, priority: 'background' });
+
+    // Storing frame 52 overflows 850 KB alpha cap -> must evict distant frame 2500 first, protecting near-playhead 50 & 51!
+    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.73, frameIdx: 52, storeFrame: false, priority: 'urgent', seq: 3 });
+    expect(cache.hasAlpha('a1', 2500)).toBe(false);
+    expect(cache.hasAlpha('a1', 50)).toBe(true);
+    expect(cache.hasAlpha('a1', 51)).toBe(true);
+    expect(cache.hasAlpha('a1', 52)).toBe(true);
+
+    // scrubPreview: true bypasses neighbor smoothing even when clip smooth > 0.
+    const smoothLayer = { kind: 'media', clip: { id: 'c1', cutout: { feather: 25, shrink: 0, smooth: 80 } } };
+    const clipEntry = cache._entry('c1');
+    const pktScrub = cache._buildPacket(clipEntry, smoothLayer, cache.alphas.get('a1|51'), null, { width: 50, height: 50, scrubPreview: true });
+    expect(pktScrub.bytes).toBe(pktScrub.rawAlpha);
+
+    // Verify dynamic budget adjusts scaling for low/high memory without mutating explicit fixedBudget caches.
+    const lowBudget = cache.constructor ? await import('../src/engine/cutout.js').then((m) => m.computeDynamicBudget({ totalMemMB: 4096, freeMemMB: 1024, width: 1920, height: 1080 })) : null;
+    expect(lowBudget.maxBytes).toBe(160 * 1024 * 1024);
+
+    // Canceled urgent call returning null does not crash or corrupt cache.
+    segMocks.segmentFrame.mockResolvedValueOnce(null);
+    const canceled = await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.77, frameIdx: 53, storeFrame: false, priority: 'urgent', seq: 4 });
+    expect(canceled).toBeNull();
+    expect(cache.hasAlpha('a1', 53)).toBe(false);
+    cache.dispose();
+  });
+});

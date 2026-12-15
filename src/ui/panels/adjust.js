@@ -24,24 +24,27 @@ const CATEGORIES = [
  * look (cache: look -> canvas): the grid is redrawn on every selection, and
  * rendering each tile again took tens of milliseconds per tile.
  */
-function setupPreview(ctx, setup, cache) {
-  const key = JSON.stringify([setup.adjust || null, setup.grade || null]);
+function setupPreview(ctx, setup, cache, category = 'layer') {
+  const key = JSON.stringify([category, setup.adjust || null, setup.grade || null]);
   const hit = cache?.get(key);
   if (hit) {
     const copy = h('canvas.tile-canvas', { width: hit.width, height: hit.height, 'aria-hidden': 'true' });
     copy.getContext('2d')?.drawImage(hit, 0, 0);
     return copy;
   }
-  const canvas = gradePreview(setup);
   const id = setup.grade?.lut?.id;
-  // A LUT still loading: kept once it has been drawn with it.
+  const maybeCache = (c) => {
+    if (c.drawn && c.assetReady && (!id || getLut(id))) cache?.set(key, c);
+  };
+  const canvas = gradePreview({ ...setup, category }, null, maybeCache);
+  // A LUT still loading: kept once both the LUT and category photo are ready.
   if (id && !getLut(id)) {
     loadLut(id, ctx.library).then((got) => {
       if (!got) return;
-      gradePreview(setup, canvas);
-      if (canvas.drawn) cache?.set(key, canvas);
+      gradePreview({ ...setup, category }, canvas, maybeCache);
+      maybeCache(canvas);
     });
-  } else if (canvas.drawn) cache?.set(key, canvas);
+  } else maybeCache(canvas);
   return canvas;
 }
 
@@ -94,7 +97,7 @@ export function adjustTab(ctx) {
   function renderLayer() {
     const t = tile({
       label: 'Custom color layer',
-      preview: setupPreview(ctx, {}, previews),
+      preview: setupPreview(ctx, {}, previews, 'layer'),
       onAdd: () => actions.addAdjustment(),
       drag: { kind: 'adjust' },
       addLabel: 'Add custom color layer',
@@ -118,7 +121,7 @@ export function adjustTab(ctx) {
       return removable(tile({
         label: e.name,
         sub: `${e.kind.toUpperCase()} ${e.size}`,
-        preview: setupPreview(ctx, setup, previews),
+        preview: setupPreview(ctx, setup, previews, 'luts'),
         active: clip?.grade?.lut?.id === e.id,
         onAdd: () => use(e.name, setup, (c) => applyLut(ctx, c.id, e)),
         drag: { kind: 'adjust', name: e.name, grade: setup.grade },
@@ -147,7 +150,7 @@ export function adjustTab(ctx) {
     hint.textContent = clip ? 'Click a preset to apply it to the selected clip.' : 'Click a preset to add it as a color layer, or select a clip first to apply it to that clip.';
     const tiles = list.map((p) => removable(tile({
       label: p.name,
-      preview: setupPreview(ctx, p, previews),
+      preview: setupPreview(ctx, p, previews, 'presets'),
       onAdd: () => use(p.name, p, (c) => applyPreset(ctx, c.id, p)),
       drag: { kind: 'adjust', name: p.name, adjust: p.adjust, grade: p.grade },
       addLabel: clip ? `Apply preset ${p.name} to clip` : `Add preset ${p.name} as a color layer`,

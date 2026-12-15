@@ -317,7 +317,25 @@ it('exports a compound window with the original child fades and silence outside 
   expect(ch[Math.round(2.75 * SR)]).toBe(0);
   for (const time of [0.75, 1, 1.25, 1.75, 2, 2.25]) {
     const original = time + 0.5;
-    const gain = original < 2 ? original / 2 : (4 - original) / 2;
+    const p = original < 2 ? original / 2 : (4 - original) / 2;
+    const gain = 0.5 * (1 - Math.cos(Math.PI * p));
     expect(ch[Math.round(time * SR)]).toBeCloseTo(0.25 * gain, 3);
   }
+});
+
+it('applies automatic equal-power (cos/sin) crossfade across overlapping transition clips without 3dB power dips', async () => {
+  // Two clips overlapping on [1s, 2s]: a is [0, 2s], b is [1s, 3s].
+  const a = makeClip('audio', { assetId: 'a', start: 0, duration: 2 * US });
+  const b = makeClip('audio', { assetId: 'b', start: US, duration: 2 * US });
+  const { p, openSource } = project([a, b], {
+    a: synth(SR, 5, () => 0.4),
+    b: synth(SR, 5, () => 0.4),
+  });
+  const { channels: [ch] } = await renderAudio(p, null, { sampleRate: SR, channels: 1, openSource });
+  // Before overlap: clip a at unity (0.4).
+  expect(ch[Math.round(0.5 * SR)]).toBeCloseTo(0.4, 3);
+  // Midpoint of overlap (1.5s): equal-power cos(pi/4) + sin(pi/4) = sqrt(2) * 0.4 > 0.4 (no 3dB dip).
+  expect(ch[Math.round(1.5 * SR)]).toBeCloseTo(0.4 * Math.SQRT2, 2);
+  // After overlap: clip b at unity (0.4).
+  expect(ch[Math.round(2.5 * SR)]).toBeCloseTo(0.4, 3);
 });

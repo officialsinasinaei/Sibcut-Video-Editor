@@ -5,8 +5,11 @@ vi.mock('../src/media/segmenter.js', () => {
   let state = 'idle';
   const listeners = new Set();
   return {
-    SEG_SIZE: 256,
-    segment: () => null,
+    SEG_SIZE: 1920,
+    computeMatteDims: (w, h) => ({ width: w || 640, height: h || 360, downsampleRatio: 0.25 }),
+    createMatteSession: () => ({ id: 'mock-1', r: null, reset() { this.r = null; }, dispose() {} }),
+    segmentFrame: () => Promise.resolve(null),
+    executionProvider: () => 'ort-node-cpu',
     ready: vi.fn(() => {
       state = 'loading';
       for (const fn of listeners) fn(state);
@@ -26,7 +29,7 @@ vi.mock('../src/media/segmenter.js', () => {
   };
 });
 
-import { CUTOUT_DEFAULT, normalizeCutout, normalizeStrokes, strokeOverride, applyOverride, matteWindow, steadyMatte } from '../src/model/cutout.js';
+import { CUTOUT_DEFAULT, normalizeCutout, normalizeStrokes, strokeOverride, applyOverride, matteWindow, stabilizeMatte, stabilizeBytes, quantizeMatte } from '../src/model/cutout.js';
 import { normalizeClip, makeClip, createProject } from '../src/model/project.js';
 import { captureAttributes, applyAttributes, attributeGroupsFor } from '../src/ui/organize-actions.js';
 import { usesCutout } from '../src/engine/cutout.js';
@@ -68,14 +71,24 @@ describe('cutout model', () => {
     }
   });
 
-  it('steadies small flicker but lets real motion through', () => {
-    const prev = new Uint8ClampedArray([100, 0, 255]);
-    const next = steadyMatte(new Uint8ClampedArray([110, 255, 250]), prev, 80);
-    expect(next[0]).toBeGreaterThan(100);
-    expect(next[0]).toBeLessThan(110);
-    expect(next[1]).toBe(255); // a jump from 0 to 255 is motion, not noise
-    expect(steadyMatte(new Uint8ClampedArray([110]), new Uint8ClampedArray([100]), 0)[0]).toBe(110);
-    expect(steadyMatte(new Uint8ClampedArray([110]), null, 80)[0]).toBe(110);
+  it('steadies small flicker continuously but lets real motion through', () => {
+    const prev = new Float32Array([0.4, 0.0, 1.0]);
+    const next = stabilizeMatte(new Float32Array([0.44, 1.0, 0.98]), prev, 80);
+    expect(next[0]).toBeGreaterThan(0.4);
+    expect(next[0]).toBeLessThan(0.41); // small jitter heavily damped
+    expect(next[1]).toBeGreaterThan(0.94); // jump from 0 to 1 is real motion, passes through
+    expect(stabilizeMatte(new Float32Array([0.44]), new Float32Array([0.4]), 0)[0]).toBeCloseTo(0.44, 5);
+    expect(stabilizeMatte(new Float32Array([0.44]), null, 80)[0]).toBeCloseTo(0.44, 5);
+
+    const bPrev = new Uint8ClampedArray([100, 0, 255]);
+    const bNext = stabilizeBytes(new Uint8ClampedArray([110, 255, 250]), bPrev, 80);
+    expect(bNext[0]).toBeGreaterThan(100);
+    expect(bNext[0]).toBeLessThan(104);
+    expect(bNext[1]).toBeGreaterThan(240);
+
+    const bytes = new Uint8Array(3);
+    quantizeMatte(new Float32Array([0.5, 0.0, 1.0]), bytes, new Float32Array([1.0, 0.0, -1.0]));
+    expect(Array.from(bytes)).toEqual([255, 0, 0]);
   });
 
   it('keeps valid brush strokes only', () => {

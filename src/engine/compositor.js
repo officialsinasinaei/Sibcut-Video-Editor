@@ -5,7 +5,7 @@
  * same for the on-screen player and the offscreen exporter.
  */
 import {
-  QUAD_VS, FULL_VS, LAYER_FS, COPY_FS, BLUR_FS, GRADE_FS, BLEND_FS, BLEND_MODE_INDEX,
+  QUAD_VS, FULL_VS, LAYER_FS, COPY_FS, BLUR_FS, GRADE_FS, BLEND_FS, PLACE_FS, BLEND_MODE_INDEX,
   transitionShader,
 } from './shaders.js';
 import { FILTERS } from '../model/catalog.js';
@@ -13,20 +13,66 @@ import { packGrade, effectiveAdjust, bakeCurves } from '../model/color.js';
 import { getLut } from './luts.js';
 import { bindLayerMask, drawLayerWithExtras } from './layer-extras.js';
 import { bindLayerMatte } from './cutout.js';
-import { effectPass, drawLayerWithEffects, freeClipFx } from './fx-render.js';
+import { effectPass, drawLayerWithEffects, freeClipFx, sweepClipFx, warmEffectProgram } from './fx-render.js';
 import { withFilterLook } from '../model/filter-looks.js';
 import { betweenTexture } from './slow-motion.js';
 import { processSource } from './source-fx.js';
 
 const FILTER_BY_ID = new Map(FILTERS.map((f) => [f.id, f]));
 const GRADE_KEYS = ['brightness', 'contrast', 'saturation', 'exposure', 'temperature', 'tint', 'highlights', 'shadows', 'fade', 'vignette', 'grain', 'sharpen', 'vibrance', 'whites', 'blacks', 'brilliance', 'clarity'];
+const GRADE_UNIFORM_KEYS = GRADE_KEYS.map((k) => `u_${k}`);
 /** Texture units of the grading lookups (layers use 0, blends and transitions 0 and 1). */
 const CURVES_UNIT = 4;
 const LUT_UNIT = 5;
+const ZERO_CROP = { l: 0, t: 0, r: 0, b: 0 };
+
+function hexToRgbInto(hex, out) {
+  const n = parseInt(String(hex || '#000000').slice(1), 16);
+  out[0] = ((n >> 16) & 255) / 255;
+  out[1] = ((n >> 8) & 255) / 255;
+  out[2] = (n & 255) / 255;
+  return out;
+}
 
 function hexToRgb(hex) {
-  const n = parseInt(String(hex || '#000000').slice(1), 16);
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+  return hexToRgbInto(hex, [0, 0, 0]);
+}
+
+/**
+ * Fill `out` with combined grading parameters for an Adjust set plus an optional
+ * filter at an intensity and the clip's optional grade (zero-allocation path).
+ */
+function gradeParamsInto(adjust, filter, grade, out, shadowTintScratch, highlightTintScratch) {
+  out.mono = 0;
+  out.splitAmount = 0;
+  shadowTintScratch[0] = 0; shadowTintScratch[1] = 0; shadowTintScratch[2] = 0;
+  highlightTintScratch[0] = 1; highlightTintScratch[1] = 1; highlightTintScratch[2] = 1;
+  out.shadowTint = shadowTintScratch;
+  out.highlightTint = highlightTintScratch;
+  out.ext = packGrade(grade);
+  const a = effectiveAdjust(adjust, grade);
+  for (let i = 0; i < GRADE_KEYS.length; i++) {
+    const k = GRADE_KEYS[i];
+    out[k] = a?.[k] || 0;
+  }
+  if (filter) {
+    const f = FILTER_BY_ID.get(filter.id);
+    const amt = (filter.intensity ?? 100) / 100;
+    if (f) {
+      for (let i = 0; i < GRADE_KEYS.length; i++) {
+        const k = GRADE_KEYS[i];
+        if (f.p[k]) out[k] += f.p[k] * amt;
+      }
+      if (f.p.mono) out.mono = f.p.mono * amt;
+      if (f.p.splitAmount) {
+        out.splitAmount = f.p.splitAmount * amt;
+        if (f.p.shadowTint) hexToRgbInto(f.p.shadowTint, out.shadowTint);
+        if (f.p.highlightTint) hexToRgbInto(f.p.highlightTint, out.highlightTint);
+      }
+      if (f.hsl || f.curves) out.ext = withFilterLook(out.ext, f, amt);
+    }
+  }
+  return out;
 }
 
 /**
@@ -35,24 +81,7 @@ function hexToRgb(hex) {
  * wheels, LUT: packed into ext, null when none of it is active).
  */
 export function gradeParams(adjust, filter, grade = null) {
-  const out = { mono: 0, splitAmount: 0, shadowTint: [0, 0, 0], highlightTint: [1, 1, 1], ext: packGrade(grade) };
-  const a = effectiveAdjust(adjust, grade);
-  for (const k of GRADE_KEYS) out[k] = a?.[k] || 0;
-  if (filter) {
-    const f = FILTER_BY_ID.get(filter.id);
-    const amt = (filter.intensity ?? 100) / 100;
-    if (f) {
-      for (const k of GRADE_KEYS) if (f.p[k]) out[k] += f.p[k] * amt;
-      if (f.p.mono) out.mono = f.p.mono * amt;
-      if (f.p.splitAmount) {
-        out.splitAmount = f.p.splitAmount * amt;
-        if (f.p.shadowTint) out.shadowTint = hexToRgb(f.p.shadowTint);
-        if (f.p.highlightTint) out.highlightTint = hexToRgb(f.p.highlightTint);
-      }
-      if (f.hsl || f.curves) out.ext = withFilterLook(out.ext, f, amt);
-    }
-  }
-  return out;
+  return gradeParamsInto(adjust, filter, grade, {}, [0, 0, 0], [1, 1, 1]);
 }
 
 const NEUTRAL = gradeParams(null, null);
@@ -76,6 +105,17 @@ export class Compositor {
     this.height = 0;
     this.projW = 1920;
     this.projH = 1080;
+    // Pre-allocated per-frame scratch objects/arrays to keep render() allocation-free.
+    this._mat3 = new Float32Array(9);
+    this._rgb = [0, 0, 0];
+    this._v4 = new Float32Array(4);
+    this._v3 = new Float32Array(3);
+    this._box = { cx: 0, cy: 0, w: 0, h: 0, skew: 0 };
+    this._fxTiming = { time: 0, duration: 0 };
+    this._shadowTint = [0, 0, 0];
+    this._highlightTint = [1, 1, 1];
+    this._gradeOut = gradeParams(null, null);
+    this._bgFake = { kind: 'media', x: 0, y: 0, rotation: 0, opacity: 1, blur: 0, scale: 1, sx: 1, sy: 1, skew: 0, masks: null, extras: null, enhance: null, crop: ZERO_CROP };
     if (canvas.addEventListener) {
       canvas.addEventListener('webglcontextlost', (e) => {
         e.preventDefault();
@@ -287,21 +327,37 @@ export class Compositor {
     return p;
   }
 
-  _set(p, name, ...v) {
+  _set(p, name, a, b, c, d) {
     const loc = p.u.get(name);
     if (loc === undefined || loc === null) return;
     const gl = this.gl;
-    const val = v[0];
-    if (Array.isArray(val) || val instanceof Float32Array) {
-      if (val.length === 9) gl.uniformMatrix3fv(loc, false, val);
-      else if (val.length === 4) gl.uniform4fv(loc, val);
-      else if (val.length === 3) gl.uniform3fv(loc, val);
-      else if (val.length === 2) gl.uniform2fv(loc, val);
+    if (b !== undefined) {
+      if (d !== undefined) {
+        if (gl.uniform4f) gl.uniform4f(loc, a, b, c, d);
+        else {
+          const v4 = this._v4 || (this._v4 = new Float32Array(4));
+          v4[0] = a; v4[1] = b; v4[2] = c; v4[3] = d;
+          gl.uniform4fv(loc, v4);
+        }
+      } else if (c !== undefined) {
+        if (gl.uniform3f) gl.uniform3f(loc, a, b, c);
+        else {
+          const v3 = this._v3 || (this._v3 = new Float32Array(3));
+          v3[0] = a; v3[1] = b; v3[2] = c;
+          gl.uniform3fv(loc, v3);
+        }
+      } else gl.uniform2f(loc, a, b);
       return;
     }
-    if (v.length === 2) gl.uniform2f(loc, v[0], v[1]);
-    else if (typeof val === 'boolean') gl.uniform1i(loc, val ? 1 : 0);
-    else gl.uniform1f(loc, val);
+    if (Array.isArray(a) || a instanceof Float32Array) {
+      if (a.length === 9) gl.uniformMatrix3fv(loc, false, a);
+      else if (a.length === 4) gl.uniform4fv(loc, a);
+      else if (a.length === 3) gl.uniform3fv(loc, a);
+      else if (a.length === 2) gl.uniform2fv(loc, a);
+      return;
+    }
+    if (typeof a === 'boolean') gl.uniform1i(loc, a ? 1 : 0);
+    else gl.uniform1f(loc, a);
   }
 
   _seti(p, name, v) {
@@ -343,17 +399,25 @@ export class Compositor {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      entry = { tex, version: null, w: 0, h: 0, used: 0 };
+      entry = { tex, version: null, w: 0, h: 0, srcW: 0, srcH: 0, used: 0 };
       this.textures.set(info.key, entry);
     }
     gl.bindTexture(gl.TEXTURE_2D, entry.tex);
     if (needsUpload) {
+      const srcW = info.source?.videoWidth || info.source?.naturalWidth || info.source?.displayWidth || info.source?.width || info.width || 0;
+      const srcH = info.source?.videoHeight || info.source?.naturalHeight || info.source?.displayHeight || info.source?.height || info.height || 0;
       try {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, info.source);
+        if (entry.ok && srcW > 0 && entry.srcW === srcW && entry.srcH === srcH && typeof gl.texSubImage2D === 'function') {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, info.source);
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, info.source);
+        }
         entry.version = info.version;
         entry.uploaded = this.frame;
         entry.w = info.width;
         entry.h = info.height;
+        entry.srcW = srcW;
+        entry.srcH = srcH;
         entry.ok = true;
       } catch (err) {
         // A frame that is not ready yet (or a tainted source) keeps the last good upload.
@@ -362,6 +426,46 @@ export class Compositor {
     }
     entry.used = this.frame;
     return entry;
+  }
+
+  /** Pre-compile WebGL programs referenced by `project` so FX, transitions, and blends never stutter on first paint. */
+  warmProjectPrograms(project) {
+    if (this.lost || !this.gl || !project?.tracks) return;
+    try {
+      this._program('layer', QUAD_VS, LAYER_FS);
+      this._program('copy', FULL_VS, COPY_FS);
+      let needBlend = false;
+      let needGrade = false;
+      let needClipPlace = false;
+      const fxIds = new Set();
+      const trIds = new Set();
+      const visitTracks = (tracks) => {
+        for (const track of tracks || []) {
+          if (!track || track.kind === 'audio' || track.hidden) continue;
+          if (track.kind === 'filter' || track.kind === 'adjust') needGrade = true;
+          for (const c of track.clips || []) {
+            if (!c || c.disabled) continue;
+            if (c.blend && c.blend !== 'normal') needBlend = true;
+            if (track.kind === 'effect' && c.effect) fxIds.add(c.effect);
+            if (c.effects?.length) {
+              needClipPlace = true;
+              for (const fx of c.effects) if (fx?.id) fxIds.add(fx.id);
+            }
+            if (c.transition?.id) trIds.add(c.transition.id);
+            for (const sl of c.transitionSlices || []) if (sl?.id) trIds.add(sl.id);
+            if (c.sequence?.tracks) visitTracks(c.sequence.tracks);
+          }
+        }
+      };
+      visitTracks(project.tracks);
+      if (needBlend) this._program('blend', FULL_VS, BLEND_FS);
+      if (needGrade) this._program('grade', FULL_VS, GRADE_FS);
+      if (needClipPlace) this._program('clipfx-place', QUAD_VS, PLACE_FS);
+      for (const id of fxIds) warmEffectProgram(this, id);
+      for (const id of trIds) this._transitionProgram(id);
+    } catch {
+      /* headless or partial mock GL in unit tests */
+    }
   }
 
   /** Drop textures not used for a while (sources that left the timeline). */
@@ -373,6 +477,8 @@ export class Compositor {
         this.textures.delete(key);
       }
     }
+    sweepClipFx(this, 120);
+    this._matteCache?.sweep?.();
   }
 
   releaseTexture(key) {
@@ -390,21 +496,27 @@ export class Compositor {
     const a = (rotationDeg * Math.PI) / 180;
     const c = Math.cos(a);
     const s = Math.sin(a);
-    return new Float32Array([
-      (2 * w * c) / W, (-2 * w * s) / H, 0,
-      (2 * (h * s - skew * c)) / W, (2 * (h * c + skew * s)) / H, 0,
-      (2 * cx) / W - 1, 1 - (2 * cy) / H, 1,
-    ]);
+    const m = this._mat3 || (this._mat3 = new Float32Array(9));
+    m[0] = (2 * w * c) / W;
+    m[1] = (-2 * w * s) / H;
+    m[2] = 0;
+    m[3] = (2 * (h * s - skew * c)) / W;
+    m[4] = (2 * (h * c + skew * s)) / H;
+    m[5] = 0;
+    m[6] = (2 * cx) / W - 1;
+    m[7] = 1 - (2 * cy) / H;
+    m[8] = 1;
+    return m;
   }
 
-  /** Layer box in project pixels. */
-  layerBox(layer, info) {
+  /** Fill `out` with the layer box in project pixels (zero-allocation). */
+  _layerBox(layer, info, out) {
     const W = this.projW;
     const H = this.projH;
     let bw;
     let bh;
     if (layer.kind === 'media') {
-      const crop = layer.crop || { l: 0, t: 0, r: 0, b: 0 };
+      const crop = layer.crop || ZERO_CROP;
       const dimensions = layer.pictureSize || info || layer;
       const sw = (dimensions.width || layer.width) * (1 - crop.l - crop.r);
       const sh = (dimensions.height || layer.height) * (1 - crop.t - crop.b);
@@ -415,11 +527,24 @@ export class Compositor {
       bw = info?.projW || 100;
       bh = info?.projH || 100;
     }
-    return { cx: W / 2 + layer.x * W, cy: H / 2 + layer.y * H, w: bw * layer.scale * (layer.sx ?? 1), h: bh * layer.scale * (layer.sy ?? 1), ...(layer.skew ? { skew: bh * layer.scale * layer.skew } : {}) };
+    out.cx = W / 2 + layer.x * W;
+    out.cy = H / 2 + layer.y * H;
+    out.w = bw * layer.scale * (layer.sx ?? 1);
+    out.h = bh * layer.scale * (layer.sy ?? 1);
+    out.skew = layer.skew ? bh * layer.scale * layer.skew : 0;
+    return out;
+  }
+
+  /** Layer box in project pixels. */
+  layerBox(layer, info) {
+    const out = { cx: 0, cy: 0, w: 0, h: 0 };
+    (this._layerBox || Compositor.prototype._layerBox).call(this, layer, info, out);
+    if (!layer.skew) delete out.skew;
+    return out;
   }
 
   _setGrade(p, g, time) {
-    for (const k of GRADE_KEYS) this._set(p, `u_${k}`, g[k]);
+    for (let i = 0; i < GRADE_KEYS.length; i++) this._set(p, GRADE_UNIFORM_KEYS[i], g[GRADE_KEYS[i]]);
     this._set(p, 'u_mono', g.mono);
     this._set(p, 'u_splitAmount', g.splitAmount);
     this._set(p, 'u_shadowTint', g.shadowTint);
@@ -468,21 +593,30 @@ export class Compositor {
     if (layer.removal || layer.enhance) entry = processSource(this, layer, info, entry, time);
     const gl = this.gl;
     const p = this._use(this._program('layer', QUAD_VS, LAYER_FS));
-    const box = this.layerBox(layer, info);
+    const box = this._layerBox(layer, info, this._box || (this._box = { cx: 0, cy: 0, w: 0, h: 0, skew: 0 }));
     this._set(p, 'u_matrix', this._matrix(box.cx, box.cy, box.w, box.h, layer.rotation, box.skew));
-    const crop = layer.kind === 'media' && layer.crop ? layer.crop : { l: 0, t: 0, r: 0, b: 0 };
-    this._set(p, 'u_uvRect', [crop.l, crop.b, 1 - crop.l - crop.r, 1 - crop.t - crop.b]);
+    const crop = layer.kind === 'media' && layer.crop ? layer.crop : ZERO_CROP;
+    this._set(p, 'u_uvRect', crop.l, crop.b, 1 - crop.l - crop.r, 1 - crop.t - crop.b);
     this._set(p, 'u_flip', layer.flipH ? 1 : 0, layer.flipV ? 1 : 0);
     this._set(p, 'u_opacity', layer.opacity);
     this._set(p, 'u_texel', 1 / Math.max(1, entry.w), 1 / Math.max(1, entry.h));
     this._set(p, 'u_blur', layer.blur > 0 ? layer.blur * 4 * Math.max(1, entry.w / 640) : 0);
     this._seti(p, 'u_premultiplied', 0);
-    const g = layer.kind === 'media' ? gradeParams(layer.adjust, layer.filter, layer.grade) : NEUTRAL;
+    const g = layer.kind === 'media'
+      ? gradeParamsInto(
+          layer.adjust,
+          layer.filter,
+          layer.grade,
+          this._gradeOut || (this._gradeOut = gradeParams(null, null)),
+          this._shadowTint || (this._shadowTint = [0, 0, 0]),
+          this._highlightTint || (this._highlightTint = [1, 1, 1]),
+        )
+      : NEUTRAL;
     this._setGrade(p, g, time);
     const ch = layer.chroma;
     this._seti(p, 'u_chroma', ch && ch.strength > 0 ? 1 : 0);
     if (ch) {
-      this._set(p, 'u_keyColor', hexToRgb(ch.color));
+      this._set(p, 'u_keyColor', hexToRgbInto(ch.color, this._rgb || (this._rgb = [0, 0, 0])));
       this._set(p, 'u_keyStrength', ch.strength);
       this._set(p, 'u_keySpill', ch.spill || 0);
     }
@@ -554,16 +688,24 @@ export class Compositor {
     const bg = settings.background || { type: 'color', color: '#000000' };
     const acc = this._target('acc0');
     this._into(acc);
-    const [r, g, b] = hexToRgb(bg.color);
+    const rgb = hexToRgbInto(bg.color, this._rgb || (this._rgb = [0, 0, 0]));
     if (bg.type !== 'blur') {
-      gl.clearColor(r, g, b, 1);
+      gl.clearColor(rgb[0], rgb[1], rgb[2], 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
       return;
     }
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     // Blur the bottom-most media layer scaled to cover the frame.
-    const first = layers.find((l) => l.kind === 'media') || layers.find((l) => l.kind === 'transition')?.from;
+    let first = null;
+    for (let i = 0; i < layers.length; i++) {
+      if (layers[i].kind === 'media') { first = layers[i]; break; }
+    }
+    if (!first) {
+      for (let i = 0; i < layers.length; i++) {
+        if (layers[i].kind === 'transition') { first = layers[i].from; break; }
+      }
+    }
     if (!first) return;
     const small = this._target('bgSmall', 0.25);
     this._into(small);
@@ -578,14 +720,28 @@ export class Compositor {
     const cover = Math.max(W / dimensions.width, H / dimensions.height);
     // No enhance either: sharpening a picture that is then blurred shows nothing, and at this
     // size it kept evicting the clip's own enhanced frame, which was then redone every frame.
-    const fake = { ...first, x: 0, y: 0, rotation: 0, opacity: 1, blur: 0, scale: 1, sx: 1, sy: 1, skew: 0, masks: null, extras: null, enhance: null, crop: { l: 0, t: 0, r: 0, b: 0 } };
+    const fake = this._bgFake || (this._bgFake = { kind: 'media', x: 0, y: 0, rotation: 0, opacity: 1, blur: 0, scale: 1, sx: 1, sy: 1, skew: 0, masks: null, extras: null, enhance: null, crop: ZERO_CROP });
+    Object.assign(fake, first);
     const fit = Math.min(W / dimensions.width, H / dimensions.height);
-    fake.scale = cover / fit;
+    fake.x = 0; fake.y = 0; fake.rotation = 0; fake.opacity = 1; fake.blur = 0;
+    fake.scale = cover / fit; fake.sx = 1; fake.sy = 1; fake.skew = 0;
+    fake.masks = null; fake.extras = null; fake.enhance = null; fake.crop = ZERO_CROP;
     this._drawLayer(fake, time);
     const blurred = this._blurInto(small.tex, this._target('bgA', 0.25), this._target('bgB', 0.25), (1 + (bg.blur ?? 0.5) * 3) * this.pxScale);
     this._into(acc);
     gl.disable(gl.BLEND);
     this._copy(blurred.tex);
+  }
+
+  _drawTransitionSide(target, layer, time) {
+    const gl = this.gl;
+    this._into(target);
+    gl.disable(gl.BLEND);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this._drawVisual(layer, time);
   }
 
   /**
@@ -601,12 +757,8 @@ export class Compositor {
     this._background(layers, settings, time);
     let acc = this._target('acc0');
     let alt = this._target('acc1');
-    const swap = () => {
-      const t = acc;
-      acc = alt;
-      alt = t;
-    };
-    for (const layer of layers) {
+    for (let i = 0; i < layers.length; i++) {
+      const layer = layers[i];
       if (layer.kind === 'media' || layer.kind === 'text' || layer.kind === 'sticker' || layer.kind === 'avatar') {
         const mode = BLEND_MODE_INDEX[layer.blend] || 0;
         if (mode === 0) {
@@ -632,20 +784,13 @@ export class Compositor {
           this._seti(p, 'u_src', 1);
           this._seti(p, 'u_mode', mode);
           this._fullPass(p);
-          swap();
+          const t = acc; acc = alt; alt = t;
         }
       } else if (layer.kind === 'transition') {
         const ta = this._target('trA');
         const tb = this._target('trB');
-        for (const [t, l] of [[ta, layer.from], [tb, layer.to]]) {
-          this._into(t);
-          gl.disable(gl.BLEND);
-          gl.clearColor(0, 0, 0, 0);
-          gl.clear(gl.COLOR_BUFFER_BIT);
-          gl.enable(gl.BLEND);
-          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-          this._drawVisual(l, time);
-        }
+        this._drawTransitionSide(ta, layer.from, time);
+        this._drawTransitionSide(tb, layer.to, time);
         this._into(acc);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -662,7 +807,23 @@ export class Compositor {
         this._into(alt);
         gl.disable(gl.BLEND);
         const p = this._use(this._program('grade', FULL_VS, GRADE_FS));
-        const g = layer.kind === 'filter' ? gradeParams(null, { id: layer.filter, intensity: layer.intensity }) : gradeParams(layer.adjust, null, layer.grade);
+        const g = layer.kind === 'filter'
+          ? gradeParamsInto(
+              null,
+              { id: layer.filter, intensity: layer.intensity },
+              null,
+              this._gradeOut || (this._gradeOut = gradeParams(null, null)),
+              this._shadowTint || (this._shadowTint = [0, 0, 0]),
+              this._highlightTint || (this._highlightTint = [1, 1, 1]),
+            )
+          : gradeParamsInto(
+              layer.adjust,
+              null,
+              layer.grade,
+              this._gradeOut || (this._gradeOut = gradeParams(null, null)),
+              this._shadowTint || (this._shadowTint = [0, 0, 0]),
+              this._highlightTint || (this._highlightTint = [1, 1, 1]),
+            );
         this._setGrade(p, g, time);
         this._set(p, 'u_mix', 1);
         this._set(p, 'u_texel', 1 / acc.w, 1 / acc.h);
@@ -670,10 +831,15 @@ export class Compositor {
         this._bindTex(0, acc.tex);
         this._seti(p, 'u_tex', 0);
         this._fullPass(p);
-        swap();
+        const t = acc; acc = alt; alt = t;
       } else if (layer.kind === 'effect') {
         const duration = layer.duration ?? layer.clip?.duration ?? 0;
-        if (effectPass(this, layer.effect, layer.params, acc, alt, { time: layer.local / 1e6, duration: duration / 1e6 })) swap();
+        const timing = this._fxTiming || (this._fxTiming = { time: 0, duration: 0 });
+        timing.time = layer.local / 1e6;
+        timing.duration = duration / 1e6;
+        if (effectPass(this, layer.effect, layer.params, acc, alt, timing)) {
+          const t = acc; acc = alt; alt = t;
+        }
       }
     }
     // Present.

@@ -9,6 +9,7 @@
 import { maskHalf, maskOutline } from './mask-shapes.js';
 import { maskHasShape } from '../model/masks.js';
 import { fontString } from './text.js';
+import { isRtlText } from './text-layout.js';
 
 /** Resolution steps for the long side of the mask image. */
 const SIZES = [128, 256, 384, 512, 768, 1024, 1536, 2048];
@@ -50,7 +51,7 @@ function fontReady(spec) {
   return ok;
 }
 
-const textFont = (m, size) => fontString({ font: m.font || 'Inter', bold: m.bold, italic: false }, size);
+const textFont = (m, size) => fontString({ font: m.font || 'Inter', bold: m.bold, italic: false }, size, m.text || '');
 
 /** Smallest size step covering the needed pixels. */
 export function maskResolution(need) {
@@ -152,6 +153,7 @@ function drawShape(ctx, m, SW, SH, k) {
     case 'text': {
       const lines = String(m.text || '').split('\n');
       ctx.font = textFont(m, 100);
+      if ('direction' in ctx) ctx.direction = isRtlText(m.text) ? 'rtl' : 'ltr';
       const widest = Math.max(1, ...lines.map((l) => ctx.measureText(l || ' ').width));
       const size = Math.max(1, Math.min((2 * a * 100) / widest, (2 * b) / (lines.length * 1.1)));
       ctx.font = textFont(m, size);

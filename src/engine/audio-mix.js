@@ -177,7 +177,7 @@ class SourceWindow {
  * in microseconds). win holds the clip's decoded source; the caller makes
  * sure it covers the needed range. Pure apart from mutating out.
  */
-export function mixClipInto(out, t0, sampleRate, clip, win) {
+export function mixClipInto(out, t0, sampleRate, clip, win, track = null) {
   const frames = out[0].length;
   const end = clip.start + clip.duration;
   const usPerSample = US / sampleRate;
@@ -235,7 +235,7 @@ export function mixClipInto(out, t0, sampleRate, clip, win) {
       }
     }
   }
-  mixGainRamps(out, t0, usPerSample, clip, sources, first, i1);
+  mixGainRamps(out, t0, usPerSample, clip, sources, first, i1, track);
 }
 
 /**
@@ -243,18 +243,18 @@ export function mixClipInto(out, t0, sampleRate, clip, win) {
  * out[first..i1) with the clip's gain (volume, keyframes, fades) ramped per
  * block; runs of equal gain collapse into one call.
  */
-function mixGainRamps(out, t0, usPerSample, clip, sources, first, i1) {
+function mixGainRamps(out, t0, usPerSample, clip, sources, first, i1, track = null) {
   const nOut = out.length;
   const tAt = (i) => t0 + i * usPerSample;
   let b = first;
   while (b < i1) {
     let e = Math.min(i1, b + GAIN_BLOCK);
-    const g0 = gainAt(clip, tAt(b));
-    let g1 = gainAt(clip, tAt(e - 1));
+    const g0 = gainAt(clip, tAt(b), track);
+    let g1 = gainAt(clip, tAt(e - 1), track);
     if (g0 === g1) {
       while (e < i1) {
         const ne = Math.min(i1, e + GAIN_BLOCK);
-        if (gainAt(clip, tAt(ne - 1)) !== g0) break;
+        if (gainAt(clip, tAt(ne - 1), track) !== g0) break;
         e = ne;
       }
       g1 = g0;
@@ -404,7 +404,7 @@ export class ClipStream {
 }
 
 /** Mix a clip through its ClipStream into out (as mixClipInto, for processed clips). */
-function mixStreamInto(out, t0, gBase, sampleRate, clip, win, stream) {
+function mixStreamInto(out, t0, gBase, sampleRate, clip, win, stream, track = null) {
   const frames = out[0].length;
   const usPerSample = US / sampleRate;
   const end = clip.start + clip.duration;
@@ -417,7 +417,7 @@ function mixStreamInto(out, t0, gBase, sampleRate, clip, win, stream) {
     for (let i = 0; i < L.length; i++) L[i] = (L[i] + R[i]) * 0.5;
     sources = [L];
   } else sources = out.map((_, c) => (c === 0 ? L : R));
-  mixGainRamps(out, t0, usPerSample, clip, sources, i0, i1);
+  mixGainRamps(out, t0, usPerSample, clip, sources, i0, i1, track);
 }
 
 /**
@@ -433,9 +433,10 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
   const total = Math.max(0, Math.round(((stop - start) * sampleRate) / US));
   const chunk = Math.max(GAIN_BLOCK, Math.round(chunkSeconds * sampleRate));
   const open = openSource || mediabunnyOpener(library, { signal });
+  const trackOf = new Map();
   const clips = audibleClips(project)
-    .map(({ clip }) => clip)
-    .filter((c) => c.start < stop && c.start + c.duration > start && project.assets[c.assetId])
+    .filter(({ clip: c }) => c.start < stop && c.start + c.duration > start && project.assets[c.assetId])
+    .map(({ clip, track }) => { trackOf.set(clip, track); return clip; })
     .sort((a, b) => a.start - b.start);
   const sources = new Map(); // assetId -> Promise<source | null>
   const active = new Map(); // clipId -> { clip, win, iter, done }
@@ -510,8 +511,8 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
           if (r.done) st.done = true;
           else win.put(r.value);
         }
-        if (st.stream) mixStreamInto(out, t0, done, sampleRate, clip, win, st.stream);
-        else mixClipInto(out, t0, sampleRate, clip, win);
+        if (st.stream) mixStreamInto(out, t0, done, sampleRate, clip, win, st.stream, trackOf.get(clip));
+        else mixClipInto(out, t0, sampleRate, clip, win, trackOf.get(clip));
         const firstSec = (clip.in + st.map(Math.max(0, t1 - clip.start))) / US;
         if (win.started) win.dropBefore(Math.min(firstSec * win.rate - 4, st.stream ? st.stream.keepFrom(win) : Infinity));
       }

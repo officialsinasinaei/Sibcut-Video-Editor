@@ -2,6 +2,10 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { EditorStore } from '../src/model/store.js';
 import { Player } from '../src/engine/player.js';
+import { TimelineClock } from '../src/engine/timeline-clock.js';
+import { FrameCache, MAX_VIDEO_CACHE_BYTES } from '../src/engine/frame-cache.js';
+import { Compositor } from '../src/engine/compositor.js';
+import { sweepClipFx } from '../src/engine/fx-render.js';
 import { MediaPool } from '../src/engine/media-pool.js';
 import { evaluate } from '../src/engine/scene.js';
 import { addClip, setTransition, setSpeed } from '../src/model/timeline.js';
@@ -377,6 +381,296 @@ describe('a jump during playback on a file that seeks slowly', () => {
     expect(r.seeks).toBeLessThanOrEqual(4);
     // Within what playback tolerates without seeking again.
     expect(r.lag).toBeLessThan(0.2);
+  });
+});
+
+describe('deterministic cutout transport state machine', () => {
+  it('increments _epoch, cancels raf, pauses pool, and halts cleanly on pause()', () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 5));
+    const { player } = setup(p);
+    player.compositor = { _matteCache: null, resize() {}, render() { return true; }, dispose() {} };
+    player.state = 'playing';
+    player.raf = 42;
+    const cancelSpy = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+    const epochBefore = player._epoch;
+    player.pause();
+    expect(player.state).toBe('paused');
+    expect(player.playing).toBe(false);
+    expect(player._epoch).toBe(epochBefore + 1);
+    expect(cancelSpy).toHaveBeenCalledWith(42);
+    expect(player.raf).toBe(0);
+    cancelSpy.mockRestore();
+  });
+
+  it('transitions cleanly through buffering -> playing with audio paused until ready, and tracks scrubbing', () => {
+    const p = fixture();
+    const c = clip('video', 0, 5);
+    c.cutout = { feather: 25, shrink: 0, smooth: 40 };
+    onMain(p, c);
+    const { player, entries } = setup(p);
+    player.playing = false;
+    player.compositor = { _matteCache: { hasFrame: () => false, totalBytes: 0, maxBytes: 1e9, dispose() {} }, resize() {}, render() { return true; }, dispose() {} };
+    player._startVideoProducer = vi.fn();
+
+    player.play();
+    expect(player.state).toBe('buffering');
+    expect(player.playing).toBe(true);
+    // Audio elements remain strictly paused while buffering.
+    expect([...entries.values()].every((e) => e.el.paused)).toBe(true);
+
+    const epoch = player._epoch;
+    player._enterPlaying(epoch);
+    expect(player.state).toBe('playing');
+    expect([...entries.values()][0].el.paused).toBe(false);
+
+    player.beginScrub();
+    expect(player.state).toBe('scrubbing');
+    expect(player.playing).toBe(false);
+    expect([...entries.values()][0].el.paused).toBe(true);
+
+    player.endScrub();
+    expect(player.state).toBe('paused');
+  });
+
+  it('transitions cleanly to paused and emits play:false at end of cutout playback without buffering livelock, and restarts on play()', () => {
+    const p = fixture();
+    const c = clip('video', 0, 3.44);
+    c.cutout = { feather: 25, shrink: 0, smooth: 40 };
+    onMain(p, c);
+    const { player } = setup(p);
+    player.compositor = { _matteCache: { hasFrame: () => false, reconcile() {}, totalBytes: 0, maxBytes: 1e9, dispose() {} }, resize() {}, render() { return true; }, dispose() {} };
+    player._startVideoProducer = vi.fn();
+
+    const playEvents = [];
+    player.on('play', (ev) => playEvents.push(ev.playing));
+
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      player.state = 'playing';
+      player.clockStart = 1000;
+      player.timeStart = 3_400_000;
+      player._startWait = null;
+
+      // Cross end-of-clip (3_440_000us) even though boundary matte is uncached: must pause cleanly, never enter buffering.
+      now = 1060;
+      player._tick();
+      expect(player.state).toBe('paused');
+      expect(player.playing).toBe(false);
+      expect(playEvents).toEqual([false]);
+
+      // Stopping slightly inside final frame still rewinds cleanly to 0 on play().
+      player.store.seek(3_433_333);
+      player.play();
+      expect(player.store.time).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('snapshots already-decoded video element immediately without blocking on FrameSource._open', async () => {
+    const p = fixture();
+    const c = clip('video', 0, 10);
+    c.cutout = { feather: 25, shrink: 0, smooth: 0 };
+    onMain(p, c);
+    const { player, entries } = setup(p);
+    await Promise.resolve(); // flush constructor microtask before attaching mock compositor
+    player.playing = false;
+    player.state = 'paused';
+    const inferCalls = [];
+    const decodeExactSpy = vi.spyOn(player.frames, 'decodeExact').mockResolvedValue(null);
+    vi.spyOn(player.frames, 'isReady').mockReturnValue(false);
+    vi.spyOn(player.frames, 'request').mockImplementation(() => {});
+
+    player.compositor = {
+      _matteCache: {
+        setPlayhead: vi.fn(),
+        hasFrame: () => false,
+        hasAlpha: () => false,
+        pairCanvas: vi.fn(),
+        inferFromCanvas: async (_l, opts) => { inferCalls.push(opts); return { key: 'a|0', sourceCanvas: opts.sourceCanvas }; },
+        reconcile() {},
+        dispose() {},
+      },
+      resize() {},
+      render() { return true; },
+      dispose() {},
+    };
+
+    const fakeEl = { currentTime: 0, seeking: false, readyState: 4, videoWidth: 1920, videoHeight: 1080 };
+    const origCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, 'createElement').mockImplementation((tag) => {
+      if (tag === 'canvas') return { width: 0, height: 0, getContext: () => ({ drawImage: vi.fn() }) };
+      return origCreate(tag);
+    });
+    player._frameElements = new Map([[c.id, { el: fakeEl }]]);
+    try {
+      player._requestCutoutFrame({ clip: c, cutout: c.cutout }, { id: 'a1', width: 1920, height: 1080 }, 0, 0);
+      await player._cutoutJobs.get(c.id).inFlight;
+      expect(inferCalls).toHaveLength(1);
+      expect(inferCalls[0].priority).toBe('urgent');
+      expect(decodeExactSpy).not.toHaveBeenCalled();
+    } finally {
+      createSpy.mockRestore();
+      void entries;
+    }
+  });
+});
+
+describe('v1 TimelineClock and FrameCache Four Laws', () => {
+  it('locks TimelineClock to running AudioContext.currentTime, falls back monotonically, and quantizes frames', () => {
+    const clock = new TimelineClock();
+    const audioCtx = { state: 'running', currentTime: 10.0 };
+    clock.start(1_000_000, 500, audioCtx);
+    audioCtx.currentTime = 10.5;
+    // Ignores jittery performance.now when live AudioContext clock is running
+    expect(clock.currentUs(900, audioCtx)).toBeCloseTo(1_500_000, -1);
+    const q = clock.quantize(1_512_000, 30);
+    expect(q.frameIdx).toBe(45);
+    expect(q.timeUs).toBe(1_500_000);
+
+    // Suspended audio context cleanly falls back to monotonic performance.now
+    audioCtx.state = 'suspended';
+    clock.start(0, 1000, audioCtx);
+    expect(clock.currentUs(1250, audioCtx)).toBe(250_000);
+  });
+
+  it('keys FrameCache strictly by (sourceId, frameIdx), separates meta, caps <= 256MB, and evicts farthest with canvas release', () => {
+    expect(MAX_VIDEO_CACHE_BYTES).toBe(256 * 1024 * 1024);
+    // 100x100 RGBA canvas = 40,000 B -> maxBytes 100,000 B holds 2 pixel canvases while retaining lightweight meta
+    const fc = new FrameCache({ maxBytes: 100_000 });
+    fc.protectedRadius = 20;
+    const c10 = { width: 100, height: 100 };
+    const c2000 = { width: 100, height: 100 };
+    const c11 = { width: 100, height: 100 };
+
+    fc.setPlayhead('assetA', 10);
+    fc.set('assetA', 10, { canvas: c10, sec: 0.333, ts: 0.333 });
+    fc.set('assetA', 2000, { canvas: c2000, sec: 66.667, ts: 66.667 });
+    fc.set('assetA', 11, { canvas: c11, sec: 0.367, ts: 0.367 });
+
+    // Distant frame 2000 must be evicted & zeroed, protecting near-playhead 10 & 11
+    expect(fc.has('assetA', 2000)).toBe(false);
+    expect(c2000.width).toBe(0);
+    expect(c2000.height).toBe(0);
+    expect(fc.has('assetA', 10)).toBe(true);
+    expect(fc.has('assetA', 11)).toBe(true);
+    // Law 1: compact metadata survives pixel eviction
+    expect(fc.getMeta('assetA', 2000)?.frameIdx).toBe(2000);
+    // Law 3: any clip ID sharing assetA reuses exact (assetA, 10)
+    expect(fc.getExact('assetA', 10)?.canvas).toBe(c10);
+    expect(fc.frameBytes).toBeLessThanOrEqual(100_000);
+    fc.dispose();
+  });
+});
+
+describe('v2 Multi-Track and FX Optimization', () => {
+  it('assigns distinct WebGL texture keys (fc:<clipId>) to simultaneous multi-track clips sharing one assetId', () => {
+    const p = fixture();
+    const cMain = clip('video', 0, 10, { id: 'cMain', assetId: 'vid' });
+    const cPip = clip('video', 0, 10, { id: 'cPip', assetId: 'vid', in: 4 * 1e6 });
+    onMain(p, cMain);
+    p.tracks.unshift({ id: 'tOverlay', kind: 'video', locked: false, hidden: false, muted: false, clips: [cPip] });
+    const { player } = setup(p);
+    player._useUnifiedVideoDecoder = () => true;
+
+    const canvasA = { width: 640, height: 360 };
+    const canvasB = { width: 640, height: 360 };
+    player.frameCache.set('vid', 30, { canvas: canvasA, sec: 1.0, ts: 1.0 });
+    player.frameCache.set('vid', 150, { canvas: canvasB, sec: 5.0, ts: 5.0 });
+
+    const asset = p.assets.vid;
+    const infoMain = player._resolve({ kind: 'media', clip: cMain, asset, sourceTime: 1e6, trackIndex: 1 });
+    const infoPip = player._resolve({ kind: 'media', clip: cPip, asset, sourceTime: 5e6, trackIndex: 0 });
+
+    expect(infoMain.key).toBe('fc:cMain');
+    expect(infoPip.key).toBe('fc:cPip');
+    expect(infoMain.key).not.toBe(infoPip.key);
+    expect(infoMain.source).toBe(canvasA);
+    expect(infoPip.source).toBe(canvasB);
+  });
+
+  it('pre-warms project FX/transition/blend shaders and sweeps stale pooled FBO targets cleanly', () => {
+    const compiled = [];
+    const deleted = [];
+    const fakeComp = {
+      lost: false,
+      gl: {},
+      frame: 200,
+      programs: new Map(),
+      _program(k) { compiled.push(k); return { prog: k, u: new Map() }; },
+      _transitionProgram(id) { compiled.push(`tr:${id}`); },
+    };
+    const p = fixture();
+    const c = clip('video', 0, 10, {
+      id: 'cFx',
+      blend: 'screen',
+      transition: { id: 'mix', duration: 500_000 },
+      effects: [{ id: 'vignette', params: { strength: 50 } }],
+    });
+    onMain(p, c);
+    p.tracks.unshift({ id: 'tFlt', kind: 'filter', clips: [{ id: 'f1', filter: 'teal-orange' }] });
+    Compositor.prototype.warmProjectPrograms.call(fakeComp, p);
+
+    expect(compiled).toEqual(expect.arrayContaining(['layer', 'copy', 'blend', 'grade', 'clipfx-place', 'fx:vignette', 'tr:mix']));
+
+    const stale = { fb: 'fb1', tex: 'tex1', used: 20, _slot: 'a', _dimKey: 100 };
+    const fresh = { fb: 'fb2', tex: 'tex2', used: 190, _slot: 'a', _dimKey: 200 };
+    const slotMap = new Map([[100, stale], [200, fresh]]);
+    const poolComp = {
+      frame: 200,
+      gl: { deleteFramebuffer: (x) => deleted.push(x), deleteTexture: (x) => deleted.push(x) },
+      clipFxPool: new Map([['a:10x10', stale], ['a:20x20', fresh]]),
+      _poolBySlot: new Map([['a', slotMap]]),
+    };
+    sweepClipFx(poolComp, 120);
+    expect(deleted).toEqual(['fb1', 'tex1']);
+    expect(poolComp.clipFxPool.has('a:10x10')).toBe(false);
+    expect(poolComp.clipFxPool.has('a:20x20')).toBe(true);
+    expect(slotMap.has(100)).toBe(false);
+    expect(slotMap.has(200)).toBe(true);
+  });
+});
+
+describe('v3 Heavy AI Cutout Unification & Zero-Reinference Sliders', () => {
+  it('shares FrameCache sourceCanvas directly with MatteCache.getAlphaPacket without duplicating video pixels', () => {
+    const p = fixture();
+    const c = clip('video', 0, 10, { id: 'cCut', assetId: 'vid', cutout: { feather: 25, shrink: 0, smooth: 40 } });
+    onMain(p, c);
+    const { player } = setup(p);
+    player._useUnifiedVideoDecoder = () => true;
+
+    const sharedCanvas = { width: 1280, height: 720 };
+    player.frameCache.set('vid', 30, { canvas: sharedCanvas, sec: 1.0, ts: 1.0 });
+
+    const mc = {
+      alphas: new Map([['vid|30', { key: 'vid|30', assetId: 'vid', frameIdx: 30, w: 512, h: 512, modelAlpha: new Uint8Array(512 * 512), version: 7 }]]),
+      frameBytes: 0,
+      setPlayhead: vi.fn(),
+      getAlphaPacket(clipId, assetId, idx, layer, info) {
+        const al = this.alphas.get(`${assetId}|${idx}`);
+        return al ? { key: al.key, clipId, w: al.w, h: al.h, bytes: al.modelAlpha, version: al.version, sourceCanvas: info.sourceCanvas, sec: info.sec } : null;
+      },
+      reconcile: vi.fn(),
+      dispose: vi.fn(),
+    };
+    player.compositor = { _matteCache: mc, warmProjectPrograms: vi.fn(), resize: vi.fn(), render: () => true, dispose: vi.fn() };
+
+    const res = player._resolve({ kind: 'media', clip: c, asset: p.assets.vid, sourceTime: 1e6, trackIndex: 0 });
+    expect(res).toBeTruthy();
+    expect(res.key).toBe('vid:cCut');
+    expect(res.source).toBe(sharedCanvas);
+    expect(mc.frameBytes).toBe(0);
+
+    // Slider-only edits (Edge softness / Edge position / opacity) must NOT abort background wave (_bgGen) or re-reconcile
+    const genBefore = player._bgGen;
+    mc.reconcile.mockClear();
+    player.store.update('Edit Cutout Slider', (proj) => {
+      proj.tracks[0].clips[0].cutout = { feather: 70, shrink: 12, smooth: 40 };
+    });
+    expect(player._bgGen).toBe(genBefore);
+    expect(mc.reconcile).not.toHaveBeenCalled();
   });
 });
 

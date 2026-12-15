@@ -1,4 +1,13 @@
+import { webcrypto } from 'node:crypto';
+import { CompressionStream, DecompressionStream, ReadableStream, TransformStream } from 'node:stream/web';
 // jsdom lacks a few browser APIs the app touches.
+if (!globalThis.crypto?.subtle) {
+  Object.defineProperty(globalThis, 'crypto', { value: webcrypto, configurable: true });
+}
+if (!globalThis.CompressionStream) globalThis.CompressionStream = CompressionStream;
+if (!globalThis.DecompressionStream) globalThis.DecompressionStream = DecompressionStream;
+if (!globalThis.ReadableStream) globalThis.ReadableStream = ReadableStream;
+if (!globalThis.TransformStream) globalThis.TransformStream = TransformStream;
 if (!globalThis.URL.createObjectURL) globalThis.URL.createObjectURL = () => 'blob:test';
 if (!globalThis.URL.revokeObjectURL) globalThis.URL.revokeObjectURL = () => {};
 if (!globalThis.ResizeObserver) {

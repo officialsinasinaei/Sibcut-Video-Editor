@@ -146,9 +146,33 @@ describe('effect parameters', () => {
     expect(effectIsOff('bloom', { strength: 0 })).toBe(true);
     expect(effectIsOff('bloom', { strength: 1 })).toBe(false);
     expect(effectIsOff('bloom', {})).toBe(false);
-    // Effects whose strength 0 still does something are never skipped.
-    expect(effectIsOff('black-white', { strength: 0 })).toBe(false);
+    expect(effectIsOff('black-white', { strength: 0 })).toBe(true);
+    expect(effectIsOff('dither', { size: 0 })).toBe(true);
     expect(effectIsOff('dither', {})).toBe(false);
+  });
+
+  it('enforces True Zero (0%), True 100%, and monotonic Strength across the entire Effects catalog', () => {
+    // Discrete mode selectors / dual-axis frame effects are the only exceptions to single-key zeroOff.
+    const DISCRETE_OR_DUAL = new Set(['mirror', 'split-screen', 'rounded-frame']);
+    for (const e of EFFECTS) {
+      const defs = effectParamDefs(e.id);
+      const z = defs.find((d) => d.zeroOff);
+      if (DISCRETE_OR_DUAL.has(e.id)) continue;
+      expect(z, `${e.id} must have zeroOff: true on its intensity param`).toBeTruthy();
+      expect(effectIsOff(e.id, { [z.key]: 0 }), `${e.id} at 0% must be bypassed`).toBe(true);
+      expect(effectIsOff(e.id, { [z.key]: 1 }), `${e.id} at 1% must be active`).toBe(false);
+      expect(effectIsOff(e.id, { [z.key]: 100 }), `${e.id} at 100% must be active`).toBe(false);
+
+      // Monotonic 0% -> 25% -> 50% -> 75% -> 100% uniform curve.
+      const curve = [0, 25, 50, 75, 100].map((v) => Object.fromEntries(effectUniforms(e.id, { [z.key]: v }))[`u_${z.key}`]);
+      expect(curve).toEqual([0, 0.25, 0.5, 0.75, 1]);
+
+      // No hardcoded non-zero floor on u_strength in the shader body.
+      if (z.key === 'strength') {
+        const body = S.EFFECT_SHADERS[e.id].replace(/\/\/[^\n]*/g, '');
+        expect(body, `${e.id} has hardcoded floor on u_strength`).not.toMatch(/0\.\d+\s*\+\s*(?:0\.\d+\s*\*\s*)?u_strength\b/);
+      }
+    }
   });
 
   it('turns params into shader uniforms', () => {

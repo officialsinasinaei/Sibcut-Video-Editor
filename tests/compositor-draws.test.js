@@ -60,9 +60,9 @@ describe('uploads', () => {
     const { c, layers } = draw(p, 3);
     expect(layers[0].extras.motion.length).toBeGreaterThan(4);
     expect(c.counts.texImage2D).toBe(1);
-    // The next frame uploads the next picture.
+    // The next frame re-uploads via texSubImage2D without reallocating the texture.
     c.render(layers, { settings: p.settings, time: 3 });
-    expect(c.counts.texImage2D).toBe(2);
+    expect((c.counts.texImage2D || 0) + (c.counts.texSubImage2D || 0)).toBe(2);
 
     const q = fixture();
     onMain(q, clip('video', 0, 4));

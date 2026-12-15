@@ -2,6 +2,10 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   base: './',
+  assetsInclude: ['**/*.onnx'],
+  optimizeDeps: {
+    exclude: ['onnxruntime-web'],
+  },
   build: {
     target: 'es2022',
     cssTarget: 'safari16',
@@ -22,6 +26,6 @@ export default defineConfig({
     setupFiles: ['tests/setup.js'],
     // Accessibility scans of whole panels and the audio and optical flow
     // renders take a few seconds each; leave room on busy machines.
-    testTimeout: 30_000,
+    testTimeout: 60_000,
   },
 });

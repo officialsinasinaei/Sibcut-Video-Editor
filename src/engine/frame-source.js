@@ -1,16 +1,33 @@
 /**
  * Exact frames decoded with WebCodecs (through Mediabunny) for the preview.
- * Used when a media element cannot show the wanted frame yet: while it is
- * still loading or seeking (fast scrubbing), or when the browser defers
- * media loading. Keeps one decoder per file and coalesces requests so only
- * the latest wanted time is decoded.
- *
- * Also hands out pairs of consecutive frames for smooth slow motion while
- * paused (pair()), from a second sink so the two kinds of request do not
- * overwrite each other's canvases.
+ * Used when a media element cannot show the wanted frame yet, while paused or
+ * scrubbing, or as the immutable hardware decode source for cutout clips.
+ * Keeps one decoder per file and clones immutable snapshots so pooled
+ * CanvasSink buffers are never mutated out from under async inference or GL.
  */
 import { Input, BlobSource, ALL_FORMATS, CanvasSink } from 'mediabunny';
 import { FRAME_SLACK } from '../lib/time.js';
+
+function cloneCanvasSnapshot(srcCanvas) {
+  if (!srcCanvas) return null;
+  const w = srcCanvas.width || 0;
+  const h = srcCanvas.height || 0;
+  if (!w || !h) return srcCanvas;
+  const copy = typeof OffscreenCanvas === 'function'
+    ? new OffscreenCanvas(w, h)
+    : Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const ctx = copy.getContext?.('2d');
+  if (!ctx) return srcCanvas;
+  ctx.drawImage(srcCanvas, 0, 0, w, h);
+  return copy;
+}
+
+function releaseSnap(snap) {
+  if (snap?.canvas) {
+    snap.canvas.width = 0;
+    snap.canvas.height = 0;
+  }
+}
 
 export class FrameSource {
   /** blobFor(asset): the file to decode (default the library's; the player passes proxies). */
@@ -19,7 +36,7 @@ export class FrameSource {
     this.blobFor = blobFor || ((asset) => library.mediaBlob(asset));
     this.onFrame = onFrame;
     this.height = height;
-    this.entries = new Map(); // assetId -> { sink, input, busy, want, frame: { sec, canvas }, failed }
+    this.entries = new Map(); // assetId -> { track, sink, exactSink, pairSink, input, ... }
   }
 
   async _open(asset) {
@@ -35,15 +52,24 @@ export class FrameSource {
       const track = await input.getPrimaryVideoTrack();
       if (!track || !(await track.canDecode())) throw new Error('cannot decode');
       const h = Math.min(this.height, asset.height || this.height);
-      // Two pooled canvases: one being shown while the next decodes.
       const sink = new CanvasSink(track, { height: h, fit: 'contain', poolSize: 2 });
-      // Pairs: four, so the pair on screen survives while the next pair decodes.
+      const exactSink = new CanvasSink(track, { height: h, fit: 'contain', poolSize: 3 });
       const pairSink = new CanvasSink(track, { height: h, fit: 'contain', poolSize: 4 });
-      return { input, sink, pairSink };
+      return { input, track, h, sink, exactSink, pairSink };
     } catch (err) {
       input.dispose();
       throw err;
     }
+  }
+
+  /** Whether container metadata + primary video track for `asset` are already open. */
+  isReady(asset) {
+    return Boolean(this.entries.get(asset?.id)?.track);
+  }
+
+  /** Whether decoding permanently failed for `asset` (no WebCodecs stream available). */
+  isFailed(asset) {
+    return Boolean(this.entries.get(asset?.id)?.failed);
   }
 
   /**
@@ -53,7 +79,7 @@ export class FrameSource {
    */
   _failed(asset, e, err) {
     if (!this._current(asset, e)) return;
-    if (e.sink || !err?.retry || this.disposed) {
+    if (e.track || !err?.retry || this.disposed) {
       e.failed = true;
       return;
     }
@@ -79,7 +105,7 @@ export class FrameSource {
   _entry(asset, sec) {
     let e = this.entries.get(asset.id);
     if (!e) {
-      e = { sink: null, input: null, busy: false, want: sec, frame: null, failed: false, opening: null, pair: null, pairWant: null, pairBusy: false };
+      e = { sink: null, exactSink: null, exactLock: Promise.resolve(), exactIter: null, exactCur: null, exactNext: null, exactLastSec: -Infinity, exactEnded: false, track: null, h: this.height, input: null, busy: false, want: sec, frame: null, failed: false, opening: null, pair: null, pairWant: null, pairBusy: false };
       this.entries.set(asset.id, e);
     }
     return e;
@@ -88,7 +114,7 @@ export class FrameSource {
   async _ready(asset, e) {
     if (!e.sink) {
       e.opening ||= this._open(asset);
-      const { input, sink, pairSink } = await e.opening;
+      const { input, track, h, sink, exactSink, pairSink } = await e.opening;
       // Forgotten (or the source disposed) while it opened: close what it opened.
       if (!this._current(asset, e)) {
         input.dispose();
@@ -96,8 +122,187 @@ export class FrameSource {
       }
       if (e.sink) return;
       e.input = input;
+      e.track = track;
+      e.h = h;
       e.sink = sink;
+      e.exactSink = exactSink;
       e.pairSink = pairSink;
+    }
+  }
+
+  _releaseSnap(snap) {
+    releaseSnap(snap);
+  }
+
+  async _closeExactIter(e) {
+    const it = e?.exactIter;
+    if (!e) return;
+    e.exactIter = null;
+    releaseSnap(e.exactCur);
+    releaseSnap(e.exactNext);
+    e.exactCur = null;
+    e.exactNext = null;
+    e.exactLastSec = -Infinity;
+    e.exactEnded = false;
+    if (it) await it.return?.().catch(() => {});
+  }
+
+  /**
+   * Decode a single exact frame at `sec` and return an owned immutable
+   * `{ canvas, ts }` snapshot (safe across async ONNX inference & seeks).
+   * Reuses a sequential iterator across small forward scrub deltas instead of
+   * re-seeking to an earlier keyframe on every pointer move.
+   */
+  async decodeExact(asset, sec, checkActive = null) {
+    if (this.disposed) return null;
+    const e = this._entry(asset, sec);
+    if (!this._usable(e)) return null;
+    const targetSec = Math.max(0, sec);
+    const task = async () => {
+      if (checkActive && !checkActive()) return null;
+      await this._ready(asset, e);
+      const exactSink = e.exactSink;
+      if (!this._current(asset, e) || !exactSink || (checkActive && !checkActive())) return null;
+
+      // Fast path: reuse warm sequential iterator if scrubbing forward within ~0.45s.
+      const refTs = e.exactCur?.ts ?? e.exactLastSec;
+      const forwardSmall = e.exactIter && !e.exactEnded && targetSec >= refTs - 1e-4 && (targetSec - refTs) <= 0.45;
+      if (forwardSmall && typeof exactSink.canvases === 'function') {
+        if (e.exactNext && e.exactNext.ts <= targetSec + FRAME_SLACK) {
+          releaseSnap(e.exactCur);
+          e.exactCur = e.exactNext;
+          e.exactNext = null;
+        }
+        const needAdvance = !e.exactNext && (!e.exactCur || targetSec > e.exactCur.ts + 1e-4);
+        if (needAdvance) {
+          while (!e.exactEnded) {
+            const nxt = await e.exactIter.next();
+            if (!this._current(asset, e) || (checkActive && !checkActive())) {
+              await this._closeExactIter(e);
+              return null;
+            }
+            if (nxt.done) {
+              e.exactEnded = true;
+              break;
+            }
+            const snap = { canvas: cloneCanvasSnapshot(nxt.value.canvas), ts: nxt.value.timestamp };
+            if (!e.exactCur || snap.ts <= targetSec + FRAME_SLACK) {
+              releaseSnap(e.exactCur);
+              e.exactCur = snap;
+            } else {
+              e.exactNext = snap;
+              break;
+            }
+          }
+        }
+        e.exactLastSec = targetSec;
+        const hit = e.exactCur || e.exactNext;
+        if (hit?.canvas) {
+          const canvas = cloneCanvasSnapshot(hit.canvas);
+          return canvas ? { canvas, ts: hit.ts ?? targetSec } : null;
+        }
+      }
+
+      // Open sequential cursor for forward continuity when `canvases` is available.
+      // Return the first decoded frame immediately without blocking on a 2nd frame read.
+      await this._closeExactIter(e);
+      if (typeof exactSink.canvases === 'function') {
+        const it = exactSink.canvases(targetSec + FRAME_SLACK);
+        const r1 = await it.next();
+        if (!this._current(asset, e) || (checkActive && !checkActive())) {
+          await it.return?.().catch(() => {});
+          return null;
+        }
+        if (!r1.done && r1.value?.canvas) {
+          e.exactIter = it;
+          e.exactCur = { canvas: cloneCanvasSnapshot(r1.value.canvas), ts: r1.value.timestamp };
+          e.exactEnded = false;
+          e.exactNext = null;
+          e.exactLastSec = targetSec;
+          const canvas = cloneCanvasSnapshot(e.exactCur.canvas);
+          return canvas ? { canvas, ts: e.exactCur.ts ?? targetSec } : null;
+        }
+        await it.return?.().catch(() => {});
+      }
+
+      const f = await exactSink.getCanvas(targetSec + FRAME_SLACK);
+      if (!this._current(asset, e) || !f?.canvas || (checkActive && !checkActive())) return null;
+      const canvas = cloneCanvasSnapshot(f.canvas);
+      return canvas ? { canvas, ts: f.timestamp ?? targetSec } : null;
+    };
+    const next = e.exactLock.then(task, task);
+    e.exactLock = next.catch(() => {});
+    try {
+      return await next;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Open a fast sequential hardware-decode stream starting at `startSec` for
+   * forward playback lookahead. Automatically signals `{ jump: true }` on
+   * reverse playback or large seeks so callers can fall back to `decodeExact`.
+   */
+  async openStream(asset, startSec) {
+    if (this.disposed) return null;
+    const e = this._entry(asset, startSec);
+    if (!this._usable(e)) return null;
+    try {
+      await this._ready(asset, e);
+      if (!this._current(asset, e) || !e.track) return null;
+      const streamSink = new CanvasSink(e.track, { height: e.h, fit: 'contain', poolSize: 3 });
+      const iter = streamSink.canvases(Math.max(0, startSec + FRAME_SLACK));
+      let cur = null;
+      let next = null;
+      let ended = false;
+      let closed = false;
+      let lastAsked = Math.max(0, startSec);
+      const pull = async () => {
+        if (ended || closed || !this._current(asset, e)) return null;
+        const r = await iter.next();
+        if (r.done) {
+          ended = true;
+          return null;
+        }
+        return { canvas: cloneCanvasSnapshot(r.value.canvas), ts: r.value.timestamp };
+      };
+      cur = await pull();
+      next = await pull();
+      return {
+        async at(targetSec) {
+          if (closed || !e.input || e.failed) return { jump: true };
+          const sec = Math.max(0, targetSec);
+          if (sec < lastAsked - 1e-4) return { jump: true };
+          const refTs = cur?.ts ?? lastAsked;
+          if (sec - refTs > 0.35) return { jump: true };
+          lastAsked = sec;
+          while (next && next.ts <= sec + FRAME_SLACK) {
+            if (cur && !cur.handedOut) releaseSnap(cur);
+            cur = next;
+            next = await pull();
+            if (closed) return null;
+          }
+          const hit = cur || next;
+          if (!hit?.canvas) return null;
+          if (hit.handedOut) {
+            const copy = cloneCanvasSnapshot(hit.canvas);
+            return copy ? { canvas: copy, ts: hit.ts } : null;
+          }
+          hit.handedOut = true;
+          return { canvas: hit.canvas, ts: hit.ts };
+        },
+        async close() {
+          if (closed) return;
+          closed = true;
+          if (cur && !cur.handedOut) releaseSnap(cur);
+          if (next && !next.handedOut) releaseSnap(next);
+          cur = next = null;
+          await iter.return?.().catch(() => {});
+        },
+      };
+    } catch {
+      return null;
     }
   }
 
@@ -125,12 +330,13 @@ export class FrameSource {
     e.busy = true;
     try {
       await this._ready(asset, e);
-      while (this._current(asset, e) && e.want !== null) {
+      const sink = e.sink;
+      while (this._current(asset, e) && sink && e.want !== null) {
         const sec = e.want;
         e.want = null;
         if (e.frame && Math.abs(e.frame.sec - sec) < 1e-4) continue;
         // A frame stamped a hair after sec (millisecond timestamps) is the one meant, as in exports.
-        const wrapped = await e.sink.getCanvas(sec + FRAME_SLACK);
+        const wrapped = await sink.getCanvas(sec + FRAME_SLACK);
         if (!this._current(asset, e)) return;
         if (wrapped) {
           // Remember the time asked for so tolerance checks match the request.
@@ -164,11 +370,12 @@ export class FrameSource {
     e.pairBusy = true;
     try {
       await this._ready(asset, e);
-      while (this._current(asset, e) && e.pairWant !== null) {
+      const pairSink = e.pairSink;
+      while (this._current(asset, e) && pairSink && e.pairWant !== null) {
         const sec = e.pairWant;
         e.pairWant = null;
         if (covers(e.pair, sec)) continue;
-        const it = e.pairSink.canvases(sec + FRAME_SLACK);
+        const it = pairSink.canvases(sec + FRAME_SLACK);
         try {
           const first = await it.next();
           if (!this._current(asset, e)) return;
@@ -196,6 +403,7 @@ export class FrameSource {
     if (!e) return;
     this.entries.delete(assetId);
     clearTimeout(e.timer);
+    void this._closeExactIter(e);
     // A decoder still opening is closed by _ready once it is open.
     e.input?.dispose();
   }
@@ -204,6 +412,7 @@ export class FrameSource {
     this.disposed = true;
     for (const e of this.entries.values()) {
       clearTimeout(e.timer);
+      void this._closeExactIter(e);
       e.input?.dispose();
     }
     this.entries.clear();

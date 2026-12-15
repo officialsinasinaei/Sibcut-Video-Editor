@@ -3,7 +3,8 @@
  * are compiled lazily, one small program per id, so only looks in use cost
  * anything.
  */
-import { FX_LIB, TR_LIB, EXTRA_EFFECT_SHADERS, EXTRA_TRANSITION_SHADERS } from './effects-extra.js';
+import { FX_LIB, EXTRA_EFFECT_SHADERS } from './effects-extra.js';
+import { TR_LIB, TRANSITION_SHADERS } from './transition-shaders.js';
 import { BODY_EFFECT_SHADERS } from './body-effects.js';
 
 export const QUAD_VS = `#version 300 es
@@ -188,14 +189,16 @@ uniform int u_maskOn;        // clip masks, rasterized to a coverage texture (en
 uniform sampler2D u_maskTex;
 uniform vec4 u_maskRect;
 uniform int u_matteOn;       // person matte (engine/cutout.js): 1 = bound, 2 = not ready yet
+uniform int u_matteHasFgr;   // 1 when u_matteTex carries decontaminated foreground RGB + alpha
+uniform vec2 u_matteStep;    // 1 / matte texture size for edge-guided upsampling
 uniform int u_cutOn;         // background removal keeps only the person
 uniform sampler2D u_matteTex;
 uniform int u_maskColor;     // 1: the clip's masks limit its color instead of cutting it
 uniform int u_colorTarget;   // color only on: 0 everything, 1 the person, 2 the background
 uniform int u_retouchOn;     // skin retouch (model/retouch.js)
 uniform vec4 u_retouch;      // smooth, even, brighten, sharpen (0..1)
-uniform vec2 u_matteTexel;
 uniform vec2 u_matteWin;
+uniform float u_edgePos;
 uniform int u_premultiplied;
 uniform vec2 u_srcSize;      // source size in pixels (face tools work in source pixels, y down)
 uniform int u_warpFaces;     // face shape (engine/face-render.js): faces with warp handles, 0 = off
@@ -238,33 +241,61 @@ float maskAlpha(vec2 uv) {
   if (u_maskOn == 0) return 1.0;
   return texture(u_maskTex, u_maskRect.xy + uv * u_maskRect.zw).a;
 }
-// The matte is coarse, so each pixel takes it from nearby matte samples that
-// look like it in the full picture (joint bilateral upsampling): edges snap
-// to hair and shoulders instead of the matte's own blocky outline.
-float matteRefined(vec2 uv, vec3 rgb) {
-  float acc = 0.0;
-  float wsum = 0.0;
-  for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) {
-    vec2 o = vec2(float(i), float(j));
-    vec2 q = uv + o * u_matteTexel;
-    vec3 d = tap(q).rgb - rgb;
-    float w = exp(-dot(o, o) * 0.22 - dot(d, d) * 28.0);
-    acc += texture(u_matteTex, q).a * w;
-    wsum += w;
+// Sample the continuous high-resolution alpha matte with sharp color-guided
+// joint-bilateral edge snapping against full-res source RGB. Sets un-windowed
+// rawAlphaOut for true optical unmixing and returns the user-windowed alpha.
+float samplePersonMatteRaw(vec2 uv, vec3 srcRgb, out float rawAlphaOut) {
+  float a0 = texture(u_matteTex, uv).a;
+  if (u_matteStep.x <= 0.0 || (abs(u_edgePos) <= 0.01 && (a0 <= 0.004 || a0 >= 0.996))) {
+    rawAlphaOut = a0;
+    return smoothstep(u_matteWin.x, u_matteWin.y, a0);
   }
-  return smoothstep(u_matteWin.x, u_matteWin.y, acc / max(wsum, 1e-5));
+  float aEdge = a0;
+  if (abs(u_edgePos) > 0.01) {
+    vec2 eStep = max(u_matteStep * (0.25 + 1.15 * abs(u_edgePos)), u_texel * (1.0 + 3.5 * abs(u_edgePos)));
+    float n1 = texture(u_matteTex, uv + vec2(eStep.x, 0.0)).a;
+    float n2 = texture(u_matteTex, uv - vec2(eStep.x, 0.0)).a;
+    float n3 = texture(u_matteTex, uv + vec2(0.0, eStep.y)).a;
+    float n4 = texture(u_matteTex, uv - vec2(0.0, eStep.y)).a;
+    if (u_edgePos > 0.0) {
+      float eMin = min(a0, min(n1, min(n2, min(n3, n4))));
+      aEdge = mix(a0, eMin, clamp(u_edgePos * 1.15, 0.0, 1.0));
+    } else {
+      float eMax = max(a0, max(n1, max(n2, max(n3, n4))));
+      aEdge = mix(a0, eMax, clamp(-u_edgePos * 0.90, 0.0, 1.0));
+    }
+  }
+  if (aEdge <= 0.004 && a0 <= 0.004) {
+    rawAlphaOut = aEdge;
+    return smoothstep(u_matteWin.x, u_matteWin.y, aEdge);
+  }
+  vec2 sHalf = max(u_matteStep * 0.55, u_texel * 1.25);
+  vec2 sFull = u_matteStep * 1.0;
+  float acc = aEdge * 0.7;
+  float wSum = 0.7;
+  vec3 d;
+  float w;
+  d = tapRgb(uv + vec2(sHalf.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 95.0); acc += texture(u_matteTex, uv + vec2(sHalf.x, 0.0)).a * w; wSum += w;
+  d = tapRgb(uv - vec2(sHalf.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 95.0); acc += texture(u_matteTex, uv - vec2(sHalf.x, 0.0)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(0.0, sHalf.y)) - srcRgb; w = exp(-dot(d, d) * 95.0); acc += texture(u_matteTex, uv + vec2(0.0, sHalf.y)).a * w; wSum += w;
+  d = tapRgb(uv - vec2(0.0, sHalf.y)) - srcRgb; w = exp(-dot(d, d) * 95.0); acc += texture(u_matteTex, uv - vec2(0.0, sHalf.y)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(sFull.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 95.0) * 0.35; acc += texture(u_matteTex, uv + vec2(sFull.x, 0.0)).a * w; wSum += w;
+  d = tapRgb(uv - vec2(sFull.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 95.0) * 0.35; acc += texture(u_matteTex, uv - vec2(sFull.x, 0.0)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(0.0, sFull.y)) - srcRgb; w = exp(-dot(d, d) * 95.0) * 0.35; acc += texture(u_matteTex, uv + vec2(0.0, sFull.y)).a * w; wSum += w;
+  d = tapRgb(uv - vec2(0.0, sFull.y)) - srcRgb; w = exp(-dot(d, d) * 95.0) * 0.35; acc += texture(u_matteTex, uv - vec2(0.0, sFull.y)).a * w; wSum += w;
+  rawAlphaOut = acc / wSum;
+  if (u_edgePos > 0.01) rawAlphaOut = min(rawAlphaOut, mix(rawAlphaOut, aEdge, clamp(u_edgePos, 0.0, 1.0)));
+  return smoothstep(u_matteWin.x, u_matteWin.y, rawAlphaOut);
 }
-float matteAlpha(vec2 uv, vec3 rgb) {
-  if (u_cutOn == 0 || u_matteOn == 0) return 1.0;
-  if (u_matteOn == 2) return 0.0;
-  return matteRefined(uv, rgb);
+float samplePersonMatte(vec2 uv, vec3 srcRgb) {
+  float rawA;
+  return samplePersonMatteRaw(uv, srcRgb, rawA);
 }
 // Where the clip's color applies (masks in color mode, person or background).
-float colorRegion(vec2 uv, vec3 rgb, float mask) {
+float colorRegion(float personAlpha, float mask) {
   float r = u_maskColor == 1 ? mask : 1.0;
   if (u_colorTarget > 0) {
-    // Until the person is found nothing is graded, rather than everything.
-    float p = u_matteOn == 1 ? matteRefined(uv, rgb) : -1.0;
+    float p = u_matteOn == 1 ? personAlpha : -1.0;
     r *= p < 0.0 ? 0.0 : u_colorTarget == 1 ? p : 1.0 - p;
   }
   return r;
@@ -494,16 +525,25 @@ vec3 hairRecolor(vec2 uv, vec3 c) {
   vec3 tgt = clamp(mix(shifted, scaled, smoothstep(0.06, 0.3, luma(u_hairColor))), 0.0, 1.0);
   return mix(c, tgt, u_hairAmount * h);
 }
+float chromaTap(vec3 col, vec2 kHat, vec2 kOrtho, float kLen, float thresh, float feather) {
+  float maxC = max(col.r, max(col.g, col.b));
+  float minC = min(col.r, min(col.g, col.b));
+  if ((maxC - minC) / max(luma(col), 0.04) < 0.18) return 1.0;
+  vec2 uv = rgb2uv(col) / max(luma(col), 0.06);
+  float normProj = max(0.0, dot(uv, kHat) - abs(dot(uv, kOrtho)) * 0.30) / kLen;
+  float domG = u_keyColor.g >= max(u_keyColor.r, u_keyColor.b)
+    ? max(0.0, col.g - max(col.r, col.b)) / max(luma(col), 0.03)
+    : 0.0;
+  return 1.0 - smoothstep(thresh - feather * 0.6, thresh + feather * 0.4, max(normProj, domG));
+}
 void main() {
   vec2 uv = warped(v_uv);
   vec4 c;
   if (u_blur > 0.0) {
-    c = vec4(0.0);
-    float r = u_blur;
-    for (int i = -3; i <= 3; i++) for (int j = -3; j <= 3; j++) {
-      c += tap(uv + vec2(float(i), float(j)) * u_texel * r);
-    }
-    c /= 49.0;
+    vec2 d = u_texel * u_blur * 1.4;
+    c = tap(uv) * 0.25;
+    c += (tap(uv + vec2(d.x, 0.0)) + tap(uv - vec2(d.x, 0.0)) + tap(uv + vec2(0.0, d.y)) + tap(uv - vec2(0.0, d.y))) * 0.125;
+    c += (tap(uv + d) + tap(uv - d) + tap(uv + vec2(d.x, -d.y)) + tap(uv + vec2(-d.x, d.y))) * 0.0625;
   } else {
     c = tap(uv);
   }
@@ -512,21 +552,136 @@ void main() {
     c.rgb = c.rgb + (c.rgb - n.rgb * 0.25) * u_sharpen * 0.012;
   }
   if (u_chroma == 1) {
-    float d = distance(rgb2uv(c.rgb), rgb2uv(u_keyColor));
-    float edge = u_keyStrength * 0.004;
-    float k = smoothstep(edge, edge + 0.06, d);
+    vec2 kUV = rgb2uv(u_keyColor) / max(luma(u_keyColor), 0.06);
+    float kLen = max(length(kUV), 1e-4);
+    vec2 kHat = kUV / kLen;
+    vec2 kOrtho = vec2(-kHat.y, kHat.x);
+    float thresh = max(0.10, 0.48 - u_keyStrength * 0.0045);
+    float feather = 0.06 + 0.08 * (1.0 - u_keyStrength * 0.01);
+    // 5-tap cross-filtered luminance-normalized opponent key-axis projection on boundary pixels.
+    float k0 = chromaTap(c.rgb, kHat, kOrtho, kLen, thresh, feather);
+    float k = k0;
+    if (k0 > 0.002 && k0 < 0.998) {
+      float kAvg = k0 * 0.40
+        + (chromaTap(tap(uv + vec2(u_texel.x, 0.0)).rgb, kHat, kOrtho, kLen, thresh, feather)
+        + chromaTap(tap(uv - vec2(u_texel.x, 0.0)).rgb, kHat, kOrtho, kLen, thresh, feather)
+        + chromaTap(tap(uv + vec2(0.0, u_texel.y)).rgb, kHat, kOrtho, kLen, thresh, feather)
+        + chromaTap(tap(uv - vec2(0.0, u_texel.y)).rgb, kHat, kOrtho, kLen, thresh, feather)) * 0.15;
+      k = smoothstep(0.45, 0.92, kAvg);
+    }
     c.a *= k;
-    // Remove key color spill on the remaining edge.
-    float spill = (1.0 - k) * u_keySpill * 0.01;
-    c.rgb = mix(c.rgb, vec3(luma(c.rgb)), spill);
+    // Luma-preserving spill suppression + 4:2:0 grey/dark-gap attenuation.
+    if (u_keySpill > 0.0) {
+      float spillAmt = min(1.0, u_keySpill * 0.012);
+      vec3 despilled = c.rgb;
+      float excessKey = 0.0;
+      if (u_keyColor.g >= max(u_keyColor.r, u_keyColor.b)) {
+        excessKey = max(0.0, despilled.g - max(despilled.r, despilled.b));
+        despilled.g -= excessKey * spillAmt;
+        despilled = clamp(despilled + vec3(excessKey * spillAmt * 0.587), 0.0, 1.0);
+      } else if (u_keyColor.b >= max(u_keyColor.r, u_keyColor.g)) {
+        excessKey = max(0.0, despilled.b - max(despilled.r, despilled.g));
+        despilled.b -= excessKey * spillAmt;
+        despilled = clamp(despilled + vec3(excessKey * spillAmt * 0.114), 0.0, 1.0);
+      }
+      float sat = max(despilled.r, max(despilled.g, despilled.b)) - min(despilled.r, min(despilled.g, despilled.b));
+      float y = luma(despilled);
+      bool nearKey = k < 0.95
+        || chromaTap(tap(uv + vec2(u_texel.x * 3.0, 0.0)).rgb, kHat, kOrtho, kLen, thresh, feather) < 0.25
+        || chromaTap(tap(uv - vec2(u_texel.x * 3.0, 0.0)).rgb, kHat, kOrtho, kLen, thresh, feather) < 0.25
+        || chromaTap(tap(uv + vec2(0.0, u_texel.y * 3.0)).rgb, kHat, kOrtho, kLen, thresh, feather) < 0.25
+        || chromaTap(tap(uv - vec2(0.0, u_texel.y * 3.0)).rgb, kHat, kOrtho, kLen, thresh, feather) < 0.25;
+      if (nearKey && sat < 0.065 && y < 0.86 && (y > 0.14 || excessKey > 0.004)) {
+        c.a *= mix(1.0, smoothstep(0.02, 0.065, sat), min(1.0, u_keySpill * 0.012));
+      }
+      c.rgb = despilled;
+    }
   }
   if (u_retouchOn == 1) c.rgb = retouch(uv, c.rgb);
   if (u_faceFixOn == 1) c.rgb = faceFix(uv, c.rgb);
   if (u_makeupOn == 1) c.rgb = makeup(uv, c.rgb);
   if (u_hairOn == 1) c.rgb = hairRecolor(uv, c.rgb);
-  float cut = matteAlpha(uv, c.rgb);
+  float rawPersonAlpha = 1.0;
+  float personAlpha = (u_matteOn == 1 && (u_cutOn == 1 || u_colorTarget > 0)) ? samplePersonMatteRaw(uv, c.rgb, rawPersonAlpha) : 1.0;
+  if (u_matteOn == 1 && u_cutOn == 1 && personAlpha < 0.03) personAlpha = 0.0;
+  float cut = u_cutOn == 0 || u_matteOn == 0 ? 1.0 : u_matteOn == 2 ? 0.0 : personAlpha;
+  if (u_matteOn == 1 && u_cutOn == 1 && cut > 0.0 && (rawPersonAlpha < 0.988 || cut < 0.992)) {
+    vec2 step1 = max(u_matteStep * 0.85, u_texel * 2.0);
+    vec2 step2 = step1 * 2.35;
+    vec2 step3 = step1 * 4.50;
+    vec3 fgSum = vec3(0.0);
+    float fgW = 0.0;
+    vec3 bgSum = vec3(0.0);
+    float bgW = 0.0;
+    for (int i = -1; i <= 1; i++) {
+      for (int j = -1; j <= 1; j++) {
+        if (i == 0 && j == 0) continue;
+        vec2 d = vec2(float(i), float(j));
+        vec2 nuv1 = uv + d * step1;
+        float na1 = texture(u_matteTex, nuv1).a;
+        vec3 nc1 = tapRgb(nuv1);
+        float fw1 = smoothstep(0.84, 0.985, na1);
+        float bw1 = 1.0 - smoothstep(0.015, 0.15, na1);
+        fgSum += nc1 * fw1; fgW += fw1;
+        bgSum += nc1 * bw1; bgW += bw1;
+        if (abs(i) + abs(j) == 1) {
+          vec2 nuv2 = uv + d * step2;
+          float na2 = texture(u_matteTex, nuv2).a;
+          vec3 nc2 = tapRgb(nuv2);
+          float fw2 = smoothstep(0.88, 0.99, na2) * 0.85;
+          float bw2 = (1.0 - smoothstep(0.015, 0.14, na2)) * 0.85;
+          fgSum += nc2 * fw2; fgW += fw2;
+          bgSum += nc2 * bw2; bgW += bw2;
+        }
+      }
+    }
+    // Wide 4-diagonal pocket probe for narrow boom-arm/XLR cable/waist pockets where near rings miss bg.
+    if (bgW < 0.25) {
+      for (int i = -1; i <= 1; i += 2) {
+        for (int j = -1; j <= 1; j += 2) {
+          vec2 nuv3 = uv + vec2(float(i), float(j)) * step3;
+          float na3 = texture(u_matteTex, nuv3).a;
+          float bw3 = (1.0 - smoothstep(0.02, 0.16, na3)) * 0.75;
+          if (bw3 > 0.01) {
+            bgSum += tapRgb(nuv3) * bw3;
+            bgW += bw3;
+          }
+        }
+      }
+    }
+    vec3 fg = fgW > 0.01 ? fgSum / fgW : c.rgb;
+    vec3 bg = bgW > 0.01 ? bgSum / bgW : c.rgb;
+    vec3 unmixed = c.rgb;
+    float estA = clamp(mix(rawPersonAlpha, cut, 0.35), 0.12, 0.98);
+    if (bgW > 0.01) {
+      unmixed = clamp((c.rgb - (1.0 - estA) * bg) / max(estA, 0.18), 0.0, 1.0);
+    } else if (fgW > 0.01) {
+      unmixed = fg;
+    }
+    if (fgW > 0.01) {
+      // Strongly pull outer halo/fringe pixels toward pure confident foreground color
+      // so background luminance never glows when composited over #000000.
+      float keepMix = smoothstep(0.28, 0.93, rawPersonAlpha);
+      unmixed = mix(fg, unmixed, keepMix);
+      if (bgW > 0.01) {
+        float sep = length(fg - bg);
+        if (sep > 0.14) {
+          float distBg = length(c.rgb - bg);
+          float distFg = length(c.rgb - fg);
+          float bgAffinity = smoothstep(0.32, 0.72, distFg / max(distBg + distFg, 0.04));
+          // Prevent bright monitor/wall unmix overshoot on darker hair or matte-black studio hardware.
+          float brightBgGap = clamp((luma(bg) - luma(fg) - 0.12) * 3.0, 0.0, 1.0);
+          unmixed = mix(unmixed, min(unmixed, fg * 1.15 + 0.04), brightBgGap * (1.0 - rawPersonAlpha));
+          float fringeCut = 1.0 - bgAffinity * (1.0 - smoothstep(0.35, 0.90, rawPersonAlpha)) * 0.95;
+          cut *= fringeCut;
+          unmixed = mix(unmixed, fg, bgAffinity * (1.0 - smoothstep(0.72, 0.985, rawPersonAlpha)));
+        }
+      }
+    }
+    c.rgb = mix(unmixed, c.rgb, smoothstep(0.92, 0.992, rawPersonAlpha));
+  }
   float mk = maskAlpha(v_uv);
-  float region = colorRegion(uv, c.rgb, mk);
+  float region = colorRegion(personAlpha, mk);
   vec3 before = c.rgb;
   if (u_clarity != 0.0) g_local = localLuma(uv);
   c.rgb = mix(before, grade(c.rgb, v_quad, u_texel), region);
@@ -641,58 +796,85 @@ float rate() { return 0.25 + u_speed * 3.0; }
 
 /** Effect bodies: each defines main() writing premultiplied outColor. */
 export const EFFECT_SHADERS = {
-  blur: `void main() {
-    vec4 c = vec4(0.0); float r = 1.0 + u_strength * 10.0; float n = 0.0;
-    for (int i = -4; i <= 4; i++) for (int j = -4; j <= 4; j++) { float w = exp(-float(i*i + j*j) / 18.0); c += src(v_uv + vec2(i, j) * u_texel * u_px * r) * w; n += w; }
-    outColor = c / n; }`,
+  blur: `void main() { outColor = mix(src(v_uv), kawase8(v_uv, u_texel * u_px * (u_strength * 15.5)), smoothstep(0.0, 0.06, u_strength)); }`,
   vignette: `void main() { vec4 c = src(v_uv); float d = distance(v_uv, vec2(0.5)); c.rgb *= 1.0 - smoothstep(0.2, 0.8, d) * u_strength; outColor = c; }`,
-  'black-white': `void main() { vec4 c = src(v_uv); c.rgb = mix(c.rgb, vec3(luma(c.rgb / max(c.a, 1e-4)) * c.a), u_strength * 0.5 + 0.5); outColor = c; }`,
-  invert: `void main() { vec4 c = src(v_uv); vec3 inv = c.a - c.rgb; c.rgb = mix(c.rgb, inv, 0.5 + 0.5 * u_strength); outColor = c; }`,
-  sharpen: `void main() { vec4 c = src(v_uv); vec2 d = u_texel * u_px; vec4 n = src(v_uv + vec2(d.x, 0.0)) + src(v_uv - vec2(d.x, 0.0)) + src(v_uv + vec2(0.0, d.y)) + src(v_uv - vec2(0.0, d.y)); c.rgb += (c.rgb - n.rgb * 0.25) * (0.5 + u_strength * 2.5); outColor = clamp(c, 0.0, 1.0); }`,
-  'zoom-pulse': `void main() { float p = 0.5 - 0.5 * cos(u_time * rate() * 6.2831); float z = 1.0 + p * (0.05 + u_strength * 0.2); outColor = src((v_uv - 0.5) / z + 0.5); }`,
-  shake: `void main() { float t = floor(u_time * (8.0 + u_speed * 24.0)); vec2 o = (vec2(hash11(t), hash11(t + 7.1)) - 0.5) * (0.01 + u_strength * 0.05); float z = 1.0 + (0.01 + u_strength * 0.05) * 2.0; outColor = src((v_uv - 0.5) / z + 0.5 + o); }`,
-  'spin-blur': `void main() { vec2 c = v_uv - 0.5; vec4 acc = vec4(0.0); float a = u_strength * 0.12 * (0.5 + 0.5 * sin(u_time * rate() * 3.0)); for (int i = 0; i < 12; i++) { float t = (float(i) / 11.0 - 0.5) * a; mat2 m = mat2(cos(t), -sin(t), sin(t), cos(t)); acc += src(m * c + 0.5); } outColor = acc / 12.0; }`,
-  'zoom-blur': `void main() { vec2 c = v_uv - 0.5; vec4 acc = vec4(0.0); float s = u_strength * 0.15 * (0.6 + 0.4 * sin(u_time * rate() * 4.0)); for (int i = 0; i < 12; i++) { acc += src(c * (1.0 - s * float(i) / 11.0) + 0.5); } outColor = acc / 12.0; }`,
-  strobe: `void main() { vec4 c = src(v_uv); float on = step(0.5, fract(u_time * (2.0 + u_speed * 10.0))); c.rgb = mix(c.rgb, vec3(c.a), on * u_strength * 0.8); outColor = c; }`,
+  'black-white': `void main() { vec4 c = src(v_uv); c.rgb = mix(c.rgb, vec3(luma(c.rgb / max(c.a, 1e-4)) * c.a), u_strength); outColor = c; }`,
+  invert: `void main() { vec4 c = src(v_uv); vec3 inv = c.a - c.rgb; c.rgb = mix(c.rgb, inv, u_strength); outColor = c; }`,
+  sharpen: `void main() { vec4 c = src(v_uv); vec2 d = u_texel * u_px; vec4 n = src(v_uv + vec2(d.x, 0.0)) + src(v_uv - vec2(d.x, 0.0)) + src(v_uv + vec2(0.0, d.y)) + src(v_uv - vec2(0.0, d.y)); c.rgb += (c.rgb - n.rgb * 0.25) * (u_strength * 3.0); outColor = clamp(c, 0.0, 1.0); }`,
+  'zoom-pulse': `void main() { float p = 0.5 - 0.5 * cos(u_time * rate() * 6.2831); float z = 1.0 + p * (u_strength * 0.25); outColor = src((v_uv - 0.5) / z + 0.5); }`,
+  shake: `void main() {
+    float freq = 3.5 + u_speed * 8.5;
+    float t = u_time * (0.8 + u_speed * 2.4);
+    float s1 = springDamped(fract(t * 0.65) * 1.5, freq, 0.32);
+    float s2 = springDamped(fract(t * 0.51 + 0.43) * 1.9, freq * 1.17, 0.28);
+    vec2 drift = vec2(vnoise(vec2(t * 1.7, 2.1)), vnoise(vec2(t * 1.9 + 5.3, 8.4))) - 0.5;
+    float amp = u_strength * 0.05;
+    vec2 o = (drift * 0.7 + vec2(s1, s2) * 0.45) * amp;
+    float roll = (s1 * 0.35 + (vnoise(vec2(t * 1.2, 13.7)) - 0.5)) * u_strength * 0.03;
+    float z = 1.0 + amp * 2.4;
+    vec2 p = rot(roll) * ((v_uv - 0.5) * vec2(aspect(), 1.0));
+    p.x /= aspect();
+    outColor = src(p / z + 0.5 + o); }`,
+  'spin-blur': `void main() {
+    vec2 c = v_uv - 0.5; vec4 acc = vec4(0.0);
+    float a = u_strength * 0.12 * (0.5 + 0.5 * sin(u_time * rate() * 3.0));
+    float j = ign(gl_FragCoord.xy) - 0.5;
+    for (int i = 0; i < 6; i++) { float t = ((float(i) + 0.5 + j) / 6.0 - 0.5) * a; acc += src(rot(t) * c + 0.5); }
+    outColor = acc / 6.0; }`,
+  'zoom-blur': `void main() {
+    vec2 c = v_uv - 0.5; vec4 acc = vec4(0.0);
+    float s = u_strength * 0.15 * (0.6 + 0.4 * sin(u_time * rate() * 4.0));
+    float j = ign(gl_FragCoord.xy) * 0.16667;
+    for (int i = 0; i < 6; i++) { acc += src(c * (1.0 - s * (float(i) / 6.0 + j)) + 0.5); }
+    outColor = acc / 6.0; }`,
+  strobe: `void main() { vec4 c = src(v_uv); float on = step(0.5, fract(u_time * (2.0 + u_speed * 10.0))); c.rgb = mix(c.rgb, vec3(c.a), on * u_strength); outColor = c; }`,
   vhs: `void main() {
     vec2 uv = v_uv; float t = u_time * rate();
-    float line = hash11(floor(uv.y * 240.0) + floor(t * 12.0));
-    uv.x += (line - 0.5) * 0.004 * u_strength + sin(uv.y * 30.0 + t * 5.0) * 0.002 * u_strength;
-    float off = 0.004 * u_strength;
-    vec4 c = vec4(src(uv + vec2(off, 0.0)).r, src(uv).g, src(uv - vec2(off, 0.0)).b, src(uv).a);
-    c.rgb *= 0.92 + 0.08 * sin(uv.y * u_res.y * 1.5);
-    float band = smoothstep(0.0, 0.02, abs(fract(uv.y + t * 0.1) - 0.5) - 0.48);
-    c.rgb += (1.0 - band) * 0.15 * u_strength;
-    c.rgb += (hash12(uv * u_res + t) - 0.5) * 0.08 * u_strength;
+    float line = vnoise(vec2(uv.y * 120.0, t * 8.0));
+    uv.x += (line - 0.5) * 0.0035 * u_strength + sin(uv.y * 28.0 + t * 4.5) * 0.0018 * u_strength;
+    float off = 0.0035 * u_strength;
+    vec4 c = vec4(src(uv + vec2(off, 0.0)).r, src(uv).g, src(uv - vec2(off * 1.4, 0.0)).b, src(uv).a);
+    c.rgb *= 0.93 + 0.07 * sin(uv.y * min(u_res.y, 480.0) * 1.5);
+    float band = smoothstep(0.0, 0.025, abs(fract(uv.y + t * 0.1) - 0.5) - 0.475);
+    c.rgb += (1.0 - band) * 0.14 * u_strength;
+    c.rgb += filmGrain3(uv, u_time).r * 0.08 * u_strength;
     outColor = c; }`,
-  'film-grain': `void main() { vec4 c = src(v_uv); float n = hash12(v_uv * u_res + floor(u_time * 24.0) * 13.7) - 0.5; c.rgb += n * (0.05 + u_strength * 0.25) * c.a; outColor = c; }`,
+  'film-grain': `void main() {
+    vec4 c = src(v_uv);
+    float l = clamp(luma(unpre(c)), 0.0, 1.0);
+    float resp = 0.35 + 2.6 * l * (1.0 - l);
+    vec3 g = filmGrain3(v_uv, u_time);
+    c.rgb += g * (u_strength * 0.28) * resp * c.a;
+    outColor = c; }`,
   'old-film': `void main() {
-    float t = floor(u_time * 18.0);
-    vec2 uv = v_uv + vec2(0.0, (hash11(t) - 0.5) * 0.004 * u_strength);
+    float t = u_time * 18.0;
+    vec2 uv = v_uv + vec2((vnoise(vec2(t * 0.7, 3.1)) - 0.5) * 0.0015, (vnoise(vec2(t, 7.3)) - 0.5) * 0.004) * u_strength;
     vec4 c = src(uv); float l = luma(c.rgb);
     vec3 sep = vec3(l) * vec3(1.07, 0.95, 0.78);
-    c.rgb = mix(c.rgb, sep, 0.6 + 0.4 * u_strength);
-    c.rgb *= 0.9 + 0.1 * hash11(t * 3.1);
-    float scratch = step(0.997 - u_strength * 0.004, hash11(floor(v_uv.x * 300.0) + t));
-    c.rgb += scratch * 0.25;
-    c.rgb += (hash12(v_uv * u_res + t) - 0.5) * 0.12 * u_strength;
-    c.rgb *= 1.0 - smoothstep(0.3, 0.9, distance(v_uv, vec2(0.5))) * 0.6;
+    c.rgb = mix(c.rgb, sep, u_strength);
+    c.rgb *= 1.0 - u_strength * 0.08 * (1.0 - vnoise(vec2(t * 1.3, 2.7)));
+    float scratch = step(0.996 - u_strength * 0.004, vnoise(vec2(v_uv.x * 180.0, t * 0.5))) * step(0.001, u_strength);
+    c.rgb += scratch * 0.22 * u_strength * c.a;
+    c.rgb += filmGrain3(v_uv, u_time) * 0.14 * u_strength * c.a;
+    c.rgb *= 1.0 - smoothstep(0.3, 0.9, distance(v_uv, vec2(0.5))) * 0.6 * u_strength;
     outColor = c; }`,
-  scanlines: `void main() { vec4 c = src(v_uv); float s = 0.5 + 0.5 * sin((v_uv.y * u_res.y * min(0.5 / u_px, 2.0) + u_time * rate() * 20.0)); c.rgb *= 1.0 - s * u_strength * 0.45; outColor = c; }`,
-  posterize: `void main() { vec4 c = src(v_uv); float levels = mix(12.0, 3.0, u_strength); vec3 rgb = c.a > 0.0 ? c.rgb / c.a : c.rgb; rgb = floor(rgb * levels + 0.5) / levels; outColor = vec4(rgb * c.a, c.a); }`,
+  scanlines: `void main() { vec4 c = src(v_uv); float s = 0.5 + 0.5 * sin((v_uv.y * u_res.y * min(0.5 / u_px, 2.0) + u_time * rate() * 20.0)); c.rgb *= 1.0 - s * u_strength * 0.55; outColor = c; }`,
+  posterize: `void main() { vec4 c = src(v_uv); float levels = mix(24.0, 2.0, u_strength); vec3 rgb = c.a > 0.0 ? c.rgb / c.a : c.rgb; vec3 q = floor(rgb * levels + 0.5) / levels; outColor = vec4(mix(rgb, q, smoothstep(0.0, 0.1, u_strength)) * c.a, c.a); }`,
   glow: `void main() {
-    vec4 c = src(v_uv); vec4 b = vec4(0.0); float n = 0.0;
-    for (int i = -4; i <= 4; i++) for (int j = -4; j <= 4; j++) { float w = exp(-float(i*i + j*j) / 10.0); b += src(v_uv + vec2(i, j) * u_texel * u_px * 6.0) * w; n += w; }
-    b /= n; vec3 bright = max(b.rgb - 0.45, 0.0) * 2.0;
-    c.rgb = 1.0 - (1.0 - c.rgb) * (1.0 - bright * (0.4 + u_strength * 1.2));
+    vec4 c = src(v_uv);
+    vec4 b = kawase8(v_uv, u_texel * u_px * 10.0);
+    vec3 bright = softKnee(b.rgb, 0.42, 0.25) * 1.65;
+    vec3 halation = bright * vec3(1.12, 0.9, 0.72);
+    c.rgb = 1.0 - (1.0 - c.rgb) * (1.0 - halation * (u_strength * 1.6));
     c.rgb = mix(c.rgb, c.rgb * 0.9 + 0.08, 0.3 * u_strength);
     outColor = c; }`,
   'light-leak': `void main() {
     vec4 c = src(v_uv); float t = u_time * rate() * 0.4;
     vec2 p1 = vec2(0.1 + 0.3 * sin(t), 0.2 + 0.2 * cos(t * 1.3));
     vec2 p2 = vec2(0.9 - 0.2 * cos(t * 0.7), 0.8 + 0.15 * sin(t * 1.7));
-    vec3 leak = vec3(1.0, 0.45, 0.15) * smoothstep(0.7, 0.0, distance(v_uv, p1)) + vec3(1.0, 0.2, 0.4) * smoothstep(0.6, 0.0, distance(v_uv, p2));
-    c.rgb = 1.0 - (1.0 - c.rgb) * (1.0 - leak * u_strength * 0.9);
+    float organic = 0.7 + 0.6 * fbm(v_uv * 2.5 + vec2(t * 0.3, -t * 0.2));
+    vec3 leak = (vec3(1.0, 0.45, 0.15) * smoothstep(0.75, 0.0, distance(v_uv, p1)) + vec3(1.0, 0.2, 0.4) * smoothstep(0.65, 0.0, distance(v_uv, p2))) * organic;
+    c.rgb = 1.0 - (1.0 - c.rgb) * (1.0 - leak * u_strength);
     outColor = c; }`,
   flash: `void main() { vec4 c = src(v_uv); float p = pow(max(0.0, sin(u_time * rate() * 3.1416)), 8.0); c.rgb = mix(c.rgb, vec3(c.a), p * u_strength); outColor = c; }`,
   sparkle: `void main() {
@@ -701,7 +883,13 @@ export const EFFECT_SHADERS = {
     vec2 o = (vec2(hash12(id + 3.1), hash12(id + 7.7)) - 0.5) * 0.6; float d = length(f - o);
     float star = step(0.88, h) * tw * (smoothstep(0.08, 0.0, d) + smoothstep(0.02, 0.0, abs((f - o).x)) * smoothstep(0.25, 0.0, abs((f - o).y)) * 0.6 + smoothstep(0.02, 0.0, abs((f - o).y)) * smoothstep(0.25, 0.0, abs((f - o).x)) * 0.6);
     c.rgb += star * u_strength * 1.2; outColor = c; }`,
-  'rgb-split': `void main() { float o = (0.003 + u_strength * 0.02) * (0.6 + 0.4 * sin(u_time * rate() * 4.0)); vec4 g = src(v_uv); outColor = vec4(src(v_uv + vec2(o, 0.0)).r, g.g, src(v_uv - vec2(o, 0.0)).b, g.a); }`,
+  'rgb-split': `void main() {
+    vec2 d = v_uv - 0.5;
+    float r2 = dot(d, d);
+    float k = (u_strength * 0.032) * (0.6 + 0.4 * sin(u_time * rate() * 4.0));
+    vec2 ca = d * (k * (0.4 + 2.2 * r2)) + vec2(k * 0.35, 0.0);
+    vec4 g = src(v_uv);
+    outColor = vec4(src(v_uv + ca).r, g.g, src(v_uv - ca).b, g.a); }`,
   glitch: `void main() {
     float t = floor(u_time * (6.0 + u_speed * 20.0));
     vec2 uv = v_uv; float block = floor(uv.y * (8.0 + hash11(t) * 24.0));
@@ -711,10 +899,10 @@ export const EFFECT_SHADERS = {
     vec4 c = vec4(src(uv + vec2(o, 0.0)).r, src(uv).g, src(uv - vec2(o, 0.0)).b, src(uv).a);
     outColor = c; }`,
   wave: `void main() { vec2 uv = v_uv; uv.x += sin(uv.y * 18.0 + u_time * rate() * 4.0) * 0.012 * u_strength * 2.0; uv.y += cos(uv.x * 14.0 + u_time * rate() * 3.0) * 0.008 * u_strength * 2.0; outColor = src(uv); }`,
-  bulge: `void main() { vec2 c = v_uv - 0.5; float r = length(c); float k = u_strength * 0.9; vec2 uv = 0.5 + c * (1.0 - k * 0.5 + k * r * r * 1.4); outColor = (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) ? vec4(0.0) : src(uv); }`,
-  pixelate: `void main() { float cells = mix(160.0, 14.0, u_strength); vec2 size = vec2(cells * u_res.x / u_res.y, cells); outColor = src((floor(v_uv * size) + 0.5) / size); }`,
+  bulge: `void main() { vec2 c = v_uv - 0.5; float r = length(c); float k = u_strength; vec2 uv = 0.5 + c * (1.0 - k * 0.5 + k * r * r * 1.4); outColor = (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) ? vec4(0.0) : src(uv); }`,
+  pixelate: `void main() { float cells = mix(160.0, 12.0, u_strength); vec2 size = vec2(cells * u_res.x / u_res.y, cells); outColor = mix(src(v_uv), src((floor(v_uv * size) + 0.5) / size), smoothstep(0.0, 0.08, u_strength)); }`,
   mirror: `void main() { vec2 uv = v_uv; if (u_strength > 0.5) uv.y = uv.y > 0.5 ? 1.0 - uv.y : uv.y; uv.x = uv.x > 0.5 ? 1.0 - uv.x : uv.x; outColor = src(uv); }`,
-  kaleidoscope: `void main() { vec2 p = v_uv - 0.5; p.x *= u_res.x / u_res.y; float a = atan(p.y, p.x) + u_time * rate() * 0.3; float r = length(p); float seg = 6.2831 / floor(4.0 + u_strength * 8.0); a = mod(a, seg); a = abs(a - seg * 0.5); vec2 q = vec2(cos(a), sin(a)) * r; q.x /= u_res.x / u_res.y; outColor = src(q + 0.5); }`,
+  kaleidoscope: `void main() { vec2 p = v_uv - 0.5; p.x *= u_res.x / u_res.y; float a = atan(p.y, p.x) + u_time * rate() * 0.3; float r = length(p); float seg = 6.2831 / floor(4.0 + u_strength * 8.0); a = mod(a, seg); a = abs(a - seg * 0.5); vec2 q = vec2(cos(a), sin(a)) * r; q.x /= u_res.x / u_res.y; outColor = mix(src(v_uv), src(q + 0.5), smoothstep(0.0, 0.08, u_strength)); }`,
   edge: `void main() {
     vec2 d = u_texel * u_px;
     float tl = luma(src(v_uv + d * vec2(-1, 1)).rgb), t = luma(src(v_uv + d * vec2(0, 1)).rgb), tr = luma(src(v_uv + d * vec2(1, 1)).rgb);
@@ -723,15 +911,17 @@ export const EFFECT_SHADERS = {
     float gx = -tl - 2.0 * l - bl + tr + 2.0 * r + br; float gy = -bl - 2.0 * b - br + tl + 2.0 * t + tr;
     float e = clamp(length(vec2(gx, gy)) * 2.0, 0.0, 1.0);
     vec4 c = src(v_uv); vec3 sketch = vec3(1.0 - e);
-    outColor = vec4(mix(c.rgb, sketch * c.a, 0.4 + 0.6 * u_strength), c.a); }`,
+    outColor = vec4(mix(c.rgb, sketch * c.a, u_strength), c.a); }`,
   halftone: `void main() {
-    float cells = mix(140.0, 40.0, u_strength); vec2 g = v_uv * vec2(cells * u_res.x / u_res.y, cells);
+    float cells = mix(140.0, 36.0, u_strength); vec2 g = v_uv * vec2(cells * u_res.x / u_res.y, cells);
     vec2 id = floor(g); vec2 f = fract(g) - 0.5;
+    vec4 orig = src(v_uv);
     vec4 c = src((id + 0.5) / vec2(cells * u_res.x / u_res.y, cells)); float l = luma(c.rgb);
     float dot = smoothstep(0.05, 0.0, length(f) - sqrt(1.0 - l) * 0.55);
-    outColor = vec4(mix(vec3(1.0), c.rgb * 0.6, dot) * c.a, c.a); }`,
+    vec3 ht = mix(vec3(1.0), c.rgb * 0.6, dot) * c.a;
+    outColor = vec4(mix(orig.rgb, ht, smoothstep(0.0, 0.08, u_strength)), orig.a); }`,
   'split-screen': `void main() { vec2 uv = v_uv; float n = u_strength > 0.66 ? 4.0 : u_strength > 0.33 ? 3.0 : 2.0; uv.x = fract(uv.x * n); uv.x = (uv.x - 0.5) / n * 1.0 + 0.5; outColor = src(vec2(uv.x * 1.0, v_uv.y)); }`,
-  letterbox: `void main() { vec4 c = src(v_uv); float bar = 0.06 + u_strength * 0.1; float m = step(bar, v_uv.y) * step(v_uv.y, 1.0 - bar); outColor = vec4(c.rgb * m, mix(1.0, c.a, m)); }`,
+  letterbox: `void main() { vec4 c = src(v_uv); float bar = u_strength * 0.16; float m = step(bar, v_uv.y) * step(v_uv.y, 1.0 - bar); outColor = vec4(c.rgb * m, mix(1.0, c.a, m)); }`,
   ...EXTRA_EFFECT_SHADERS,
   ...BODY_EFFECT_SHADERS,
 };
@@ -739,6 +929,237 @@ export const EFFECT_SHADERS = {
 export function effectShader(id) {
   const body = Object.hasOwn(EFFECT_SHADERS, id) ? EFFECT_SHADERS[id] : null;
   return body ? FX_HEAD + FX_LIB + body : null;
+}
+
+const fxFull = (body) => FX_HEAD + FX_LIB + body;
+
+const KAWASE_DOWN_FS = fxFull(`
+void main() {
+  vec2 d = u_texel * (u_strength * 2.2);
+  vec4 acc = src(v_uv) * 4.0;
+  acc += src(v_uv + vec2(-d.x, -d.y));
+  acc += src(v_uv + vec2( d.x, -d.y));
+  acc += src(v_uv + vec2(-d.x,  d.y));
+  acc += src(v_uv + vec2( d.x,  d.y));
+  outColor = acc * 0.125;
+}`);
+
+const KAWASE_UP_FS = fxFull(`
+void main() {
+  vec2 d = u_texel * (u_strength * 2.2);
+  vec4 acc = src(v_uv + vec2(-d.x * 2.0, 0.0));
+  acc += src(v_uv + vec2( d.x * 2.0, 0.0));
+  acc += src(v_uv + vec2(0.0, -d.y * 2.0));
+  acc += src(v_uv + vec2(0.0,  d.y * 2.0));
+  acc += src(v_uv + vec2(-d.x, -d.y)) * 2.0;
+  acc += src(v_uv + vec2( d.x, -d.y)) * 2.0;
+  acc += src(v_uv + vec2(-d.x,  d.y)) * 2.0;
+  acc += src(v_uv + vec2( d.x,  d.y)) * 2.0;
+  outColor = acc / 12.0;
+}`);
+
+const KAWASE_DOWN_RADIUS_FS = fxFull(`uniform float u_radius;
+void main() {
+  vec2 d = u_texel * (0.75 + u_radius * 2.2);
+  vec4 acc = src(v_uv) * 4.0;
+  acc += src(v_uv + vec2(-d.x, -d.y));
+  acc += src(v_uv + vec2( d.x, -d.y));
+  acc += src(v_uv + vec2(-d.x,  d.y));
+  acc += src(v_uv + vec2( d.x,  d.y));
+  outColor = acc * 0.125;
+}`);
+
+const KAWASE_UP_RADIUS_FS = fxFull(`uniform float u_radius;
+void main() {
+  vec2 d = u_texel * (0.75 + u_radius * 2.2);
+  vec4 acc = src(v_uv + vec2(-d.x * 2.0, 0.0));
+  acc += src(v_uv + vec2( d.x * 2.0, 0.0));
+  acc += src(v_uv + vec2(0.0, -d.y * 2.0));
+  acc += src(v_uv + vec2(0.0,  d.y * 2.0));
+  acc += src(v_uv + vec2(-d.x, -d.y)) * 2.0;
+  acc += src(v_uv + vec2( d.x, -d.y)) * 2.0;
+  acc += src(v_uv + vec2(-d.x,  d.y)) * 2.0;
+  acc += src(v_uv + vec2( d.x,  d.y)) * 2.0;
+  outColor = acc / 12.0;
+}`);
+
+const KAWASE_DOWN_FIXED_FS = fxFull(`
+void main() {
+  vec2 d = u_texel * 1.5;
+  vec4 acc = src(v_uv) * 4.0;
+  acc += src(v_uv + vec2(-d.x, -d.y));
+  acc += src(v_uv + vec2( d.x, -d.y));
+  acc += src(v_uv + vec2(-d.x,  d.y));
+  acc += src(v_uv + vec2( d.x,  d.y));
+  outColor = acc * 0.125;
+}`);
+
+const KAWASE_UP_FIXED_FS = fxFull(`
+void main() {
+  vec2 d = u_texel * 1.5;
+  vec4 acc = src(v_uv + vec2(-d.x * 2.0, 0.0));
+  acc += src(v_uv + vec2( d.x * 2.0, 0.0));
+  acc += src(v_uv + vec2(0.0, -d.y * 2.0));
+  acc += src(v_uv + vec2(0.0,  d.y * 2.0));
+  acc += src(v_uv + vec2(-d.x, -d.y)) * 2.0;
+  acc += src(v_uv + vec2( d.x, -d.y)) * 2.0;
+  acc += src(v_uv + vec2(-d.x,  d.y)) * 2.0;
+  acc += src(v_uv + vec2( d.x,  d.y)) * 2.0;
+  outColor = acc / 12.0;
+}`);
+
+const EFFECT_MULTIPASS = {
+  blur: {
+    kind: 'pyramid',
+    levels: 3,
+    down: KAWASE_DOWN_FS,
+    up: KAWASE_UP_FS,
+  },
+  'soft-focus': {
+    kind: 'pyramid',
+    levels: 3,
+    down: KAWASE_DOWN_RADIUS_FS,
+    up: KAWASE_UP_RADIUS_FS,
+    composite: fxFull(`uniform sampler2D u_aux; uniform float u_radius;
+void main() {
+  vec4 c = src(v_uv);
+  vec4 b = texture(u_aux, v_uv);
+  vec3 soft = mix(b.rgb, max(b.rgb, c.rgb), 0.6);
+  outColor = vec4(mix(c.rgb, soft, u_strength * 0.85), c.a);
+}`),
+  },
+  'tilt-shift': {
+    kind: 'pyramid',
+    levels: 3,
+    down: KAWASE_DOWN_FS,
+    up: KAWASE_UP_FS,
+    composite: fxFull(`uniform sampler2D u_aux; uniform float u_focus, u_size;
+void main() {
+  float d = abs(v_uv.y - u_focus);
+  float m = smoothstep(u_size * 0.3, u_size * 0.3 + 0.28, d);
+  vec4 c = mix(src(v_uv), texture(u_aux, v_uv), m);
+  vec3 rgb = unpre(c);
+  rgb = mix(vec3(luma(rgb)), rgb, 1.0 + 0.35 * u_strength);
+  rgb = (rgb - 0.5) * (1.0 + 0.1 * u_strength) + 0.5;
+  outColor = repre(rgb, c.a);
+}`),
+  },
+  'blur-fill': {
+    kind: 'pyramid',
+    levels: 3,
+    down: KAWASE_DOWN_FIXED_FS,
+    up: KAWASE_UP_FIXED_FS,
+    composite: fxFull(`uniform sampler2D u_aux; uniform float u_size;
+void main() {
+  float s = 1.0 - u_size * 0.5;
+  vec2 uv = (v_uv - 0.5) / s + 0.5;
+  vec2 bu = (v_uv - 0.5) * 0.82 + 0.5;
+  vec4 bg = texture(u_aux, bu);
+  bg.rgb *= 0.65 * (1.0 - (1.0 - smoothstep(0.0, 0.03, sdBox(v_uv - 0.5 + vec2(0.0, 0.006), vec2(0.5 * s)))) * 0.35);
+  vec4 fg = inside(uv) ? src(uv) : vec4(0.0);
+  outColor = fg + bg * (1.0 - fg.a);
+}`),
+  },
+  bloom: {
+    kind: 'pyramid',
+    levels: 3,
+    prefilter: fxFull(`uniform float u_threshold;
+void main() {
+  vec2 d = u_texel * 0.5;
+  vec4 s = (src(v_uv + vec2(-d.x, -d.y)) + src(v_uv + vec2(d.x, -d.y)) + src(v_uv + vec2(-d.x, d.y)) + src(v_uv + vec2(d.x, d.y))) * 0.25;
+  vec3 hi = softKnee(s.rgb, u_threshold, 0.22);
+  outColor = vec4(hi * vec3(1.12, 0.9, 0.72), s.a);
+}`),
+    down: KAWASE_DOWN_FIXED_FS,
+    up: KAWASE_UP_FIXED_FS,
+    composite: fxFull(`uniform sampler2D u_aux; uniform float u_threshold;
+void main() {
+  vec4 c = src(v_uv);
+  vec3 b = texture(u_aux, v_uv).rgb;
+  outColor = vec4(c.rgb + b * u_strength * 1.35, c.a);
+}`),
+  },
+  glow: {
+    kind: 'pyramid',
+    levels: 3,
+    prefilter: fxFull(`
+void main() {
+  vec2 d = u_texel * 0.5;
+  vec4 s = (src(v_uv + vec2(-d.x, -d.y)) + src(v_uv + vec2(d.x, -d.y)) + src(v_uv + vec2(-d.x, d.y)) + src(v_uv + vec2(d.x, d.y))) * 0.25;
+  vec3 hi = softKnee(s.rgb, 0.42, 0.25) * 1.65;
+  outColor = vec4(hi * vec3(1.12, 0.9, 0.72), s.a);
+}`),
+    down: KAWASE_DOWN_FIXED_FS,
+    up: KAWASE_UP_FIXED_FS,
+    composite: fxFull(`uniform sampler2D u_aux;
+void main() {
+  vec4 c = src(v_uv);
+  vec3 halation = texture(u_aux, v_uv).rgb;
+  c.rgb = 1.0 - (1.0 - c.rgb) * (1.0 - halation * (u_strength * 1.6));
+  c.rgb = mix(c.rgb, c.rgb * 0.9 + 0.08, 0.3 * u_strength);
+  outColor = c;
+}`),
+  },
+  'spin-blur': {
+    kind: 'passes',
+    passes: [
+      { key: 'spin0', fs: fxFull(`void main() { vec2 c = v_uv - 0.5; vec4 acc = vec4(0.0); float a = u_strength * 0.08 * (0.5 + 0.5 * sin(u_time * rate() * 3.0)); float j = ign(gl_FragCoord.xy) - 0.5; for (int i = 0; i < 6; i++) { float t = ((float(i) + 0.5 + j) / 6.0 - 0.5) * a; acc += src(rot(t) * c + 0.5); } outColor = acc / 6.0; }`) },
+      { key: 'spin1', fs: fxFull(`void main() { vec2 c = v_uv - 0.5; vec4 acc = vec4(0.0); float a = u_strength * 0.04 * (0.5 + 0.5 * sin(u_time * rate() * 3.0)); float j = ign(gl_FragCoord.xy + 13.0) - 0.5; for (int i = 0; i < 6; i++) { float t = ((float(i) + 0.5 + j) / 6.0 - 0.5) * a; acc += src(rot(t) * c + 0.5); } outColor = acc / 6.0; }`) },
+    ],
+  },
+  'zoom-blur': {
+    kind: 'passes',
+    passes: [
+      { key: 'zoom0', fs: fxFull(`void main() { vec2 c = v_uv - 0.5; vec4 acc = vec4(0.0); float s = u_strength * 0.1 * (0.6 + 0.4 * sin(u_time * rate() * 4.0)); float j = ign(gl_FragCoord.xy) * 0.16667; for (int i = 0; i < 6; i++) acc += src(c * (1.0 - s * (float(i) / 6.0 + j)) + 0.5); outColor = acc / 6.0; }`) },
+      { key: 'zoom1', fs: fxFull(`void main() { vec2 c = v_uv - 0.5; vec4 acc = vec4(0.0); float s = u_strength * 0.05 * (0.6 + 0.4 * sin(u_time * rate() * 4.0)); float j = ign(gl_FragCoord.xy + 19.0) * 0.16667; for (int i = 0; i < 6; i++) acc += src(c * (1.0 - s * (float(i) / 6.0 + j)) + 0.5); outColor = acc / 6.0; }`) },
+    ],
+  },
+  'whip-blur': {
+    kind: 'passes',
+    passes: [
+      { key: 'whip0', fs: fxFull(`uniform float u_angle; void main() { float t = u_time * (0.4 + u_speed * 2.5); float w = pow(abs(sin(t * PI)), 8.0); vec2 dir = vec2(cos(radians(u_angle)) / aspect(), sin(radians(u_angle))); vec2 px = vec2(1.0 / aspect(), 1.0) * 0.002; float gx = luma(src(v_uv + vec2(px.x, 0.0)).rgb) - luma(src(v_uv - vec2(px.x, 0.0)).rgb); float gy = luma(src(v_uv + vec2(0.0, px.y)).rgb) - luma(src(v_uv - vec2(0.0, px.y)).rgb); vec2 flow = mix(dir, normalize(vec2(gx, gy) + dir * 0.25 + 1e-4), 0.18); float len = (0.008 + 0.13 * w) * u_strength; float j = ign(gl_FragCoord.xy) - 0.5; vec4 acc = vec4(0.0); for (int i = 0; i < 6; i++) acc += src(v_uv + flow * (((float(i) + 0.5 + j) / 6.0 - 0.5) * len + w * u_strength * 0.02)); outColor = acc / 6.0; }`) },
+      { key: 'whip1', fs: fxFull(`uniform float u_angle; void main() { float t = u_time * (0.4 + u_speed * 2.5); float w = pow(abs(sin(t * PI)), 8.0); vec2 dir = vec2(cos(radians(u_angle)) / aspect(), sin(radians(u_angle))); float len = (0.004 + 0.06 * w) * u_strength; float j = ign(gl_FragCoord.xy + 11.0) - 0.5; vec4 acc = vec4(0.0); for (int i = 0; i < 6; i++) acc += src(v_uv + dir * (((float(i) + 0.5 + j) / 6.0 - 0.5) * len)); outColor = acc / 6.0; }`) },
+    ],
+  },
+  'sun-rays': {
+    kind: 'passes',
+    passes: [
+      {
+        key: 'rays-half',
+        scale: 0.5,
+        fs: fxFull(`uniform float u_pos;
+void main() {
+  vec2 L = vec2(u_pos, 0.95);
+  vec2 stp = (L - v_uv) / 8.0;
+  vec2 uv = v_uv + stp * ign(gl_FragCoord.xy);
+  float decay = 1.0; vec3 acc = vec3(0.0);
+  for (int i = 0; i < 8; i++) { uv += stp; vec3 s = src(uv).rgb; acc += s * smoothstep(0.5, 0.95, luma(s)) * decay; decay *= 0.84; }
+  outColor = vec4(acc / 8.0, 1.0);
+}`),
+      },
+      {
+        key: 'rays-comp',
+        input: 'both',
+        fs: fxFull(`uniform sampler2D u_aux; uniform float u_pos;
+void main() {
+  vec4 c = src(v_uv);
+  vec2 L = vec2(u_pos, 0.95);
+  vec2 stp = (L - v_uv) * 0.25 / 8.0;
+  vec2 uv = v_uv + stp * ign(gl_FragCoord.xy + 7.0);
+  vec3 acc = vec3(0.0); float decay = 1.0;
+  for (int i = 0; i < 8; i++) { uv += stp; acc += texture(u_aux, uv).rgb * decay; decay *= 0.88; }
+  acc /= 8.0;
+  float flick = 0.85 + 0.15 * vnoise(vec2(u_time * rate(), 3.0));
+  float halo = exp(-length((v_uv - L) * vec2(aspect(), 1.0)) * 3.5);
+  outColor = vec4(c.rgb + (acc * 2.3 + halo * 0.3) * vec3(1.0, 0.9, 0.7) * u_strength * flick, c.a);
+}`),
+      },
+    ],
+  },
+};
+
+export function multiPassEffect(id) {
+  return Object.hasOwn(EFFECT_MULTIPASS, id) ? EFFECT_MULTIPASS[id] : null;
 }
 
 /** Place a premultiplied texture with a layer's transform and opacity (per-clip effects). */
@@ -753,9 +1174,10 @@ out vec4 outColor;
 void main() {
   vec4 c;
   if (u_blur > 0.0) {
-    c = vec4(0.0);
-    for (int i = -3; i <= 3; i++) for (int j = -3; j <= 3; j++) c += texture(u_tex, v_uv + vec2(float(i), float(j)) * u_texel * u_blur);
-    c /= 49.0;
+    vec2 d = u_texel * u_blur * 1.4;
+    c = texture(u_tex, v_uv) * 0.25;
+    c += (texture(u_tex, v_uv + vec2(d.x, 0.0)) + texture(u_tex, v_uv - vec2(d.x, 0.0)) + texture(u_tex, v_uv + vec2(0.0, d.y)) + texture(u_tex, v_uv - vec2(0.0, d.y))) * 0.125;
+    c += (texture(u_tex, v_uv + d) + texture(u_tex, v_uv - d) + texture(u_tex, v_uv + vec2(d.x, -d.y)) + texture(u_tex, v_uv + vec2(-d.x, d.y))) * 0.0625;
   } else {
     c = texture(u_tex, v_uv);
   }
@@ -779,48 +1201,7 @@ float ease(float p) { return p < 0.5 ? 4.0 * p * p * p : 1.0 - pow(-2.0 * p + 2.
 float aspect() { return u_res.x / u_res.y; }
 `;
 
-/** Transition bodies: mix u_from (outgoing) into u_to (incoming) by u_progress. */
-export const TRANSITION_SHADERS = {
-  mix: `void main() { outColor = mix(A(v_uv), B(v_uv), u_progress); }`,
-  'dip-black': `void main() { float p = u_progress; vec4 c = p < 0.5 ? A(v_uv) * (1.0 - p * 2.0) : B(v_uv) * (p * 2.0 - 1.0); outColor = vec4(c.rgb, mix(1.0, 1.0, p)); }`,
-  'dip-white': `void main() { float p = u_progress; vec4 c = p < 0.5 ? A(v_uv) : B(v_uv); float w = 1.0 - abs(p * 2.0 - 1.0); outColor = vec4(mix(c.rgb, vec3(1.0), w), 1.0); }`,
-  blur: `void main() {
-    float p = u_progress; float r = sin(p * 3.1416) * 18.0; vec4 a = vec4(0.0), b = vec4(0.0);
-    for (int i = -3; i <= 3; i++) for (int j = -3; j <= 3; j++) { vec2 o = vec2(i, j) * r * u_px / u_res; a += A(v_uv + o); b += B(v_uv + o); }
-    outColor = mix(a, b, smoothstep(0.3, 0.7, p)) / 49.0; }`,
-  'zoom-in': `void main() { float p = ease(u_progress); vec4 a = A((v_uv - 0.5) / (1.0 + p * 1.5) + 0.5); vec4 b = B((v_uv - 0.5) * (1.0 + (1.0 - p) * 0.4) + 0.5); outColor = mix(a, b, smoothstep(0.35, 0.75, u_progress)); }`,
-  'zoom-out': `void main() { float p = ease(u_progress); vec4 a = A((v_uv - 0.5) * (1.0 + p * 1.0) + 0.5); vec4 b = B((v_uv - 0.5) / (1.0 + (1.0 - p) * 1.2) + 0.5); outColor = mix(a, b, smoothstep(0.35, 0.75, u_progress)); }`,
-  'wipe-left': `void main() { float e = 0.02; float m = smoothstep(u_progress - e, u_progress + e, 1.0 - v_uv.x); outColor = mix(B(v_uv), A(v_uv), m); }`,
-  'wipe-right': `void main() { float e = 0.02; float m = smoothstep(u_progress - e, u_progress + e, v_uv.x); outColor = mix(B(v_uv), A(v_uv), m); }`,
-  'wipe-up': `void main() { float e = 0.02; float m = smoothstep(u_progress - e, u_progress + e, v_uv.y); outColor = mix(B(v_uv), A(v_uv), m); }`,
-  'wipe-down': `void main() { float e = 0.02; float m = smoothstep(u_progress - e, u_progress + e, 1.0 - v_uv.y); outColor = mix(B(v_uv), A(v_uv), m); }`,
-  'slide-left': `void main() { float p = ease(u_progress); vec2 uv = v_uv + vec2(p, 0.0); outColor = uv.x < 1.0 ? A(uv) : B(uv - vec2(1.0, 0.0)); }`,
-  'slide-right': `void main() { float p = ease(u_progress); vec2 uv = v_uv - vec2(p, 0.0); outColor = uv.x >= 0.0 ? A(uv) : B(uv + vec2(1.0, 0.0)); }`,
-  'slide-up': `void main() { float p = ease(u_progress); vec2 uv = v_uv - vec2(0.0, p); outColor = uv.y >= 0.0 ? A(uv) : B(uv + vec2(0.0, 1.0)); }`,
-  'slide-down': `void main() { float p = ease(u_progress); vec2 uv = v_uv + vec2(0.0, p); outColor = uv.y < 1.0 ? A(uv) : B(uv - vec2(0.0, 1.0)); }`,
-  'circle-open': `void main() { vec2 p = (v_uv - 0.5) * vec2(aspect(), 1.0); float r = ease(u_progress) * length(vec2(aspect(), 1.0)) * 0.5; outColor = mix(A(v_uv), B(v_uv), 1.0 - smoothstep(r - 0.01, r + 0.01, length(p))); }`,
-  'circle-close': `void main() { vec2 p = (v_uv - 0.5) * vec2(aspect(), 1.0); float r = (1.0 - ease(u_progress)) * length(vec2(aspect(), 1.0)) * 0.5; outColor = mix(B(v_uv), A(v_uv), 1.0 - smoothstep(r - 0.01, r + 0.01, length(p))); }`,
-  diamond: `void main() { vec2 p = abs(v_uv - 0.5) * vec2(aspect(), 1.0); float d = p.x + p.y; float r = ease(u_progress) * (aspect() * 0.5 + 0.5); outColor = mix(A(v_uv), B(v_uv), 1.0 - smoothstep(r - 0.01, r + 0.01, d)); }`,
-  clock: `void main() { vec2 p = v_uv - 0.5; float a = atan(p.x, p.y); float t = (a + 3.14159) / 6.28318; outColor = mix(A(v_uv), B(v_uv), step(1.0 - u_progress, 1.0 - t)); }`,
-  blinds: `void main() { float n = 10.0; float f = fract(v_uv.x * n); outColor = mix(A(v_uv), B(v_uv), step(f, u_progress)); }`,
-  'split-open': `void main() { float p = ease(u_progress); float d = abs(v_uv.x - 0.5) * 2.0; outColor = d < p ? B(v_uv) : A(vec2(v_uv.x < 0.5 ? v_uv.x + p * 0.5 : v_uv.x - p * 0.5, v_uv.y)); }`,
-  pixelize: `void main() { float s = sin(u_progress * 3.1416); float cells = mix(400.0, 12.0, s); vec2 size = vec2(cells * aspect(), cells); vec2 uv = s > 0.02 ? (floor(v_uv * size) + 0.5) / size : v_uv; outColor = mix(A(uv), B(uv), step(0.5, u_progress)); }`,
-  glitch: `void main() {
-    float s = sin(u_progress * 3.1416); float t = floor(u_progress * 30.0);
-    float block = floor(v_uv.y * 18.0); float off = (hash11(block + t) - 0.5) * 0.2 * s * step(0.4, hash11(block * 1.3 + t));
-    vec2 uv = v_uv + vec2(off, 0.0);
-    vec4 a = vec4(A(uv + vec2(0.02 * s, 0.0)).r, A(uv).g, A(uv - vec2(0.02 * s, 0.0)).b, A(uv).a);
-    vec4 b = vec4(B(uv + vec2(0.02 * s, 0.0)).r, B(uv).g, B(uv - vec2(0.02 * s, 0.0)).b, B(uv).a);
-    outColor = mix(a, b, step(0.5, u_progress)); }`,
-  spin: `void main() {
-    float p = ease(u_progress); vec2 c = (v_uv - 0.5) * vec2(aspect(), 1.0); float ang = p * 6.2831; float z = 1.0 + sin(p * 3.1416) * 1.5;
-    vec2 q = mat2(cos(ang), -sin(ang), sin(ang), cos(ang)) * c * z; q.x /= aspect(); q += 0.5;
-    outColor = mix(A(q), B(q), smoothstep(0.4, 0.6, u_progress)); }`,
-  flash: `void main() { float w = pow(1.0 - abs(u_progress * 2.0 - 1.0), 2.0); vec4 c = mix(A(v_uv), B(v_uv), step(0.5, u_progress)); outColor = vec4(mix(c.rgb, vec3(1.0), w), max(c.a, w)); }`,
-  ripple: `void main() { vec2 p = v_uv - 0.5; float d = length(p); float s = sin(u_progress * 3.1416); vec2 uv = v_uv + normalize(p + 1e-5) * sin(d * 60.0 - u_progress * 30.0) * 0.02 * s; outColor = mix(A(uv), B(uv), smoothstep(0.2, 0.8, u_progress)); }`,
-  'color-burn': `void main() { vec4 a = A(v_uv), b = B(v_uv); float p = u_progress; vec3 burn = mix(a.rgb, vec3(1.0, 0.55, 0.1) * (a.rgb + 0.2), sin(p * 3.1416)); outColor = mix(vec4(burn, a.a), b, smoothstep(0.45, 0.75, p)); }`,
-  ...EXTRA_TRANSITION_SHADERS,
-};
+export { TRANSITION_SHADERS };
 
 export function transitionShader(id) {
   const body = Object.hasOwn(TRANSITION_SHADERS, id) ? TRANSITION_SHADERS[id] : TRANSITION_SHADERS.mix;

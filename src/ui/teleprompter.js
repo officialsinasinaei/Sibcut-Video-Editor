@@ -36,7 +36,7 @@ export function createTeleprompter({ overlay = false } = {}) {
 
   const text = h('div.tp-text');
   const view = h(`div.tp-view${overlay ? '.tp-overlay' : ''}`, { 'aria-hidden': 'true', hidden: true }, h('div.tp-mark'), text);
-  const area = h('textarea#tp-script.input.tp-script', { rows: 5, placeholder: 'Paste or type what you will say.', spellcheck: true });
+  const area = h('textarea#tp-script.input.tp-script', { rows: 5, placeholder: 'Paste or type what you will say.', spellcheck: true, dir: 'auto' });
   area.value = o.text;
   const count = h('span.field-hint.tp-count');
   const pace = sliderField({ label: 'Reading pace', min: 60, max: 260, step: 5, value: o.wpm, unit: ' wpm', onInput: (v) => { o.wpm = v; save(); } });

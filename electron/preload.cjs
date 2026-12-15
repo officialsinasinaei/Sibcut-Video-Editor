@@ -90,4 +90,10 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
       return () => ipcRenderer.removeListener('sibcut:updater-status', listener);
     },
   }),
+  cutout: Object.freeze({
+    ready: () => ipcRenderer.invoke('sibcut:rvm-ready'),
+    warm: () => ipcRenderer.invoke('sibcut:rvm-warm'),
+    reset: (sessionId) => ipcRenderer.invoke('sibcut:rvm-reset', sessionId),
+    run: (payload) => ipcRenderer.invoke('sibcut:rvm-run', payload),
+  }),
 }));

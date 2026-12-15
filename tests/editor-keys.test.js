@@ -49,13 +49,25 @@ describe('shortcuts while typing', () => {
     expect(document.activeElement).not.toBe(input);
   });
 
-  it('opens the color picker with Space on a color swatch instead of playing', () => {
+  it('plays with Space on focused controls (color swatch, button, checkbox) and leaves select/text fields alone', () => {
     const toggle = vi.spyOn(editor.ctx.player, 'toggle').mockImplementation(() => {});
+    const host = root.querySelector('.inspector, .workspace');
     const swatch = Object.assign(document.createElement('input'), { type: 'color' });
-    root.querySelector('.inspector, .workspace').append(swatch);
+    const btn = document.createElement('button');
+    const sel = document.createElement('select');
+    host.append(swatch, btn, sel);
+
     swatch.focus();
-    expect(press(swatch, { key: ' ', code: 'Space' }).defaultPrevented).toBe(false);
-    expect(toggle).not.toHaveBeenCalled();
+    expect(press(swatch, { key: ' ', code: 'Space' }).defaultPrevented).toBe(true);
+    btn.focus();
+    expect(press(btn, { key: ' ', code: 'Space' }).defaultPrevented).toBe(true);
+    expect(toggle).toHaveBeenCalledTimes(2);
+
+    // Enter on a button and Space on a <select> stay with the control.
+    expect(press(btn, { key: 'Enter', code: 'Enter' }).defaultPrevented).toBe(false);
+    sel.focus();
+    expect(press(sel, { key: ' ', code: 'Space' }).defaultPrevented).toBe(false);
+    expect(toggle).toHaveBeenCalledTimes(2);
   });
 
   it('leaves Copy and Cut to the browser while text of an assistant reply is selected', () => {

@@ -9,7 +9,15 @@ import { addClip } from '../src/model/timeline.js';
 import { fixture, clip, onMain } from './helpers.js';
 const decode = vi.hoisted(() => ({ frame: null, read: vi.fn(), dispose: vi.fn() }));
 vi.mock('mediabunny', () => ({ ALL_FORMATS: [], BlobSource: class {}, Input: class { async getPrimaryVideoTrack() { return { canDecode: async () => true }; } dispose() { decode.dispose(); } }, CanvasSink: class { async getCanvas() { decode.read(); return decode.frame || { canvas: {} }; } } }));
-vi.mock('../src/media/segmenter.js', () => ({ SEG_SIZE: 2, ready: async () => true, segment: () => ({ width: 2, height: 2, data: new Uint8ClampedArray(4).fill(255) }), segmenterError: () => null, segmenterState: () => 'ready', onSegmenterChange: () => () => {} }));
+vi.mock('../src/media/segmenter.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  SEG_SIZE: 2,
+  ready: async () => true,
+  segmentFrame: async () => ({ width: 2, height: 2, data: new Float32Array(4).fill(1) }),
+  segmenterError: () => null,
+  segmenterState: () => 'ready',
+  onSegmenterChange: () => () => {},
+}));
 const tools = { crop: openCropDialog, cutout: openCutoutRefine, tracking: openTrackingDialog };
 const tracking = vi.hoisted(() => ({ finish: null }));
 vi.mock('../src/media/tracker.js', async original => ({ ...await original(), grayFrames: async function* () { await new Promise(r => { tracking.finish = r; }); } }));

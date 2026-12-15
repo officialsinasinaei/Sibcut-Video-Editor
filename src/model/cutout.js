@@ -110,21 +110,84 @@ export function matteWindow(cutout) {
   return [Math.max(0, mid - half), Math.min(1, mid + half)];
 }
 
+function emaParams(smooth) {
+  const s = Math.min(1, Math.max(0, smooth / 100));
+  const minAlpha = 0.02 + 0.25 * (1 - s) * (1 - s);
+  const sigma = 0.12 + 0.15 * s;
+  return [minAlpha, sigma * sigma];
+}
+
 /**
- * Steady a new matte against the previous one (both 0..255): where they
- * differ only a little the old value is blended in, so edges stop
- * flickering, while large changes (real motion) come through at once.
+ * Continuous motion-adaptive dual-rate EMA in float [0, 1] space:
+ * heavily damps small frame-to-frame segmentation noise on static edges
+ * while smoothly ramping responsiveness to 1.0 on genuine motion.
  */
-export function steadyMatte(next, prev, smooth) {
-  if (!prev || prev.length !== next.length || smooth <= 0) return next;
-  const k = Math.min(0.85, (smooth / 100) * 0.85);
-  const reach = 24 + smooth * 0.9;
+export function stabilizeMatte(next, prev, smooth, out = null) {
+  const dst = out && out.length === next.length ? out : new Float32Array(next.length);
+  if (!prev || prev.length !== next.length || smooth <= 0) {
+    dst.set(next);
+    return dst;
+  }
+  const [minAlpha, sigma2] = emaParams(smooth);
   for (let i = 0; i < next.length; i++) {
-    const d = Math.abs(next[i] - prev[i]);
-    if (d < reach) {
-      const w = k * (1 - d / reach);
-      next[i] = Math.round(next[i] * (1 - w) + prev[i] * w);
+    const d = next[i] - prev[i];
+    if (Math.abs(d) > 0.2) {
+      dst[i] = next[i];
+      continue;
     }
+    const d2 = d * d;
+    dst[i] = prev[i] + d * (minAlpha + (1 - minAlpha) * (d2 / (d2 + sigma2)));
+  }
+  return dst;
+}
+
+/**
+ * Byte-buffer variant (0..255) of the continuous motion-adaptive EMA for
+ * auxiliary mattes such as hair segmentation.
+ */
+export function stabilizeBytes(next, prev, smooth) {
+  if (!prev || prev.length !== next.length || smooth <= 0) return next;
+  const [minAlpha, sigma2] = emaParams(smooth);
+  const inv255 = 1 / 255;
+  for (let i = 0; i < next.length; i++) {
+    const p = prev[i] * inv255;
+    const d = next[i] * inv255 - p;
+    if (Math.abs(d) > 0.2) continue;
+    const d2 = d * d;
+    next[i] = Math.round((p + d * (minAlpha + (1 - minAlpha) * (d2 / (d2 + sigma2)))) * 255);
   }
   return next;
+}
+
+function quantizeValue(v, strokesOv, i) {
+  if (strokesOv) {
+    const o = strokesOv[i];
+    if (o > 0) v += (1 - v) * o;
+    else if (o < 0) v *= 1 + o;
+  }
+  return v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255);
+}
+
+/**
+ * Apply optional brush stroke overrides in float [0, 1] space (after EMA so
+ * manual edits have zero temporal lag) and quantize once into `outBytes`.
+ * When `w` and `h` are given, rows are written bottom-to-top for WebGL2
+ * `_rawUpload` (`UNPACK_FLIP_Y_WEBGL = false`).
+ */
+export function quantizeMatte(floatData, outBytes, strokesOv = null, w = 0, h = 0) {
+  if (w > 0 && h > 0) {
+    for (let y = 0; y < h; y++) {
+      const srcRow = y * w;
+      const dstRow = (h - 1 - y) * w;
+      for (let x = 0; x < w; x++) {
+        const i = srcRow + x;
+        outBytes[dstRow + x] = quantizeValue(floatData[i], strokesOv, i);
+      }
+    }
+    return outBytes;
+  }
+  for (let i = 0; i < floatData.length; i++) {
+    outBytes[i] = quantizeValue(floatData[i], strokesOv, i);
+  }
+  return outBytes;
 }

@@ -1445,7 +1445,8 @@ export function createTimeline(ctx) {
   // Ruler and playhead scrubbing.
   function scrub(e) {
     e.preventDefault();
-    player.pause();
+    player.beginScrub?.();
+    if (!player.beginScrub) player.pause();
     const target = e.currentTarget;
     target.setPointerCapture(e.pointerId);
     // Gathered once for the drag (on first use), not on every move: they do not change while scrubbing.
@@ -1473,6 +1474,7 @@ export function createTimeline(ctx) {
       target.removeEventListener('pointerup', up);
       target.removeEventListener('pointercancel', up);
       stopAutoScroll();
+      player.endScrub?.();
     };
     target.addEventListener('pointermove', move);
     target.addEventListener('pointerup', up);

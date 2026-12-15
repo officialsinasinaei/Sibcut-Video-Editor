@@ -27,6 +27,7 @@ import { styleEffect } from '../model/stylize.js';
 import { avatarPose } from './avatar-motion.js';
 
 const clamp01 = (v) => Math.min(1, Math.max(0, v));
+const sCurveFade = (p) => 0.5 * (1 - Math.cos(Math.PI * clamp01(p)));
 const easeOut = (p) => 1 - (1 - p) ** 3;
 const easeIn = (p) => p * p * p;
 const backOut = (p) => {
@@ -504,11 +505,34 @@ export function upcomingVideoStarts(project, t, ahead) {
   return out;
 }
 
-/** Gain of an audio-bearing clip at timeline time t (keyframes, fades, mute). */
-export function gainAt(clip, t) {
+/**
+ * Equal-power (cos/sin) crossfade gain across staggered overlapping clips on the same track.
+ * Stacked clips with identical [start, end] are left at unity gain.
+ */
+export function crossfadeGain(clip, t, track) {
+  if (!track?.clips?.length) return 1;
+  const cEnd = clip.start + clip.duration;
+  let g = 1;
+  for (const other of track.clips) {
+    if (other === clip || other.muted || other.disabled) continue;
+    const oEnd = other.start + other.duration;
+    if (!clip.fadeIn && other.start < clip.start && oEnd > clip.start && oEnd < cEnd && t >= clip.start && t < oEnd) {
+      g *= Math.sin(clamp01((t - clip.start) / (oEnd - clip.start)) * Math.PI * 0.5);
+    }
+    if (!clip.fadeOut && clip.start < other.start && cEnd > other.start && cEnd < oEnd && t >= other.start && t < cEnd) {
+      g *= Math.cos(clamp01((t - other.start) / (cEnd - other.start)) * Math.PI * 0.5);
+    }
+  }
+  return g;
+}
+
+/** Gain of an audio-bearing clip at timeline time t (keyframes, S-curve fades, crossfades, mute). */
+export function gainAt(clip, t, track = null) {
   if (clip.muted || clip.disabled) return 0;
+  const orig = clip;
   clip = clip.renderSource || clip;
   let g = ownGain(clip, t);
+  if (g > 0 && track) g *= crossfadeGain(orig, t, track);
   // Clips inside compound clips also follow the compound's volume and fades.
   for (let c = clip; c && g > 0; c = c.parent) {
     if (c !== clip) g *= ownGain(c, t);
@@ -524,11 +548,11 @@ function ownGain(clip, t) {
   let g = Math.max(0, valueAt(clip.keyframes, 'volume', local, clip.volume)) * loudnessGain(clip);
   if (clip.fadeIn > 0) {
     const timing = contentTime(clip, local, 'fadeIn');
-    if (timing.local < clip.fadeIn) g *= Math.max(0, timing.local / clip.fadeIn);
+    if (timing.local < clip.fadeIn) g *= sCurveFade(timing.local / clip.fadeIn);
   }
   if (clip.fadeOut > 0) {
     const timing = contentTime(clip, local, 'fadeOut');
-    if (timing.local > timing.duration - clip.fadeOut) g *= Math.max(0, (timing.duration - timing.local) / clip.fadeOut);
+    if (timing.local > timing.duration - clip.fadeOut) g *= sCurveFade((timing.duration - timing.local) / clip.fadeOut);
   }
   return Math.max(0, g);
 }

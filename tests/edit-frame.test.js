@@ -10,7 +10,13 @@ vi.mock('mediabunny', () => ({
   Input: class { async getPrimaryVideoTrack() { return { canDecode: async () => true }; } dispose() { disposed(); } },
   CanvasSink: class { async getCanvas(sec) { let frame = 0; while (frame < 59 && Math.round((frame + 1) / 30 * 1000) / 1000 <= sec) frame++; return { canvas: { frame } }; } },
 }));
-vi.mock('../src/media/segmenter.js', () => ({ SEG_SIZE: 2, ready: async () => true, segment: () => ({ width: 2, height: 2, data: new Uint8ClampedArray(4).fill(255) }), segmenterError: () => null }));
+vi.mock('../src/media/segmenter.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  SEG_SIZE: 2,
+  ready: async () => true,
+  segmentFrame: async () => ({ width: 2, height: 2, data: new Float32Array(4).fill(1) }),
+  segmenterError: () => null,
+}));
 const cancel = () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel')?.click();
 afterEach(async () => { cancel(); await new Promise(requestAnimationFrame); document.body.replaceChildren(); vi.restoreAllMocks(); vi.unstubAllGlobals(); disposed.mockClear(); });
 it.each([['crop', false], ['crop', true], ['cutout', false], ['cutout', true]])('shows the player frame in %s with freeze=%s', async (tool, freeze) => {

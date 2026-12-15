@@ -114,7 +114,7 @@ export const BODY_EFFECT_SHADERS = {
   void main() {
     vec4 c = src(v_uv);
     float light = max(personGlow(v_uv, 0.05 + u_size * 0.35, 0.55), personEdge(v_uv));
-    float k = 1.0 - u_strength * 0.9 * (1.0 - light);
+    float k = 1.0 - u_strength * (1.0 - light);
     outColor = vec4(c.rgb * k, c.a);
   }`),
   'body-shadow': body(`uniform float u_angle; uniform float u_size; uniform float u_soft; uniform vec3 u_color;

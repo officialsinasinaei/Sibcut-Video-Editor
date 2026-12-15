@@ -6,6 +6,8 @@
  * so preview and export match.
  */
 
+import { hasArabicScript } from './text-layout.js';
+
 const clamp01 = (v) => Math.min(1, Math.max(0, v));
 const easeOut = (p) => 1 - (1 - p) ** 3;
 const easeIn = (p) => p * p * p;
@@ -32,10 +34,11 @@ export function hash01(a, b) {
 
 const UPPER = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#%&*+<>?';
 const LOWER = 'abcdefghijklmnopqrstuvwxyz0123456789#%&*+<>?';
+const PERSIAN = 'ابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهی۰۱۲۳۴۵۶۷۸۹';
 
 /** A stand-in character for the decoder effect. */
 export function scrambleChar(ch, i, step) {
-  const set = ch === ch.toLowerCase() && ch !== ch.toUpperCase() ? LOWER : UPPER;
+  const set = hasArabicScript(ch) ? PERSIAN : ch === ch.toLowerCase() && ch !== ch.toUpperCase() ? LOWER : UPPER;
   return set[Math.floor(hash01(i + 1, step + 7) * set.length)];
 }
 
@@ -83,13 +86,19 @@ export const TEXT_ANIMS = {
     fn: (q, g, e) => ({ dx: (hash01(g.ci, e.step) - 0.5) * e.size * 0.06, dy: (hash01(g.ci + 99, e.step) - 0.5) * e.size * 0.06, rot: (hash01(g.ci + 7, e.step) - 0.5) * 0.12 }),
   },
   // Sung words take the highlight color as the clip plays (the whole clip is one cycle).
-  karaoke: { phase: 'loop', unit: 'all', whole: true, fn: (q, g, e) => (g.wi >= 0 && g.wi <= activeWord(q, e.wordLens) ? { color: e.highlight } : {}) },
+  karaoke: { phase: 'loop', unit: 'all', whole: true, wordOnly: true, fn: (q, g, e) => (g.wi >= 0 && g.wi <= activeWord(q, e.wordLens) ? { color: e.highlight } : {}) },
 };
 
 export const isGlyphAnim = (id) => Boolean(id) && Object.hasOwn(TEXT_ANIMS, id);
 
 /** Loop animations that span the whole clip instead of repeating. */
 export const isWholeClipAnim = (id) => Boolean(TEXT_ANIMS[id]?.whole);
+
+/** True when every active animation operates uniformly on whole words (no per-letter motion). */
+export const isWordLevelOnly = (entries) => Boolean(entries?.length) && entries.every((en) => {
+  const def = TEXT_ANIMS[en.id];
+  return def && (def.unit === 'word' || def.wordOnly);
+});
 
 /** Word being sung at progress p, words weighted by their length (+1 for the gap). */
 export function activeWord(p, wordLens) {

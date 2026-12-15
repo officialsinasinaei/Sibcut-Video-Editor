@@ -19,7 +19,7 @@ import { abortable } from '../lib/abort.js';
 import { projectDuration } from '../model/timeline.js';
 import { Compositor } from './compositor.js';
 import { ensureLuts } from './luts.js';
-import { ensureCutout } from './cutout.js';
+import { ensureCutout, prepareCutoutFrames } from './cutout.js';
 import { TextCache, fontString } from './text.js';
 import { expandProject } from './compound.js';
 import { evaluate, audibleClips } from './scene.js';
@@ -611,13 +611,17 @@ export class FrameRenderer {
 
   _resolve(layer) {
     if (layer.kind === 'text' || layer.kind === 'sticker' || layer.kind === 'avatar') return this.text.get(layer, this.scale);
-    if (layer.kind === 'media') return this.media.resolved.get(layer.clip.id) || null;
+    if (layer.kind === 'media') {
+      const info = this.media.resolved.get(layer.clip.id);
+      return info ? { ...info, fps: this.project.settings.fps } : null;
+    }
     return null;
   }
 
   async render(t) {
     const layers = evaluate(this.project, t);
     await this.media.prepare(layers);
+    await prepareCutoutFrames(this.compositor, layers, (l) => this._resolve(l));
     if (!this.compositor.render(layers, { settings: this.project.settings, time: t / US })) throw new Error('WebGL context lost while rendering');
     this.text.sweep();
     await this.media.sweep();

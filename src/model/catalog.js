@@ -305,6 +305,7 @@ export const FONTS = [
   { id: 'Dancing Script', label: 'Dancing Script', css: "'Dancing Script', cursive" },
   { id: 'Permanent Marker', label: 'Permanent Marker', css: "'Permanent Marker', cursive" },
   { id: 'Roboto Mono', label: 'Roboto Mono', css: "'Roboto Mono', monospace" },
+  { id: 'Vazirmatn', label: 'Vazirmatn (Farsi)', css: "'Vazirmatn', 'IRANSans', 'Tahoma', 'Segoe UI', 'Arial', sans-serif" },
 ];
 
 const FONT_CSS_MAP = new Map(FONTS.map((f) => [f.id, f.css]));

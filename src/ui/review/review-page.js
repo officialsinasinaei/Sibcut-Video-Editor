@@ -666,13 +666,11 @@ export class ReviewPage {
   onKey(e) {
     if (e.defaultPrevented || document.querySelector('dialog[open]')) return;
     const t = e.target;
-    if (t.matches?.('input:not([type=checkbox]), textarea, select, [contenteditable="true"]')) return;
+    if (t.matches?.('input:not([type=range]):not([type=checkbox]):not([type=radio]):not([type=color]), textarea, select, [contenteditable="true"]')) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     const n = e.shiftKey ? 10 : 1;
     if (key === ' ') {
-      // Space presses a focused control (a button, a checkbox...) instead of playing.
-      if (t.matches?.('button, a, input, summary, [role=button], [role=checkbox], [role=switch], [role=radio], [role=tab], [role=option], [role=menuitem]') && !t.closest('[data-space-plays]')) return;
       this.toggle();
     } else if (key === 'k') this.video.pause();
     else if (key === 'j' || (key === 'ArrowLeft' && !t.closest?.('[data-own-arrows]'))) this.step(-n);

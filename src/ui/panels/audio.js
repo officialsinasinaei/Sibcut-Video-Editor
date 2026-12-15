@@ -356,7 +356,7 @@ function ttsPanel(ctx) {
   let audio = null, audioUrl = null, previewSource = null;
   const context = () => JSON.stringify([store.project.id, store.project.timelineId, ...(store.nest || []).map((f) => f.id)]);
 
-  const text = h('textarea#tts-text.textarea.tts-text', { maxLength: TTS_MAX, rows: 5, placeholder: 'Type or paste what should be read aloud', 'aria-describedby': 'tts-count' });
+  const text = h('textarea#tts-text.textarea.tts-text', { maxLength: TTS_MAX, rows: 5, placeholder: 'Type or paste what should be read aloud', 'aria-describedby': 'tts-count', dir: 'auto' });
   const count = h('span#tts-count.tts-count', `0 / ${TTS_MAX}`);
   const useClip = h('button.btn.small.ghost', { type: 'button' }, icon('text', 14), 'Use selected text');
   const voices = segmented({

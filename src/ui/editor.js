@@ -49,7 +49,7 @@ function runKey(commands, e, where) {
 }
 
 /** Elements where typed keys are text, not editor shortcuts. */
-const TYPING_FIELDS = 'input:not([type=range]):not([type=checkbox]):not([type=color]), textarea, select, [contenteditable="true"]';
+const TYPING_FIELDS = 'input:not([type=range]):not([type=checkbox]):not([type=radio]):not([type=color]), textarea, select, [contenteditable="true"]';
 
 /** The gallery cover is saved this long after the last edit (then when the browser is idle). */
 const COVER_DELAY = 8000;
@@ -361,8 +361,8 @@ export class Editor {
       const here = !focus || focus === document.body || Boolean(focus.closest?.('.ai-panel, .sheet'));
       if (e.key.toLowerCase() === 'a' ? inLog(t) : here && sel && !sel.isCollapsed && inLog(sel.anchorNode)) return;
     }
-    // Space and Enter activate focused buttons and check boxes, except where a control opts in to play.
-    if ((e.key === ' ' || e.key === 'Enter') && t.matches?.('button, [role=button], [role=tab], [role=radio], [role=switch], [role=checkbox], input[type=checkbox], input[type=color], a') && !t.closest('[data-space-plays]')) return;
+    // Enter activates focused buttons and check boxes; Space plays/pauses everywhere outside text fields and selects.
+    if (e.key === 'Enter' && t.matches?.('button, [role=button], [role=tab], [role=radio], [role=switch], [role=checkbox], input[type=checkbox], input[type=color], a') && !t.closest('[data-space-plays]')) return;
     // Arrow keys belong to sliders, tab lists and the timeline's own navigation.
     if (e.key.startsWith('Arrow') && (t.matches?.('input[type=range], [role=tab], [role=radio], [role=separator], [role=slider]') || t.closest?.('[data-own-arrows]'))) return;
     runKey(this.ctx.commands, e);

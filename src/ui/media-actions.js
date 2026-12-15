@@ -158,6 +158,7 @@ export function createMediaActions(ctx) {
     store.update('Replace media file', (p) => {
       n = swapAsset(p, assetId, asset);
     });
+    ctx.player?.forgetAsset?.(assetId);
     await a.checkMissingMedia({ notify: false });
     if (asset.duration && old.duration && asset.duration < old.duration) toast('The new file is shorter, so some clips may now run past its end.', { kind: 'info' });
     announce(`${n} clip${n === 1 ? '' : 's'} now use ${asset.name}`);

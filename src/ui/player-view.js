@@ -782,14 +782,9 @@ export function createPlayerView(ctx) {
     playBtn.setAttribute('data-tip', playing ? 'Pause' : 'Play');
     drawOverlay();
   };
-  let rafPending = 0;
   const onFrame = () => {
-    if (rafPending) return;
-    rafPending = requestAnimationFrame(() => {
-      rafPending = 0;
-      updateTime();
-      if (!player.playing) drawOverlay();
-    });
+    updateTime();
+    if (!player.playing) drawOverlay();
   };
   const offs = [
     player.on('proxy', syncProxyBtn),

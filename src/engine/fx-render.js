@@ -10,21 +10,96 @@
  * finished clip.
  */
 import { poseMatrix, inverse, multiply, axes } from '../lib/geometry.js';
+import * as shaders from './shaders.js';
 import { FULL_VS, QUAD_VS, PLACE_FS, effectShader } from './shaders.js';
-import { effectIsOff, effectUniforms } from '../model/effect-params.js';
+import { effectIsOff, effectParamDefs } from '../model/effect-params.js';
 import { isBodyEffect } from '../model/body-effects.js';
 import { bindPersonMatte, MATTE_UNIT } from './cutout.js';
 import { drawClipCanvas } from './layer-extras.js';
 
 const failed = new Set();
+const UNIFORM_NAMES = new Map();
+const SINGLE_KEYS = new Map();
+const SUB_KEYS = new Map();
+const HEX_RE = /^#[0-9a-f]{6}$/i;
+const PYR_SLOTS = ['pyr0', 'pyr1', 'pyr2', 'pyr3'];
+const _pyrTargets = [null, null, null, null];
+const _fxRgb = [0, 0, 0];
+const _defaultTiming = { time: 0, duration: 0 };
+const _timing = { time: 0, duration: 0 };
+const _zeroCrop = { l: 0, t: 0, r: 0, b: 0 };
+const _personOut = { tex: null, rect: new Float32Array(4), flip: [0, 0], texel: [0, 0] };
+const _fxBox = { cx: 0, cy: 0, w: 0, h: 0, skew: 0 };
+const _innerLayer = {};
+let _fixedInfo = null;
+const _fixedResolve = () => _fixedInfo;
+
+function uniformName(key) {
+  let name = UNIFORM_NAMES.get(key);
+  if (!name) {
+    name = `u_${key}`;
+    UNIFORM_NAMES.set(key, name);
+  }
+  return name;
+}
+
+function subProgramKey(id, suffix) {
+  let byId = SUB_KEYS.get(id);
+  if (!byId) {
+    byId = new Map();
+    SUB_KEYS.set(id, byId);
+  }
+  let k = byId.get(suffix);
+  if (!k) {
+    k = `fx:${id}:${suffix}`;
+    byId.set(suffix, k);
+  }
+  return k;
+}
+
+function applyEffectUniforms(comp, p, id, params) {
+  const defs = effectParamDefs(id);
+  for (let i = 0; i < defs.length; i++) {
+    const d = defs[i];
+    const uName = uniformName(d.key);
+    const v = params?.[d.key] ?? d.def;
+    if (d.type === 'color') {
+      const hex = HEX_RE.test(String(v)) ? v : d.def;
+      const n = parseInt(String(hex).slice(1), 16);
+      _fxRgb[0] = ((n >> 16) & 255) / 255;
+      _fxRgb[1] = ((n >> 8) & 255) / 255;
+      _fxRgb[2] = (n & 255) / 255;
+      comp._set(p, uName, _fxRgb);
+    } else {
+      const num = Number(v);
+      const n = Number.isFinite(num) ? num : d.def;
+      comp._set(p, uName, d.raw ? n : n / 100);
+    }
+  }
+}
+
+function bindPersonUniforms(comp, p, person, tex0, tex1 = null) {
+  comp._bindTex(MATTE_UNIT, person.tex);
+  comp._seti(p, 'u_person', MATTE_UNIT);
+  comp._set(p, 'u_personRect', person.rect);
+  comp._set(p, 'u_personFlip', person.flip[0], person.flip[1]);
+  comp._set(p, 'u_personTexel', person.texel[0], person.texel[1]);
+  comp._bindTex(0, tex0);
+  if (tex1) comp._bindTex(1, tex1);
+}
 
 /** Lazily compiled effect program; null (and one warning) if it fails to build. */
 function fxProgram(comp, id) {
   if (failed.has(id)) return null;
   const fs = effectShader(id);
   if (!fs) return null;
+  let key = SINGLE_KEYS.get(id);
+  if (!key) {
+    key = `fx:${id}`;
+    SINGLE_KEYS.set(id, key);
+  }
   try {
-    return comp._program(`fx:${id}`, FULL_VS, fs);
+    return comp._program(key, FULL_VS, fs);
   } catch (err) {
     failed.add(id);
     console.warn(`Effect ${id} is unavailable:`, err?.message || err);
@@ -32,15 +107,209 @@ function fxProgram(comp, id) {
   }
 }
 
+function fxSubProgram(comp, cacheKey, fs) {
+  if (failed.has(cacheKey)) return null;
+  try {
+    return comp._program(cacheKey, FULL_VS, fs);
+  } catch (err) {
+    failed.add(cacheKey);
+    console.warn(`Effect ${cacheKey} is unavailable:`, err?.message || err);
+    return null;
+  }
+}
+
+function runPassChain(comp, id, params, src, dst, timing, person, passes) {
+  const gl = comp.gl;
+  const n = passes.length;
+  if (n === 0) return false;
+  let prev = null;
+  for (let i = 0; i < n; i++) {
+    const pass = passes[i];
+    const isLast = i === n - 1;
+    const scale = pass.scale ?? 1;
+    const target = isLast
+      ? dst
+      : poolTarget(
+          comp,
+          (i & 1) ? 'pp1' : 'pp0',
+          Math.max(2, Math.round(src.w * scale)),
+          Math.max(2, Math.round(src.h * scale)),
+          !!pass.float,
+        );
+    const prog = fxSubProgram(comp, subProgramKey(id, pass.key || i), pass.fs);
+    if (!prog) return false;
+    comp._into(target);
+    gl.disable(gl.BLEND);
+    const p = comp._use(prog);
+    const inputMode = pass.input || (i === 0 ? 'src' : 'prev');
+    let tex0;
+    let tex1 = null;
+    if (inputMode === 'both') {
+      tex0 = src.tex;
+      const aux = prev || src;
+      tex1 = aux.tex;
+      comp._bindTex(0, tex0);
+      comp._seti(p, 'u_tex', 0);
+      comp._set(p, 'u_texel', 1 / src.w, 1 / src.h);
+      comp._bindTex(1, tex1);
+      comp._seti(p, 'u_aux', 1);
+      comp._seti(p, 'u_blurTex', 1);
+      comp._set(p, 'u_auxTexel', 1 / aux.w, 1 / aux.h);
+      comp._set(p, 'u_blurTexel', 1 / aux.w, 1 / aux.h);
+    } else {
+      const inp = inputMode === 'src' || !prev ? src : prev;
+      tex0 = inp.tex;
+      comp._bindTex(0, tex0);
+      comp._seti(p, 'u_tex', 0);
+      comp._set(p, 'u_texel', 1 / inp.w, 1 / inp.h);
+    }
+    comp._set(p, 'u_res', target.w, target.h);
+    comp._set(p, 'u_px', comp.pxScale);
+    comp._set(p, 'u_time', timing.time);
+    comp._set(p, 'u_dur', timing.duration);
+    comp._seti(p, 'u_pass', i);
+    comp._seti(p, 'u_passCount', n);
+    applyEffectUniforms(comp, p, id, params);
+    if (person) bindPersonUniforms(comp, p, person, tex0, tex1);
+    comp._fullPass(p);
+    prev = target;
+  }
+  return true;
+}
+
+function runPyramid(comp, id, params, src, dst, timing, person, multi) {
+  const gl = comp.gl;
+  const downFs = multi.down || shaders.KAWASE_DOWN_FS;
+  const upFs = multi.up || shaders.KAWASE_UP_FS;
+  if (!downFs || !upFs) return false;
+  const downProg = fxSubProgram(comp, multi.down ? subProgramKey(id, 'down') : 'fx:kawase-down', downFs);
+  const upProg = fxSubProgram(comp, multi.up ? subProgramKey(id, 'up') : 'fx:kawase-up', upFs);
+  if (!downProg || !upProg) return false;
+
+  const preFs = multi.thresholdFs || multi.prefilter || null;
+  const compFs = multi.compositeFs || multi.composite || null;
+  const preProg = preFs ? fxSubProgram(comp, subProgramKey(id, 'pre'), preFs) : null;
+  const compProg = compFs ? fxSubProgram(comp, subProgramKey(id, 'comp'), compFs) : null;
+  if ((preFs && !preProg) || (compFs && !compProg)) return false;
+
+  const rawLevels = typeof multi.levels === 'function' ? multi.levels(params, comp.pxScale) : (multi.levels ?? 3);
+  const levels = Math.max(1, Math.min(4, Math.round(rawLevels)));
+  const offset = typeof multi.offset === 'function' ? multi.offset(params, comp.pxScale) : (multi.offset ?? 1);
+  const useFloat = !!multi.float;
+
+  let pw = src.w;
+  let ph = src.h;
+  for (let i = 0; i < levels; i++) {
+    pw = Math.max(2, pw >> 1);
+    ph = Math.max(2, ph >> 1);
+    _pyrTargets[i] = poolTarget(comp, PYR_SLOTS[i], pw, ph, useFloat);
+  }
+
+  // Pass 0: src -> half-res level 0 (prefilter/threshold or first Dual-Kawase downsample).
+  const t0 = _pyrTargets[0];
+  comp._into(t0);
+  gl.disable(gl.BLEND);
+  if (preProg) {
+    const p = comp._use(preProg);
+    comp._bindTex(0, src.tex);
+    comp._seti(p, 'u_tex', 0);
+    comp._set(p, 'u_texel', 1 / src.w, 1 / src.h);
+    comp._set(p, 'u_res', t0.w, t0.h);
+    comp._set(p, 'u_px', comp.pxScale);
+    comp._set(p, 'u_time', timing.time);
+    comp._set(p, 'u_dur', timing.duration);
+    comp._set(p, 'u_offset', offset);
+    applyEffectUniforms(comp, p, id, params);
+    if (person) bindPersonUniforms(comp, p, person, src.tex);
+    comp._fullPass(p);
+  } else {
+    const p = comp._use(downProg);
+    comp._bindTex(0, src.tex);
+    comp._seti(p, 'u_tex', 0);
+    comp._set(p, 'u_texel', 1 / src.w, 1 / src.h);
+    comp._set(p, 'u_res', t0.w, t0.h);
+    comp._set(p, 'u_px', comp.pxScale);
+    comp._set(p, 'u_offset', offset);
+    comp._fullPass(p);
+  }
+
+  // Downsample pyramid: level i-1 -> level i.
+  for (let i = 1; i < levels; i++) {
+    const prev = _pyrTargets[i - 1];
+    const cur = _pyrTargets[i];
+    comp._into(cur);
+    const p = comp._use(downProg);
+    comp._bindTex(0, prev.tex);
+    comp._seti(p, 'u_tex', 0);
+    comp._set(p, 'u_texel', 1 / prev.w, 1 / prev.h);
+    comp._set(p, 'u_res', cur.w, cur.h);
+    comp._set(p, 'u_px', comp.pxScale);
+    comp._set(p, 'u_offset', offset);
+    comp._fullPass(p);
+  }
+
+  // Upsample pyramid: level i+1 -> level i.
+  for (let i = levels - 2; i >= 0; i--) {
+    const prev = _pyrTargets[i + 1];
+    const cur = _pyrTargets[i];
+    comp._into(cur);
+    const p = comp._use(upProg);
+    comp._bindTex(0, prev.tex);
+    comp._seti(p, 'u_tex', 0);
+    comp._set(p, 'u_texel', 1 / prev.w, 1 / prev.h);
+    comp._set(p, 'u_res', cur.w, cur.h);
+    comp._set(p, 'u_px', comp.pxScale);
+    comp._set(p, 'u_offset', offset);
+    comp._fullPass(p);
+  }
+
+  // Final pass into dst: composite(src, pyr[0]) or direct upsample(pyr[0] -> dst).
+  comp._into(dst);
+  if (compProg) {
+    const p = comp._use(compProg);
+    comp._bindTex(0, src.tex);
+    comp._seti(p, 'u_tex', 0);
+    comp._set(p, 'u_texel', 1 / src.w, 1 / src.h);
+    comp._bindTex(1, t0.tex);
+    comp._seti(p, 'u_blurTex', 1);
+    comp._seti(p, 'u_aux', 1);
+    comp._set(p, 'u_blurTexel', 1 / t0.w, 1 / t0.h);
+    comp._set(p, 'u_auxTexel', 1 / t0.w, 1 / t0.h);
+    comp._set(p, 'u_res', dst.w, dst.h);
+    comp._set(p, 'u_px', comp.pxScale);
+    comp._set(p, 'u_time', timing.time);
+    comp._set(p, 'u_dur', timing.duration);
+    comp._set(p, 'u_offset', offset);
+    applyEffectUniforms(comp, p, id, params);
+    if (person) bindPersonUniforms(comp, p, person, src.tex, t0.tex);
+    comp._fullPass(p);
+  } else {
+    const p = comp._use(upProg);
+    comp._bindTex(0, t0.tex);
+    comp._seti(p, 'u_tex', 0);
+    comp._set(p, 'u_texel', 1 / t0.w, 1 / t0.h);
+    comp._set(p, 'u_res', dst.w, dst.h);
+    comp._set(p, 'u_px', comp.pxScale);
+    comp._set(p, 'u_offset', offset);
+    comp._fullPass(p);
+  }
+  return true;
+}
+
 /**
  * Run one effect from src into dst (both { fb, tex, w, h }). Returns false
  * when nothing was drawn (effect off at these params, unknown, or broken),
  * in which case dst is untouched and src still holds the picture.
  */
-export function effectPass(comp, id, params, src, dst, { time = 0, duration = 0 } = {}, person = null) {
+export function effectPass(comp, id, params, src, dst, timing = _defaultTiming, person = null) {
   if (effectIsOff(id, params)) return false;
   // Body effects need the clip's person matte (only in a clip's own stack).
   if (isBodyEffect(id) && !person) return false;
+  const multi = shaders.multiPassEffect?.(id) ?? shaders.effectMultiPass?.(id);
+  if (multi && typeof comp.gl?.createTexture === 'function') {
+    if (multi.passes) return runPassChain(comp, id, params, src, dst, timing, person, multi.passes);
+    return runPyramid(comp, id, params, src, dst, timing, person, multi);
+  }
   const prog = fxProgram(comp, id);
   if (!prog) return false;
   const gl = comp.gl;
@@ -52,17 +321,10 @@ export function effectPass(comp, id, params, src, dst, { time = 0, duration = 0 
   comp._set(p, 'u_texel', 1 / src.w, 1 / src.h);
   comp._set(p, 'u_res', src.w, src.h);
   comp._set(p, 'u_px', comp.pxScale);
-  comp._set(p, 'u_time', time);
-  comp._set(p, 'u_dur', duration);
-  for (const [name, value] of effectUniforms(id, params)) comp._set(p, name, value);
-  if (person) {
-    comp._bindTex(MATTE_UNIT, person.tex);
-    comp._seti(p, 'u_person', MATTE_UNIT);
-    comp._set(p, 'u_personRect', person.rect);
-    comp._set(p, 'u_personFlip', person.flip[0], person.flip[1]);
-    comp._set(p, 'u_personTexel', person.texel[0], person.texel[1]);
-    comp._bindTex(0, src.tex);
-  }
+  comp._set(p, 'u_time', timing.time);
+  comp._set(p, 'u_dur', timing.duration);
+  applyEffectUniforms(comp, p, id, params);
+  if (person) bindPersonUniforms(comp, p, person, src.tex);
   comp._fullPass(p);
   return true;
 }
@@ -90,8 +352,14 @@ function makeTarget(gl, w, h, float) {
  */
 export function poolTarget(comp, slot, w, h, float = false) {
   const pool = (comp.clipFxPool ||= new Map());
-  const key = `${slot}:${w}x${h}${float ? 'f' : ''}`;
-  let t = pool.get(key);
+  const bySlot = (comp._poolBySlot ||= new Map());
+  let bySize = bySlot.get(slot);
+  if (!bySize) {
+    bySize = new Map();
+    bySlot.set(slot, bySize);
+  }
+  const dimKey = (w * 65536 + h) * 2 + (float ? 1 : 0);
+  let t = bySize.get(dimKey);
   if (!t) {
     // Drop buffers nobody used for a while (clips that left, old sizes).
     for (const [k, e] of pool) {
@@ -99,13 +367,59 @@ export function poolTarget(comp, slot, w, h, float = false) {
         comp.gl.deleteFramebuffer(e.fb);
         comp.gl.deleteTexture(e.tex);
         pool.delete(k);
+        const sMap = bySlot.get(e._slot);
+        if (sMap) sMap.delete(e._dimKey);
       }
     }
     t = makeTarget(comp.gl, w, h, float);
-    pool.set(key, t);
+    t._slot = slot;
+    t._dimKey = dimKey;
+    bySize.set(dimKey, t);
+    pool.set(`${slot}:${w}x${h}${float ? 'f' : ''}`, t);
   }
   t.used = comp.frame;
   return t;
+}
+
+/** Drop pooled FBO targets unused for longer than `maxAge` frames. */
+export function sweepClipFx(comp, maxAge = 120) {
+  const pool = comp.clipFxPool;
+  const bySlot = comp._poolBySlot;
+  if (!pool) return;
+  for (const [k, e] of pool) {
+    if (comp.frame - e.used > maxAge) {
+      comp.gl.deleteFramebuffer(e.fb);
+      comp.gl.deleteTexture(e.tex);
+      pool.delete(k);
+      const sMap = bySlot?.get(e._slot);
+      if (sMap) sMap.delete(e._dimKey);
+    }
+  }
+}
+
+/** Pre-compile GLSL shader programs for an effect (single or multi-pass) without rendering. */
+export function warmEffectProgram(comp, id) {
+  if (!id || failed.has(id)) return;
+  const multi = shaders.multiPassEffect?.(id) ?? shaders.effectMultiPass?.(id);
+  if (multi && typeof comp.gl?.createTexture === 'function') {
+    if (multi.passes) {
+      for (let i = 0; i < multi.passes.length; i++) {
+        const pass = multi.passes[i];
+        fxSubProgram(comp, subProgramKey(id, pass.key || i), pass.fs);
+      }
+      return;
+    }
+    const downFs = multi.down || shaders.KAWASE_DOWN_FS;
+    const upFs = multi.up || shaders.KAWASE_UP_FS;
+    if (downFs) fxSubProgram(comp, multi.down ? subProgramKey(id, 'down') : 'fx:kawase-down', downFs);
+    if (upFs) fxSubProgram(comp, multi.up ? subProgramKey(id, 'up') : 'fx:kawase-up', upFs);
+    const preFs = multi.thresholdFs || multi.prefilter || null;
+    const compFs = multi.compositeFs || multi.composite || null;
+    if (preFs) fxSubProgram(comp, subProgramKey(id, 'pre'), preFs);
+    if (compFs) fxSubProgram(comp, subProgramKey(id, 'comp'), compFs);
+    return;
+  }
+  fxProgram(comp, id);
 }
 
 /** Free the clip effect buffers (dispose, context loss). */
@@ -119,6 +433,7 @@ export function freeClipFx(comp, { lost = false } = {}) {
     }
   }
   comp.clipFxPool = null;
+  comp._poolBySlot = null;
 }
 
 /** The person matte of a media layer, mapped to its effect buffer, or null. */
@@ -126,9 +441,19 @@ function personFor(comp, layer, info) {
   if (layer.kind !== 'media' || !layer.clip) return null;
   const t = bindPersonMatte(comp, layer, info);
   if (!t) return null;
-  const c = layer.crop || { l: 0, t: 0, r: 0, b: 0 };
-  const rect = [c.l, c.b, Math.max(0.05, 1 - c.l - c.r), Math.max(0.05, 1 - c.t - c.b)];
-  return { tex: t.tex, rect, flip: [layer.flipH ? 1 : 0, layer.flipV ? 1 : 0], texel: [1 / t.mw / rect[2], 1 / t.mh / rect[3]] };
+  const c = layer.crop || _zeroCrop;
+  const rw = Math.max(0.05, 1 - c.l - c.r);
+  const rh = Math.max(0.05, 1 - c.t - c.b);
+  _personOut.tex = t.tex;
+  _personOut.rect[0] = c.l;
+  _personOut.rect[1] = c.b;
+  _personOut.rect[2] = rw;
+  _personOut.rect[3] = rh;
+  _personOut.flip[0] = layer.flipH ? 1 : 0;
+  _personOut.flip[1] = layer.flipV ? 1 : 0;
+  _personOut.texel[0] = 1 / t.mw / rw;
+  _personOut.texel[1] = 1 / t.mh / rh;
+  return _personOut;
 }
 
 /** Scale steps of 2^(1/2) so animated zooms reuse buffers. */
@@ -171,15 +496,20 @@ export function drawLayerWithEffects(comp, layer, time) {
   if (!list?.length) return comp._drawLayer(layer, time);
   const info = comp.resolve(layer);
   if (!info || !info.source) return false;
-  const box = comp.layerBox(layer, info);
+  const box = comp._layerBox ? comp._layerBox(layer, info, _fxBox) : comp.layerBox(layer, info);
+  const bx = box.cx;
+  const by = box.cy;
+  const bw = box.w;
+  const bh = box.h;
+  const bskew = box.skew || 0;
   const scale = Math.abs(layer.scale);
-  if (!(scale > 1e-4) || !(box.w > 0) || !(box.h > 0)) return false;
+  if (!(scale > 1e-4) || !(bw > 0) || !(bh > 0)) return false;
   // The clip's own size, before its scale and its separate width and height scales: those
   // are applied once, when the buffer is placed (step 3).
   const ax = Math.abs(layer.sx ?? 1) || 1;
   const ay = Math.abs(layer.sy ?? 1) || 1;
-  const natW = box.w / (scale * ax);
-  const natH = box.h / (scale * ay);
+  const natW = bw / (scale * ax);
+  const natH = bh / (scale * ay);
   // Buffer size: the clip's size on screen (in output pixels), bucketed and capped.
   const k = comp.width / comp.projW;
   let sz = bucket(scale) * k;
@@ -203,17 +533,33 @@ export function drawLayerWithEffects(comp, layer, time) {
   gl.clear(gl.COLOR_BUFFER_BIT);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-  const saved = { projW: comp.projW, projH: comp.projH, resolve: comp.resolve };
+  const savedProjW = comp.projW;
+  const savedProjH = comp.projH;
+  const savedResolve = comp.resolve;
   comp.projW = natW;
   comp.projH = natH;
-  comp.resolve = () => info;
+  _fixedInfo = info;
+  comp.resolve = _fixedResolve;
+  for (const key in _innerLayer) delete _innerLayer[key];
+  Object.assign(_innerLayer, layer);
+  _innerLayer.x = 0;
+  _innerLayer.y = 0;
+  _innerLayer.scale = 1;
+  _innerLayer.sx = 1;
+  _innerLayer.sy = 1;
+  _innerLayer.skew = 0;
+  _innerLayer.rotation = 0;
+  _innerLayer.opacity = 1;
+  _innerLayer.blur = 0;
+  _innerLayer.extras = innerExtras(layer, savedProjW, savedProjH, natW, natH);
   let ok;
   try {
-    ok = comp._drawLayer({ ...layer, x: 0, y: 0, scale: 1, sx: 1, sy: 1, skew: 0, rotation: 0, opacity: 1, blur: 0, extras: innerExtras(layer, saved.projW, saved.projH, natW, natH) }, time);
+    ok = comp._drawLayer(_innerLayer, time);
   } finally {
-    comp.projW = saved.projW;
-    comp.projH = saved.projH;
-    comp.resolve = saved.resolve;
+    comp.projW = savedProjW;
+    comp.projH = savedProjH;
+    comp.resolve = savedResolve;
+    _fixedInfo = null;
   }
   if (!ok) {
     comp._into(back);
@@ -221,10 +567,18 @@ export function drawLayerWithEffects(comp, layer, time) {
   }
 
   // 2. The effect stack, ping-ponging between the two buffers.
-  const timing = { time: (layer.fxTime || 0) / 1e6, duration: (layer.fxDur || 0) / 1e6 };
-  const person = list.some((fx) => isBodyEffect(fx.id)) ? personFor(comp, layer, info) : null;
-  for (const fx of list) {
-    if (effectPass(comp, fx.id, fx.params, cur, other, timing, person)) [cur, other] = [other, cur];
+  _timing.time = (layer.fxTime || 0) / 1e6;
+  _timing.duration = (layer.fxDur || 0) / 1e6;
+  let hasBody = false;
+  for (let i = 0; i < list.length; i++) {
+    if (isBodyEffect(list[i].id)) { hasBody = true; break; }
+  }
+  const person = hasBody ? personFor(comp, layer, info) : null;
+  for (let i = 0; i < list.length; i++) {
+    const fx = list[i];
+    if (effectPass(comp, fx.id, fx.params, cur, other, _timing, person)) {
+      const tmp = cur; cur = other; other = tmp;
+    }
   }
 
   // 3. Place the result with the clip's transform.
@@ -232,8 +586,8 @@ export function drawLayerWithEffects(comp, layer, time) {
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   const p = comp._use(comp._program('clipfx-place', QUAD_VS, PLACE_FS));
-  comp._set(p, 'u_matrix', comp._matrix(box.cx, box.cy, box.w, box.h, layer.rotation, box.skew));
-  comp._set(p, 'u_uvRect', [0, 0, 1, 1]);
+  comp._set(p, 'u_matrix', comp._matrix(bx, by, bw, bh, layer.rotation, bskew));
+  comp._set(p, 'u_uvRect', 0, 0, 1, 1);
   comp._set(p, 'u_flip', 0, 0);
   comp._set(p, 'u_opacity', layer.opacity);
   comp._set(p, 'u_texel', 1 / w, 1 / h);

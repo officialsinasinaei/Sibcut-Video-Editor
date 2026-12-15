@@ -1,5 +1,6 @@
 .dev-media
 .scratch
+.verify
 build
 dist
 release

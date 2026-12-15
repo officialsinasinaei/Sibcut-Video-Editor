@@ -125,6 +125,138 @@ export function hasArabicScript(text) {
   return ARABIC_SCRIPT.test(String(text || ''));
 }
 
+// [isolated, final, initial, medial] Unicode Presentation Forms for Persian & Arabic.
+const ARABIC_FORMS = {
+  '\u0621': ['\uFE80', null, null, null], // ء
+  '\u0622': ['\uFE81', '\uFE82', null, null], // آ
+  '\u0623': ['\uFE83', '\uFE84', null, null], // أ
+  '\u0624': ['\uFE85', '\uFE86', null, null], // ؤ
+  '\u0625': ['\uFE87', '\uFE88', null, null], // إ
+  '\u0626': ['\uFE89', '\uFE8A', '\uFE8B', '\uFE8C'], // ئ
+  '\u0627': ['\uFE8D', '\uFE8E', null, null], // ا
+  '\u0628': ['\uFE8F', '\uFE90', '\uFE91', '\uFE92'], // ب
+  '\u0629': ['\uFE93', '\uFE94', null, null], // ة
+  '\u062A': ['\uFE95', '\uFE96', '\uFE97', '\uFE98'], // ت
+  '\u062B': ['\uFE99', '\uFE9A', '\uFE9B', '\uFE9C'], // ث
+  '\u062C': ['\uFE9D', '\uFE9E', '\uFE9F', '\uFEA0'], // ج
+  '\u062D': ['\uFEA1', '\uFEA2', '\uFEA3', '\uFEA4'], // ح
+  '\u062E': ['\uFEA5', '\uFEA6', '\uFEA7', '\uFEA8'], // خ
+  '\u062F': ['\uFEA9', '\uFEAA', null, null], // د
+  '\u0630': ['\uFEAB', '\uFEAC', null, null], // ذ
+  '\u0631': ['\uFEAD', '\uFEAE', null, null], // ر
+  '\u0632': ['\uFEAF', '\uFEB0', null, null], // ز
+  '\u0633': ['\uFEB1', '\uFEB2', '\uFEB3', '\uFEB4'], // س
+  '\u0634': ['\uFEB5', '\uFEB6', '\uFEB7', '\uFEB8'], // ش
+  '\u0635': ['\uFEB9', '\uFEBA', '\uFEBB', '\uFEBC'], // ص
+  '\u0636': ['\uFEBD', '\uFEBE', '\uFEBF', '\uFEC0'], // ض
+  '\u0637': ['\uFEC1', '\uFEC2', '\uFEC3', '\uFEC4'], // ط
+  '\u0638': ['\uFEC5', '\uFEC6', '\uFEC7', '\uFEC8'], // ظ
+  '\u0639': ['\uFEC9', '\uFECA', '\uFECB', '\uFECC'], // ع
+  '\u063A': ['\uFECD', '\uFECE', '\uFECF', '\uFED0'], // غ
+  '\u0640': ['\u0640', '\u0640', '\u0640', '\u0640'], // ـ (tatweel)
+  '\u0641': ['\uFED1', '\uFED2', '\uFED3', '\uFED4'], // ف
+  '\u0642': ['\uFED5', '\uFED6', '\uFED7', '\uFED8'], // ق
+  '\u0643': ['\uFED9', '\uFEDA', '\uFEDB', '\uFEDC'], // ك
+  '\u0644': ['\uFEDD', '\uFEDE', '\uFEDF', '\uFEE0'], // ل
+  '\u0645': ['\uFEE1', '\uFEE2', '\uFEE3', '\uFEE4'], // م
+  '\u0646': ['\uFEE5', '\uFEE6', '\uFEE7', '\uFEE8'], // ن
+  '\u0647': ['\uFEE9', '\uFEEA', '\uFEEB', '\uFEEC'], // ه
+  '\u0648': ['\uFEED', '\uFEEE', null, null], // و
+  '\u0649': ['\uFEEF', '\uFEF0', null, null], // ى
+  '\u064A': ['\uFEF1', '\uFEF2', '\uFEF3', '\uFEF4'], // ي
+  '\u0671': ['\uFB50', '\uFB51', null, null], // ٱ
+  '\u067E': ['\uFB56', '\uFB57', '\uFB58', '\uFB59'], // پ
+  '\u0686': ['\uFB7A', '\uFB7B', '\uFB7C', '\uFB7D'], // چ
+  '\u0698': ['\uFB8A', '\uFB8B', null, null], // ژ
+  '\u06A9': ['\uFB8E', '\uFB8F', '\uFB90', '\uFB91'], // ک
+  '\u06AF': ['\uFB92', '\uFB93', '\uFB94', '\uFB95'], // گ
+  '\u06C0': ['\uFBA4', '\uFBA5', null, null], // ۀ
+  '\u06CC': ['\uFBFC', '\uFBFD', '\uFBFE', '\uFBFF'], // ی
+};
+
+const LAM_ALEF = {
+  '\u0622': ['\uFEF5', '\uFEF6'], // لآ
+  '\u0623': ['\uFEF7', '\uFEF8'], // لأ
+  '\u0625': ['\uFEF9', '\uFEFA'], // لإ
+  '\u0627': ['\uFEFB', '\uFEFC'], // لا
+};
+
+const ARABIC_MARK = /^[\u064B-\u065F\u0670\u06D6-\u06ED]+$/;
+
+const canJoinLeft = (ch) => ch === '\u200D' || Boolean(ch && ARABIC_FORMS[ch]?.[2]);
+const canJoinRight = (ch) => ch === '\u200D' || Boolean(ch && ARABIC_FORMS[ch]?.[1]);
+
+/**
+ * Shape Persian/Arabic graphemes into their contextual Unicode Presentation
+ * Forms (initial, medial, final, isolated + Lam-Alef ligatures) so each
+ * glyph keeps its connected cursive shape even when animated individually.
+ * Handles ZWNJ (U+200C), ZWJ (U+200D), and transparent combining marks.
+ */
+export function shapeArabicGraphemes(chars) {
+  const n = chars.length;
+  const bases = chars.map((g) => g[0] || '');
+  const isTransparent = (i) => ARABIC_MARK.test(chars[i]);
+
+  const prevJoining = (idx) => {
+    for (let i = idx - 1; i >= 0; i--) {
+      if (isTransparent(i)) continue;
+      if (chars[i].includes('\u200C')) return false;
+      if (chars[i].includes('\u200D')) return true;
+      return canJoinLeft(bases[i]);
+    }
+    return false;
+  };
+  const nextJoining = (idx) => {
+    if (chars[idx].includes('\u200C')) return false;
+    if (chars[idx].includes('\u200D')) return true;
+    for (let i = idx + 1; i < n; i++) {
+      if (isTransparent(i)) continue;
+      if (bases[i] === '\u200C') return false;
+      return canJoinRight(bases[i]);
+    }
+    return false;
+  };
+
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const g = chars[i];
+    const base = bases[i];
+    if (base === '\u200C' || base === '\u200D') continue;
+    const stripJoiners = (s) => s.replace(/[\u200C\u200D]/g, '');
+    const forms = ARABIC_FORMS[base];
+    if (!forms) {
+      out.push(g);
+      continue;
+    }
+    // Check Lam + Alef ligature.
+    if (base === '\u0644' && !g.includes('\u200C')) {
+      let j = i + 1;
+      while (j < n && isTransparent(j)) j++;
+      const lig = j < n ? LAM_ALEF[bases[j]] : null;
+      if (lig) {
+        const joinR = prevJoining(i);
+        const marks = stripJoiners(g.slice(1) + chars[j].slice(1));
+        out.push((joinR ? lig[1] : lig[0]) + marks);
+        i = j;
+        continue;
+      }
+    }
+    const joinR = prevJoining(i);
+    const joinL = nextJoining(i);
+    let idx = 0;
+    if (joinR && joinL && forms[3]) idx = 3; // medial
+    else if (joinL && forms[2]) idx = 2; // initial
+    else if (joinR && forms[1]) idx = 1; // final
+    out.push((forms[idx] || forms[0]) + stripJoiners(g.slice(1)));
+  }
+  return out;
+}
+
+const RTL_MIRROR = { '(': ')', ')': '(', '[': ']', ']': '[', '{': '}', '}': '{', '<': '>', '>': '<', '«': '»', '»': '«', '‹': '›', '›': '‹' };
+
+/** Mirror paired brackets/guillemets when drawn individually in an RTL run. */
+export const mirrorRtlChar = (ch) => RTL_MIRROR[ch] || ch;
+
 /**
  * Left edges, in drawing order, of a line's glyphs (from lineGlyphs, in the
  * order they are typed) when the line holds right-to-left letters: a line
@@ -173,6 +305,7 @@ export function bidiPositions(glyphs) {
     cursor = base === 'R' ? left : left + w;
     i = j;
   }
+  Object.defineProperty(xs, 'dirs', { value: type });
   return xs;
 }
 
