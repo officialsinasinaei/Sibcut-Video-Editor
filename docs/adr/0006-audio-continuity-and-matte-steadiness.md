@@ -1,6 +1,6 @@
 # Audio Continuity and Motion-Gated Matte Steadiness
 
-**Sibcut** keeps live **Timeline** audio continuous by driving media-element drift checks from the unquantized playback clock, eliminating playback-rate micro-nudging on steady-speed clips, aligning paused audio tightly on scrub completion, and never pausing audio mid-playback for transient **Alpha Matte** or video frame misses (holding the last coherent visual frame instead). For **Cutout**, **Steadiness** uses full-range `0–100` scaling with a `3×3` spatial-neighborhood motion-energy gate so static boundaries lock without boiling while coherent local motion passes through immediately without ghost trails.
+**Sibcut** keeps live **Timeline** audio continuous by driving media-element drift checks from the unquantized playback clock, eliminating playback-rate micro-nudging on steady-speed clips, aligning paused audio tightly on scrub completion, and never pausing audio mid-playback for transient **Alpha Matte** or video frame misses (holding the last coherent visual frame instead). For **Cutout**, **Steadiness** uses full-range `0–100` scaling with a `5×5` spatial-neighborhood motion-energy gate so static boundaries lock without boiling while coherent local motion passes through immediately without motion lag.
 
 ## Considered Options
 

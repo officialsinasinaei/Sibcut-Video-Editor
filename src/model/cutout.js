@@ -117,18 +117,39 @@ function emaParams(smooth) {
   return [minAlpha, sigma * sigma];
 }
 
-function localMotionAlpha(d, motionEnergy, minAlpha, sigma2) {
+function localMotionAlpha(motionEnergy, minAlpha, sigma2) {
   if (motionEnergy >= 0.38) return 1;
   const e2 = motionEnergy * motionEnergy;
-  const local = minAlpha + (1 - minAlpha) * (e2 / (e2 + sigma2));
-  return d === 0 ? minAlpha : local;
+  return minAlpha + (1 - minAlpha) * (e2 / (e2 + sigma2));
+}
+
+function motionEnergy5x5(src, prev, w, h, x, y, scale) {
+  const y0 = y > 1 ? y - 2 : 0;
+  const y1 = y < h - 2 ? y + 2 : h - 1;
+  const x0 = x > 1 ? x - 2 : 0;
+  const x1 = x < w - 2 ? x + 2 : w - 1;
+  let sumAbs = 0;
+  let sumSigned = 0;
+  let count = 0;
+  for (let ny = y0; ny <= y1; ny++) {
+    const nrow = ny * w;
+    for (let nx = x0; nx <= x1; nx++) {
+      const j = nrow + nx;
+      const nd = (src[j] - prev[j]) * scale;
+      sumSigned += nd;
+      sumAbs += nd < 0 ? -nd : nd;
+      count++;
+    }
+  }
+  const invN = 1 / count;
+  return 0.65 * Math.abs(sumSigned * invN) + 0.35 * (sumAbs * invN);
 }
 
 /**
  * Continuous motion-adaptive dual-rate EMA in float [0, 1] space:
  * uses 5x5 spatial-neighborhood motion energy when `w` and `h` are provided so
  * isolated boundary noise locks tightly while coherent local motion passes
- * through immediately with zero ghosting.
+ * through immediately with zero motion lag.
  */
 export function stabilizeMatte(next, prev, smooth, out = null, w = 0, h = 0) {
   const dst = out && out.length === next.length ? out : new Float32Array(next.length);
@@ -140,8 +161,6 @@ export function stabilizeMatte(next, prev, smooth, out = null, w = 0, h = 0) {
   if (w > 4 && h > 4 && next.length === w * h) {
     const src = dst === next ? new Float32Array(next) : next;
     for (let y = 0; y < h; y++) {
-      const y0 = y > 1 ? y - 2 : 0;
-      const y1 = y < h - 2 ? y + 2 : h - 1;
       const row = y * w;
       for (let x = 0; x < w; x++) {
         const i = row + x;
@@ -151,24 +170,7 @@ export function stabilizeMatte(next, prev, smooth, out = null, w = 0, h = 0) {
           dst[i] = p;
           continue;
         }
-        const x0 = x > 1 ? x - 2 : 0;
-        const x1 = x < w - 2 ? x + 2 : w - 1;
-        let sumAbs = 0;
-        let sumSigned = 0;
-        let count = 0;
-        for (let ny = y0; ny <= y1; ny++) {
-          const nrow = ny * w;
-          for (let nx = x0; nx <= x1; nx++) {
-            const j = nrow + nx;
-            const nd = src[j] - prev[j];
-            sumSigned += nd;
-            sumAbs += nd < 0 ? -nd : nd;
-            count++;
-          }
-        }
-        const invN = 1 / count;
-        const motionEnergy = 0.65 * Math.abs(sumSigned * invN) + 0.35 * (sumAbs * invN);
-        const alpha = localMotionAlpha(d, motionEnergy, minAlpha, sigma2);
+        const alpha = localMotionAlpha(motionEnergy5x5(src, prev, w, h, x, y, 1), minAlpha, sigma2);
         dst[i] = p + d * alpha;
       }
     }
@@ -197,34 +199,14 @@ export function stabilizeBytes(next, prev, smooth, w = 0, h = 0) {
   if (w > 4 && h > 4 && next.length === w * h) {
     const src = new Uint8Array(next);
     for (let y = 0; y < h; y++) {
-      const y0 = y > 1 ? y - 2 : 0;
-      const y1 = y < h - 2 ? y + 2 : h - 1;
       const row = y * w;
       for (let x = 0; x < w; x++) {
         const i = row + x;
         const pByte = prev[i];
         const nByte = src[i];
         if (nByte === pByte) continue;
-        const x0 = x > 1 ? x - 2 : 0;
-        const x1 = x < w - 2 ? x + 2 : w - 1;
-        let sumAbs = 0;
-        let sumSigned = 0;
-        let count = 0;
-        for (let ny = y0; ny <= y1; ny++) {
-          const nrow = ny * w;
-          for (let nx = x0; nx <= x1; nx++) {
-            const j = nrow + nx;
-            const nd = (src[j] - prev[j]) * inv255;
-            sumSigned += nd;
-            sumAbs += nd < 0 ? -nd : nd;
-            count++;
-          }
-        }
-        const invN = 1 / count;
-        const motionEnergy = 0.65 * Math.abs(sumSigned * invN) + 0.35 * (sumAbs * invN);
-        if (motionEnergy >= 0.38) continue;
-        const e2 = motionEnergy * motionEnergy;
-        const alpha = minAlpha + (1 - minAlpha) * (e2 / (e2 + sigma2));
+        const alpha = localMotionAlpha(motionEnergy5x5(src, prev, w, h, x, y, inv255), minAlpha, sigma2);
+        if (alpha === 1) continue;
         const p = pByte * inv255;
         const d = (nByte - pByte) * inv255;
         next[i] = Math.round((p + d * alpha) * 255);

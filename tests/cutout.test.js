@@ -91,7 +91,7 @@ describe('cutout model', () => {
     expect(Array.from(bytes)).toEqual([255, 0, 0]);
   });
 
-  it('locks isolated static-edge boiling while passing coherent 5x5 hand motion with zero ghosting', () => {
+  it('locks isolated static-edge boiling while passing coherent 5x5 hand motion with zero lag', () => {
     const w = 12, h = 12;
     const prev = new Uint8Array(w * h).fill(128);
     const next = new Uint8Array(w * h).fill(128);
@@ -105,7 +105,7 @@ describe('cutout model', () => {
     stabilizeBytes(next, prev, 70, w, h);
     // Isolated boil at (2, 2) is strongly locked (< 8% of +64 delta)
     expect(next[2 * w + 2] - 128).toBeLessThan(6);
-    // Coherent 5x5 moving hand at (8, 8) passes through with zero ghosting
+    // Coherent 5x5 moving hand at (8, 8) passes through with zero motion lag
     expect(next[8 * w + 8]).toBe(238);
   });
 

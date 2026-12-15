@@ -678,6 +678,7 @@ export class Player extends Emitter {
         return;
       }
 
+      let audioTime = Math.min(end, Math.max(0, tRaw));
       if (tRaw >= end && shouldLoop) {
         const startAt = this._startAt();
         this.timeStart = startAt;
@@ -685,13 +686,14 @@ export class Player extends Emitter {
         this.clock.start(startAt, now, this.pool.audioCtx);
         if (!unified) this._holdClock();
         this._clockSeek(startAt);
+        audioTime = startAt;
       } else {
         this._clockSeek(t);
       }
       this._wakeProducer();
       if (this.dirty || this.state === 'playing') {
         this.dirty = false;
-        this.renderFrame(this.time, Math.min(end, Math.max(0, tRaw)));
+        this.renderFrame(this.time, audioTime);
       }
       if (this.state === 'playing') this.raf = requestAnimationFrame(this._tick);
       return;
