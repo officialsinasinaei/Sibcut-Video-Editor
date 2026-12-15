@@ -13,7 +13,8 @@ import { TEXT_PRESETS } from '../../model/catalog.js';
 import * as T from '../../model/timeline.js';
 import { tabLayout, emptyState } from './common.js';
 import { selectField, segmented, sliderField, switchField } from '../controls.js';
-import { createFontPicker } from '../font-picker.js';
+import { createFontPicker, createWeightPicker } from '../font-picker.js';
+import { closestFontWeight } from '../../engine/font-registry.js';
 import { openDialog, toast } from '../dialog.js';
 import { showMenu } from '../menu.js';
 import { prefs, setPref } from '../prefs.js';
@@ -35,7 +36,7 @@ import { applyTextDir } from '../../engine/text-layout.js';
 import { tileGrid, tile } from './common.js';
 import '../../styles/audio.css';
 
-const DEFAULT_OPTS = { language: 'auto', scope: 'main', preset: 'yellow-caption', font: null, fontSize: null, maxWords: 5, position: 'bottom', lyricsStyle: LYRIC_STYLE, lyricsPosition: 'bottom', lyricsIsolate: true };
+const DEFAULT_OPTS = { language: 'auto', scope: 'main', preset: 'yellow-caption', font: null, fontWeight: null, fontSize: null, maxWords: 5, position: 'bottom', lyricsStyle: LYRIC_STYLE, lyricsPosition: 'bottom', lyricsIsolate: true };
 
 const isCaption = (c) => c.type === 'text' && c.caption;
 const editingContext = (store) => JSON.stringify([store.project.id, store.project.timelineId, ...(store.nest || []).map((f) => f.id)]);
@@ -83,12 +84,17 @@ async function askReplace(store, { signal } = {}) {
   }
 }
 
+function presetFont(presetId) {
+  const p = TEXT_PRESETS.find((x) => x.id === presetId);
+  return p?.style?.font || DEFAULT_TEXT_STYLE.font;
+}
+
 function presetSize(presetId) {
   const p = TEXT_PRESETS.find((x) => x.id === presetId);
   return Math.round(p?.style?.size || DEFAULT_TEXT_STYLE.size);
 }
 
-function resolvePreset(presetId, { font = null, fontSize = null } = {}) {
+function resolvePreset(presetId, { font = null, fontSize = null, fontWeight = null } = {}) {
   const p = TEXT_PRESETS.find((x) => x.id === presetId);
   if (!p) return null;
   return {
@@ -96,6 +102,7 @@ function resolvePreset(presetId, { font = null, fontSize = null } = {}) {
     style: {
       ...(p.style || {}),
       ...(font ? { font } : {}),
+      ...(fontWeight != null ? { weight: fontWeight, bold: fontWeight >= 700 } : {}),
       ...(fontSize ? { size: fontSize } : {}),
     },
   };
@@ -106,17 +113,21 @@ function clampWords(n) {
 }
 
 /** Put caption cues (seconds) on one new text track in a single undo step. */
-function applyCaptions(ctx, cues, { mode, preset, position, font = null, fontSize = null, wrap = true, label = 'Generate captions', captionStyle = null, offset = 0 }) {
+function applyCaptions(ctx, cues, { mode, preset, position, font = null, fontWeight = null, fontSize = null, wrap = true, label = 'Generate captions', captionStyle = null, offset = 0 }) {
   const { store } = ctx;
-  const effectivePreset = resolvePreset(preset, { font, fontSize });
+  const effectivePreset = resolvePreset(preset, { font, fontSize, fontWeight });
   const clips = buildCaptionClips(cues, { presetId: preset, position, lineChars: wrap ? lineCharsFor(effectivePreset, store.project.settings.width) : 0, offset });
   if (!clips.length) return 0;
   const look = CAPTION_STYLES.find((x) => x.id === captionStyle);
   if (look) for (const c of clips) applyCaptionStyle(c, look, DEFAULT_TEXT_STYLE, store.project.settings.width);
-  if (font || fontSize) {
+  if (font || fontSize || fontWeight != null) {
     for (const c of clips) {
       if (!c.style) continue;
       if (font) c.style.font = font;
+      if (fontWeight != null) {
+        c.style.weight = fontWeight;
+        c.style.bold = fontWeight >= 700;
+      }
       if (fontSize) c.style.size = fontSize;
     }
   }
@@ -200,7 +211,20 @@ function styleControls(opts, save, project = null) {
     onChange: (v) => {
       opts.preset = v;
       opts.fontSize = null;
+      opts.fontWeight = null;
       size.set(presetSize(v));
+      weight.sync();
+      save();
+    },
+  });
+  const weight = createWeightPicker({
+    label: 'Weight',
+    font: () => opts.font || presetFont(opts.preset),
+    value: () => opts.fontWeight ?? '',
+    includeDefault: true,
+    rowClass: '',
+    onChange: (w) => {
+      opts.fontWeight = w;
       save();
     },
   });
@@ -212,6 +236,10 @@ function styleControls(opts, save, project = null) {
     rowClass: '',
     onChange: (v) => {
       opts.font = v || null;
+      if (opts.fontWeight != null) {
+        opts.fontWeight = closestFontWeight(opts.fontWeight, opts.font || presetFont(opts.preset));
+      }
+      weight.sync();
       save();
     },
   });
@@ -226,10 +254,11 @@ function styleControls(opts, save, project = null) {
     },
   });
   return {
-    els: [style.el, font.el, size.el, fieldRow('Position', pos.el, posId)],
+    els: [style.el, font.el, weight.el, size.el, fieldRow('Position', pos.el, posId)],
     sync() {
       style.set(opts.preset);
       font.set(opts.font || '');
+      weight.sync();
       size.set(opts.fontSize || presetSize(opts.preset));
       pos.set(opts.position);
     },
@@ -942,7 +971,7 @@ export function captionsTab(ctx) {
     task.controller.abort();
   }
   function applyTranscriptCaptions(cues, mode) {
-    const n = applyCaptions(ctx, cues, { mode, preset: opts.preset, position: opts.position, label: 'Captions from transcript', captionStyle: opts.captionStyle });
+    const n = applyCaptions(ctx, cues, { mode, preset: opts.preset, position: opts.position, font: opts.font, fontWeight: opts.fontWeight, fontSize: opts.fontSize, label: 'Captions from transcript', captionStyle: opts.captionStyle });
     toast(`Added ${n} caption${n === 1 ? '' : 's'}.`, { kind: 'success' });
   }
   async function captionsFromTranscript(cues) {

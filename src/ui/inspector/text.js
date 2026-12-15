@@ -13,16 +13,17 @@ import '../../styles/text.css';
 import { createElement, AlignVerticalJustifyStart, AlignVerticalJustifyCenter, AlignVerticalJustifyEnd } from 'lucide';
 import { h, announce } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
-import { TEXT_PRESETS } from '../../model/catalog.js';
+import { TEXT_PRESETS, styleWeight } from '../../model/catalog.js';
 import { DEFAULT_TEXT_STYLE, TEXT_MAX } from '../../model/project.js';
 import { allClips } from '../../model/timeline.js';
 import { setKey, removeKey, keyIndexAt, valueAt } from '../../model/keyframes.js';
 import { caseOf, COLOR_KEYS, hasColorKeys, hexToRgb, textColorAt, dropColorKeys } from '../../model/text-style.js';
 import { rasterizeText } from '../../engine/text.js';
 import { applyTextDir } from '../../engine/text-layout.js';
+import { closestFontWeight } from '../../engine/font-registry.js';
 import { importFontFile } from '../../media/fonts.js';
 import { segmented, section, colorField } from '../controls.js';
-import { createFontPicker } from '../font-picker.js';
+import { createFontPicker, createWeightPicker } from '../font-picker.js';
 import { toast } from '../dialog.js';
 import { slider, color, pressButton, propSection, row, choiceGrid, tabSet, uidFor, keepFocus } from './common.js';
 import { transformSection, blendSection } from './transform.js';
@@ -190,6 +191,9 @@ export function fontPicker(view) {
     onChange: (font) => {
       view.edit('Change font', (c) => {
         c.style.font = font;
+        const w = closestFontWeight(styleWeight(c.style), font);
+        c.style.weight = w;
+        c.style.bold = w >= 700;
       });
     },
   });
@@ -359,8 +363,27 @@ function basicPanel(view) {
     get: (x) => Math.round(x.style.size),
     set: styleSetter(view, 'Text size', 'size'),
   });
+  const weight = createWeightPicker({
+    label: 'Weight',
+    font: () => view.clip?.style.font || DEFAULT_TEXT_STYLE.font,
+    value: () => styleWeight(view.clip?.style),
+    onChange: (w) => view.edit('Font weight', (x) => {
+      x.style.weight = w;
+      x.style.bold = w >= 700;
+    }),
+  });
+  view.bind(() => weight.sync());
   const emphasis = h('div.insp-tools', { role: 'group', 'aria-label': 'Text emphasis' },
-    pressButton(view, { label: 'Bold', iconName: 'bold', get: (x) => x.style.bold, set: (v) => styleSetter(view, 'Bold', 'bold')(v, true) }),
+    pressButton(view, {
+      label: 'Bold',
+      iconName: 'bold',
+      get: (x) => styleWeight(x.style) >= 700 || Boolean(x.style.bold),
+      set: (v) => view.edit('Bold', (x) => {
+        const w = closestFontWeight(v ? 700 : 400, x.style.font);
+        x.style.weight = w;
+        x.style.bold = Boolean(v);
+      }, { key: 'style-bold', final: true }),
+    }),
     pressButton(view, { label: 'Italic', iconName: 'italic', get: (x) => x.style.italic, set: (v) => styleSetter(view, 'Italic', 'italic')(v, true) }),
     pressButton(view, { label: 'Underline', iconName: 'underline', get: (x) => x.style.underline, set: (v) => styleSetter(view, 'Underline', 'underline')(v, true) }),
   );
@@ -517,6 +540,7 @@ function basicPanel(view) {
 
   const basic = propSection('Basic', [
     fontPicker(view),
+    weight.el,
     size.el,
     row('Style', emphasis),
     row('Case', caseSeg.el),

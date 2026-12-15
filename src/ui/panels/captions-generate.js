@@ -240,7 +240,7 @@ export function createAutoPanel(ctx, opts, save, deps) {
       if (!disposed && hadFocus && editingContext(store) === task.source) focusTarget.focus();
       return;
     }
-    const effectivePreset = resolvePreset(opts.preset, { font: opts.font, fontSize: opts.fontSize });
+    const effectivePreset = resolvePreset(opts.preset, { font: opts.font, fontSize: opts.fontSize, fontWeight: opts.fontWeight });
     const lineChars = lineCharsFor(effectivePreset, store.project.settings.width);
     const maxW = clampWords(opts.maxWords);
     const maxChars = Math.min(lineChars * 2, 84);
@@ -256,6 +256,7 @@ export function createAutoPanel(ctx, opts, save, deps) {
       preset: opts.preset,
       position: opts.position,
       font: opts.font,
+      fontWeight: opts.fontWeight,
       fontSize: opts.fontSize,
       wrap: true,
       label: 'Import captions',

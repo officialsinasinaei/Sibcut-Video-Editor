@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { createFontPicker } from '../src/ui/font-picker.js';
+import { createFontPicker, createWeightPicker } from '../src/ui/font-picker.js';
 import { loadDeviceFonts, _resetDeviceFontsForTest } from '../src/engine/font-registry.js';
 
 describe('createFontPicker', () => {
@@ -100,5 +100,42 @@ describe('createFontPicker', () => {
     expect(first.textContent).toBe('Default (style)');
 
     picker.destroy();
+  });
+
+  it('createWeightPicker shows only available weights and updates when font changes', async () => {
+    globalThis.queryLocalFonts = vi.fn().mockResolvedValue([
+      { family: 'Estedad', style: 'Thin' },
+      { family: 'Estedad', style: 'Regular' },
+      { family: 'Estedad', style: 'SemiBold' },
+      { family: 'Estedad', style: 'Black' },
+    ]);
+    await loadDeviceFonts();
+
+    let currentFont = 'Estedad';
+    let currentWeight = 600;
+    const onChange = vi.fn((w) => { currentWeight = w; });
+    const wp = createWeightPicker({
+      font: () => currentFont,
+      value: () => currentWeight,
+      onChange,
+    });
+    document.body.append(wp.el);
+
+    const sel = wp.el.querySelector('select');
+    expect([...sel.options].map((o) => o.textContent)).toEqual(['Thin', 'Regular', 'SemiBold', 'Black']);
+    expect(sel.value).toBe('600');
+
+    sel.value = '900';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(onChange).toHaveBeenCalledWith(900);
+
+    // Switch to Anton (only Regular 400)
+    currentFont = 'Anton';
+    currentWeight = 400;
+    wp.sync();
+    expect([...sel.options].map((o) => o.textContent)).toEqual(['Regular']);
+    expect(sel.disabled).toBe(true);
+
+    wp.destroy();
   });
 });

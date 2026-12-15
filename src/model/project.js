@@ -345,6 +345,7 @@ function normStyle(raw) {
     size: clampN(s.size, 4, 600, d.size),
     color: color(s.color, d.color),
     bold: bool(s.bold),
+    ...(s.weight != null ? { weight: clampN(Math.round(s.weight), 100, 1000, 400) } : {}),
     italic: bool(s.italic),
     underline: bool(s.underline),
     align: ['left', 'center', 'right'].includes(s.align) ? s.align : d.align,

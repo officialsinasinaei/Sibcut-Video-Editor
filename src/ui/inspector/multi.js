@@ -5,7 +5,9 @@
 import { h } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import { sliderField } from '../controls.js';
-import { createFontPicker } from '../font-picker.js';
+import { createFontPicker, createWeightPicker } from '../font-picker.js';
+import { styleWeight } from '../../model/catalog.js';
+import { closestFontWeight } from '../../engine/font-registry.js';
 import { DEFAULT_TEXT_STYLE } from '../../model/project.js';
 import { toast } from '../dialog.js';
 import { createScope, propSection } from './common.js';
@@ -90,14 +92,33 @@ export function multiView(ctx) {
         actions.editSelected('Font', (c) => {
           if (c.type !== 'text' || !c.style) return false;
           c.style.font = v;
+          const w = closestFontWeight(styleWeight(c.style), v);
+          c.style.weight = w;
+          c.style.bold = w >= 700;
+        });
+      },
+    });
+    const weight = createWeightPicker({
+      label: 'Weight',
+      font: () => first((x) => x.type === 'text' && x.style)?.style.font || DEFAULT_TEXT_STYLE.font,
+      value: () => {
+        const c = first((x) => x.type === 'text' && x.style);
+        return c ? styleWeight(c.style) : 400;
+      },
+      onChange: (w) => {
+        actions.editSelected('Font weight', (c) => {
+          if (c.type !== 'text' || !c.style) return false;
+          c.style.weight = w;
+          c.style.bold = w >= 700;
         });
       },
     });
     scope.bind(() => {
       const c = first((x) => x.type === 'text' && x.style);
       if (c) font.set(c.style.font || DEFAULT_TEXT_STYLE.font);
+      weight.sync();
     });
-    fields.push(font.el);
+    fields.push(font.el, weight.el);
 
     const size = sliderField({
       label: 'Font size',

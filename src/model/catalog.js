@@ -290,22 +290,44 @@ export const BLEND_MODES = [
   { id: 'add', label: 'Add' },
 ];
 
+/** Human-readable labels for standard CSS/OpenType numeric font weights. */
+export const WEIGHT_LABELS = {
+  100: 'Thin',
+  200: 'ExtraLight',
+  300: 'Light',
+  400: 'Regular',
+  500: 'Medium',
+  600: 'SemiBold',
+  700: 'Bold',
+  800: 'ExtraBold',
+  900: 'Black',
+  950: 'ExtraBlack',
+};
+
+/** Effective numeric weight for a text style, preserving legacy `bold` boolean. */
+export function styleWeight(style) {
+  if (style?.weight != null && Number.isFinite(Number(style.weight))) {
+    return Math.min(1000, Math.max(100, Math.round(Number(style.weight))));
+  }
+  return style?.bold ? 700 : 400;
+}
+
 /** Fonts bundled with the app (all SIL OFL or Apache licensed). */
 export const FONTS = [
-  { id: 'Inter', label: 'Inter', css: "'Inter', system-ui, sans-serif" },
-  { id: 'Poppins', label: 'Poppins', css: "'Poppins', sans-serif" },
-  { id: 'Montserrat', label: 'Montserrat', css: "'Montserrat', sans-serif" },
-  { id: 'Oswald', label: 'Oswald', css: "'Oswald', sans-serif" },
-  { id: 'Bebas Neue', label: 'Bebas Neue', css: "'Bebas Neue', sans-serif" },
-  { id: 'Anton', label: 'Anton', css: "'Anton', sans-serif" },
-  { id: 'Playfair Display', label: 'Playfair Display', css: "'Playfair Display', serif" },
-  { id: 'Merriweather', label: 'Merriweather', css: "'Merriweather', serif" },
-  { id: 'Lobster', label: 'Lobster', css: "'Lobster', cursive" },
-  { id: 'Pacifico', label: 'Pacifico', css: "'Pacifico', cursive" },
-  { id: 'Dancing Script', label: 'Dancing Script', css: "'Dancing Script', cursive" },
-  { id: 'Permanent Marker', label: 'Permanent Marker', css: "'Permanent Marker', cursive" },
-  { id: 'Roboto Mono', label: 'Roboto Mono', css: "'Roboto Mono', monospace" },
-  { id: 'Vazirmatn', label: 'Vazirmatn (Farsi)', css: "'Vazirmatn', 'IRANSans', 'Tahoma', 'Segoe UI', 'Arial', sans-serif" },
+  { id: 'Inter', label: 'Inter', css: "'Inter', system-ui, sans-serif", weights: [400, 500, 600, 700] },
+  { id: 'Poppins', label: 'Poppins', css: "'Poppins', sans-serif", weights: [400, 700] },
+  { id: 'Montserrat', label: 'Montserrat', css: "'Montserrat', sans-serif", weights: [400, 700] },
+  { id: 'Oswald', label: 'Oswald', css: "'Oswald', sans-serif", weights: [400, 700] },
+  { id: 'Bebas Neue', label: 'Bebas Neue', css: "'Bebas Neue', sans-serif", weights: [400] },
+  { id: 'Anton', label: 'Anton', css: "'Anton', sans-serif", weights: [400] },
+  { id: 'Playfair Display', label: 'Playfair Display', css: "'Playfair Display', serif", weights: [400, 700] },
+  { id: 'Merriweather', label: 'Merriweather', css: "'Merriweather', serif", weights: [400, 700] },
+  { id: 'Lobster', label: 'Lobster', css: "'Lobster', cursive", weights: [400] },
+  { id: 'Pacifico', label: 'Pacifico', css: "'Pacifico', cursive", weights: [400] },
+  { id: 'Dancing Script', label: 'Dancing Script', css: "'Dancing Script', cursive", weights: [400, 700] },
+  { id: 'Permanent Marker', label: 'Permanent Marker', css: "'Permanent Marker', cursive", weights: [400] },
+  { id: 'Roboto Mono', label: 'Roboto Mono', css: "'Roboto Mono', monospace", weights: [400, 700] },
+  { id: 'Vazirmatn', label: 'Vazirmatn (Farsi)', css: "'Vazirmatn', 'IRANSans', 'Tahoma', 'Segoe UI', 'Arial', sans-serif", weights: [100, 200, 300, 400, 500, 600, 700, 800, 900] },
 ];
 
 const FONT_CSS_MAP = new Map(FONTS.map((f) => [f.id, f.css]));

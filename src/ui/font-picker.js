@@ -6,9 +6,10 @@
 import { h, announce } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { uidFor } from './inspector/common.js';
+import { selectField } from './controls.js';
 import { fontOptions, fontCss } from '../model/catalog.js';
 import { FONT_ACCEPT } from '../media/fonts.js';
-import { deviceFonts, fontsVersion, loadDeviceFonts, onFontsChange, isFontInstalled } from '../engine/font-registry.js';
+import { deviceFonts, fontsVersion, loadDeviceFonts, onFontsChange, isFontInstalled, fontWeightsFor, closestFontWeight } from '../engine/font-registry.js';
 
 const GROUP_LABELS = {
   uploaded: 'Your fonts',
@@ -324,6 +325,79 @@ export function createFontPicker({
     destroy() {
       unsub();
       observer?.disconnect();
+    },
+  };
+}
+
+/**
+ * Dynamic font weight selector: lists only the weights available for the
+ * active font (from Windows DirectWrite or bundled weights) and syncs when the
+ * font or device font registry changes.
+ */
+export function createWeightPicker({
+  label = 'Weight',
+  font = '',
+  value = 400,
+  includeDefault = false,
+  onChange = () => {},
+  rowClass = 'insp-row',
+} = {}) {
+  let fixedFont = typeof font === 'function' ? null : (font ?? '');
+  let fixedValue = typeof value === 'function' ? null : (value ?? '');
+  const getFont = () => (typeof font === 'function' ? (font() ?? '') : fixedFont);
+  const getValue = () => (typeof value === 'function' ? (value() ?? '') : fixedValue);
+
+  const field = selectField({
+    label,
+    options: [],
+    value: '',
+    onChange: (v) => {
+      fixedValue = v === '' ? null : Number(v);
+      onChange(fixedValue);
+    },
+  });
+  if (rowClass) field.el.classList.add(rowClass);
+  field.el.classList.add('weight-field');
+  field.select.classList.add('weight-select');
+
+  let sig = '';
+  const sync = () => {
+    const f = getFont();
+    const nextSig = `${f}|${fontsVersion()}|${includeDefault ? 1 : 0}`;
+    const v = getValue();
+    if (nextSig !== sig) {
+      sig = nextSig;
+      const opts = fontWeightsFor(f, { includeDefault });
+      field.select.replaceChildren(...opts.map((o) => h('option', { value: String(o.value) }, o.label)));
+      field.select.disabled = opts.length <= 1;
+    }
+    const target = v === '' || v == null ? '' : String(closestFontWeight(v, f));
+    if (field.select.value !== target) field.select.value = target;
+  };
+
+  let wasConnected = false;
+  let unsub = null;
+  unsub = onFontsChange(() => {
+    if (field.el.isConnected) wasConnected = true;
+    else if (wasConnected) {
+      unsub?.();
+      return;
+    }
+    sync();
+  });
+  sync();
+
+  return {
+    el: field.el,
+    select: field.select,
+    set(v, nextFont) {
+      if (nextFont !== undefined) fixedFont = nextFont ?? '';
+      fixedValue = v ?? '';
+      sync();
+    },
+    sync,
+    destroy() {
+      unsub?.();
     },
   };
 }

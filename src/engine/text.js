@@ -10,7 +10,7 @@
  * a whole line per call; curved text and letter or word animations draw one
  * glyph per call with its own transform, opacity and blur.
  */
-import { fontCss } from '../model/catalog.js';
+import { fontCss, styleWeight } from '../model/catalog.js';
 import { drawSticker, STICKER_SIZE, isAnimatedSticker, stickerColor } from './stickers.js';
 import { drawAvatar } from './avatars.js';
 import { poseKey } from './avatar-motion.js';
@@ -31,7 +31,7 @@ export function fontString(style, size, text = '') {
     const generic = /,\s*(sans-serif|serif|monospace|cursive|fantasy|system-ui)\s*$/i.exec(css);
     css = generic ? `${css.slice(0, generic.index)}, ${PERSIAN_FALLBACK}, ${generic[1]}` : `${css}, ${PERSIAN_FALLBACK}, sans-serif`;
   }
-  return `${style.italic ? 'italic ' : ''}${style.bold ? '700' : '400'} ${size}px ${css}`;
+  return `${style.italic ? 'italic ' : ''}${styleWeight(style)} ${size}px ${css}`;
 }
 
 /** Letters a typewriter reveal shows (line breaks do not count), Infinity for all. */
