@@ -141,6 +141,42 @@ export function multiView(ctx) {
     });
     fields.push(size.el);
   }
+  const withTransform = list.filter((c) => c.transform);
+  if (withTransform.length) {
+    const axes = [
+      { axis: 'x', label: 'Position X', sign: 1, dim: () => store.project.settings.width },
+      { axis: 'y', label: 'Position Y', sign: -1, dim: () => store.project.settings.height },
+    ];
+    for (const { axis, label, sign, dim } of axes) {
+      const f = sliderField({
+        label,
+        min: -dim(),
+        max: dim(),
+        value: Math.round(sign * (withTransform[0].transform[axis] || 0) * dim()),
+        onInput: (v, final) => {
+          actions.editSelected('Move', (c) => {
+            if (!c.transform) return false;
+            c.transform[axis] = (sign * v) / dim();
+            if (c.keyframes) delete c.keyframes[axis];
+          }, { coalesce: `multi-${axis}` });
+          if (final) store.seal();
+        },
+      });
+      f.el.classList.add('centered');
+      f.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 'px'));
+      const range = f.el.querySelector('input[type=range]');
+      scope.bind(() => {
+        const d = dim();
+        if (range) {
+          range.min = String(-d);
+          range.max = String(d);
+        }
+        const c = first((x) => x.transform);
+        if (c) f.set(Math.round(sign * (c.transform[axis] || 0) * d));
+      });
+      fields.push(f.el);
+    }
+  }
   const selectedCaptions = list.filter((c) => c.type === 'text' && c.caption);
   const closeGaps = selectedCaptions.length >= 2 ? h('button.btn.small', { type: 'button' }, 'Close subtitle gaps') : null;
   if (closeGaps) {
@@ -173,13 +209,27 @@ export function multiView(ctx) {
       toast(closed ? `Closed ${closed} subtitle gap${closed === 1 ? '' : 's'}.` : 'No gaps between selected subtitles.', { kind: closed ? 'success' : 'info' });
     });
   }
+  const resetPos = withTransform.length ? h('button.btn.small', { type: 'button' }, icon('rotateLeft', 14), 'Reset position') : null;
+  if (resetPos) {
+    resetPos.addEventListener('click', () => {
+      actions.editSelected('Reset position', (c) => {
+        if (!c.transform) return false;
+        c.transform.x = 0;
+        c.transform.y = 0;
+        if (c.keyframes) {
+          delete c.keyframes.x;
+          delete c.keyframes.y;
+        }
+      });
+    });
+  }
   const del = h('button.btn.small.danger', { type: 'button' }, icon('trash', 14), `Delete ${list.length} clips`);
   del.addEventListener('click', () => actions.deleteSelected());
 
   const el = h('div.multi-view',
     h('div.multi-summary', icon('layers', 20), h('div', h('p.multi-count', `${list.length} clips selected`), h('p.muted', breakdown))),
     fields.length ? propSection('Shared settings', [...fields, h('p.insp-empty', 'Changes apply to every selected clip and replace their keyframes for that setting.')]) : null,
-    h('div.insp-actions', closeGaps, del),
+    h('div.insp-actions', resetPos, closeGaps, del),
   );
   return { el, scope };
 }
