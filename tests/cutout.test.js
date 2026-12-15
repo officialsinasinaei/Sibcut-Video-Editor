@@ -82,13 +82,31 @@ describe('cutout model', () => {
 
     const bPrev = new Uint8ClampedArray([100, 0, 255]);
     const bNext = stabilizeBytes(new Uint8ClampedArray([110, 255, 250]), bPrev, 80);
-    expect(bNext[0]).toBeGreaterThan(100);
+    expect(bNext[0]).toBeGreaterThanOrEqual(100);
     expect(bNext[0]).toBeLessThan(104);
     expect(bNext[1]).toBeGreaterThan(240);
 
     const bytes = new Uint8Array(3);
     quantizeMatte(new Float32Array([0.5, 0.0, 1.0]), bytes, new Float32Array([1.0, 0.0, -1.0]));
     expect(Array.from(bytes)).toEqual([255, 0, 0]);
+  });
+
+  it('locks isolated static-edge boiling while passing coherent 5x5 hand motion with zero ghosting', () => {
+    const w = 12, h = 12;
+    const prev = new Uint8Array(w * h).fill(128);
+    const next = new Uint8Array(w * h).fill(128);
+    // Isolated 1-px static boundary boil (+64/255 = +0.25) at (2, 2)
+    next[2 * w + 2] = 192;
+    // Coherent 5x5 moving hand patch (+110/255 = +0.43) centered at (8, 8)
+    for (let y = 6; y <= 10; y++) {
+      for (let x = 6; x <= 10; x++) next[y * w + x] = 238;
+    }
+
+    stabilizeBytes(next, prev, 70, w, h);
+    // Isolated boil at (2, 2) is strongly locked (< 8% of +64 delta)
+    expect(next[2 * w + 2] - 128).toBeLessThan(6);
+    // Coherent 5x5 moving hand at (8, 8) passes through with zero ghosting
+    expect(next[8 * w + 8]).toBe(238);
   });
 
   it('keeps valid brush strokes only', () => {

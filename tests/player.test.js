@@ -674,3 +674,129 @@ describe('v3 Heavy AI Cutout Unification & Zero-Reinference Sliders', () => {
   });
 });
 
+describe('Audio continuity & scrub-resume (unified WebCodecs mode)', () => {
+  it('never re-seeks or micro-nudges playbackRate on steady-speed playback despite async play() startup latency and quantized frame ticks', () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 10, { id: 'cAud', assetId: 'vid' }));
+    const store = new EditorStore(p);
+    const player = new Player({ store, library: { mediaURL: () => 'blob:x', mediaBlob: async () => new Blob() }, canvas: document.createElement('canvas') });
+    players.push(player);
+    player._useUnifiedVideoDecoder = () => true;
+    player.compositor = { _matteCache: { setPlayhead: () => {}, hasAlpha: () => true, reconcile: () => {}, dispose: () => {} }, warmProjectPrograms: () => {}, resize: () => {}, render: () => true, dispose: () => {} };
+
+    let now = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const rafQueue = [];
+    const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => { rafQueue.push(cb); return rafQueue.length; });
+    const cafSpy = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    let elTime = 0;
+    let seeks = 0;
+    const rateChanges = [];
+    let rateVal = 1;
+    const el = {
+      paused: true, readyState: 4, seeking: false, duration: 10, plays: 0, pauses: 0,
+      play() { this.paused = false; this.plays++; return Promise.resolve(); },
+      pause() { this.paused = true; this.pauses++; },
+    };
+    Object.defineProperty(el, 'currentTime', { get: () => elTime, set: (v) => { elTime = v; seeks++; } });
+    Object.defineProperty(el, 'playbackRate', { get: () => rateVal, set: (v) => { rateVal = v; rateChanges.push(v); } });
+
+    const entry = { id: 1, el, clipId: 'cAud', gain: { gain: { value: 0, setTargetAtTime(v) { this.value = v; } } } };
+    player.pool.audioCtx = { state: 'running', currentTime: 0, close: () => Promise.resolve() };
+    player.pool.claim = () => entry;
+    player.pool.seek = (e, sec) => { e.el.currentTime = sec; };
+    player.pool.endFrame = () => {};
+
+    // Seed initial frames so play() enters 'playing' immediately
+    for (let i = 0; i < 4; i++) player.frameCache.set('vid', i, { canvas: { width: 1280, height: 720 }, sec: i / 30, ts: i / 30 });
+
+    player.play();
+    expect(player.state).toBe('playing');
+
+    // Simulate 30 frames (1s) where el.play() takes 120ms to start advancing audio (elTime lags by 120ms),
+    // and quantized visual frames step in 33.3ms chunks while audio clock advances continuously.
+    let seeksAfterStart = 0;
+    for (let step = 1; step <= 30; step++) {
+      now += 33.333;
+      player.pool.audioCtx.currentTime = step * 0.033333;
+      if (now >= 1120) elTime = Math.max(0, player.pool.audioCtx.currentTime - 0.12);
+      const cb = rafQueue.shift();
+      if (cb) cb();
+      if (step === 1) seeksAfterStart = seeks;
+    }
+
+    expect(seeks).toBe(seeksAfterStart);
+    expect(rateChanges.every((r) => r === 1)).toBe(true);
+    expect(el.pauses).toBe(0);
+
+    nowSpy.mockRestore();
+    rafSpy.mockRestore();
+    cafSpy.mockRestore();
+  });
+
+  it('holds last coherent visual frame on transient matte miss without pausing audio, and aligns tightly on endScrub()', () => {
+    const p = fixture();
+    const c = clip('video', 0, 10, { id: 'cCutAud', assetId: 'vid', cutout: { feather: 12, shrink: 10, smooth: 70 } });
+    onMain(p, c);
+    const store = new EditorStore(p);
+    const player = new Player({ store, library: { mediaURL: () => 'blob:x', mediaBlob: async () => new Blob() }, canvas: document.createElement('canvas') });
+    players.push(player);
+    player._useUnifiedVideoDecoder = () => true;
+
+    let elTime = 0;
+    let seeks = 0;
+    let pauses = 0;
+    const el = {
+      paused: true, readyState: 4, seeking: false, duration: 10, playbackRate: 1,
+      play() { this.paused = false; return Promise.resolve(); },
+      pause() { this.paused = true; pauses++; },
+    };
+    Object.defineProperty(el, 'currentTime', { get: () => elTime, set: (v) => { elTime = v; seeks++; } });
+    const entry = { id: 1, el, clipId: 'cCutAud', gain: { gain: { value: 0, setTargetAtTime(v) { this.value = v; } } } };
+    player.pool.audioCtx = { state: 'running', currentTime: 0, close: () => Promise.resolve() };
+    player.pool.claim = () => entry;
+    player.pool.seek = (e, sec) => { e.el.currentTime = sec; };
+    player.pool.endFrame = () => {};
+
+    const coherentCanvas = { width: 1280, height: 720 };
+    const mc = {
+      setPlayhead: () => {},
+      hasAlpha: (_aid, idx) => idx < 3,
+      getAlphaPacket: () => null,
+      getCoherentAlphaPacket: () => ({ key: 'vid|2', clipId: 'cCutAud', w: 512, h: 512, bytes: new Uint8Array(512 * 512), version: 1, sourceCanvas: coherentCanvas, sec: 2 / 30 }),
+      reconcile: () => {},
+      dispose: () => {},
+    };
+    player.compositor = { _matteCache: mc, warmProjectPrograms: () => {}, resize: () => {}, render: () => true, dispose: () => {} };
+
+    // Scrub to 2.15s while elTime was at 2.00s (150ms gap < old 250ms tol)
+    elTime = 2.0;
+    player.beginScrub();
+    store.seek(2_150_000);
+    player.renderFrame(player.time);
+    expect(elTime).toBe(2.0); // still unseeked during active scrub
+
+    player.endScrub();
+    player.renderFrame(player.time);
+    expect(elTime).toBeCloseTo(2.15, 2); // tightly aligned <= 20ms on endScrub!
+
+    // During playing, a transient matte miss at frame 5 must NOT pause audio or enter buffering
+    player.state = 'playing';
+    player.timeStart = 0;
+    player.clockStart = performance.now();
+    player.clock.start(0, player.clockStart, player.pool.audioCtx);
+    player.pool.audioCtx.currentTime = 0.17;
+    el.paused = false;
+    elTime = 0.17;
+    const pausesBefore = pauses;
+    player._tick();
+    expect(player.state).toBe('playing');
+    expect(pauses).toBe(pausesBefore);
+    // Coherent frame fallback still resolves during playing
+    const res = player._resolve({ kind: 'media', clip: c, asset: p.assets.vid, sourceTime: 170_000, trackIndex: 0 });
+    expect(res?.source).toBe(coherentCanvas);
+  });
+});
+
+

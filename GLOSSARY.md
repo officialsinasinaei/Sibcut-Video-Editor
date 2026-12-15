@@ -43,3 +43,7 @@ _Avoid_: Green screen, chroma key, mask
 **Alpha Matte**:
 A high-resolution, continuous per-pixel opacity map (`0` to `1`) representing foreground membership for **Cutout**, retouching, body effects, and selective color grading.
 _Avoid_: Binary mask, confidence blob
+
+**Steadiness**:
+Temporal boundary stabilization applied across consecutive frames of an **Alpha Matte** to suppress edge shimmer on static subjects while preserving sharp fast motion.
+_Avoid_: Temporal blur, ghosting, smoothing factor

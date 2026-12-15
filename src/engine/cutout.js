@@ -58,7 +58,6 @@ export function computeDynamicBudget({ width = 1920, height = 1080, totalMemMB =
 
 const MAX_FRAME_STEP = 0.25;
 const SHOT_CUT_THRESHOLD = 0.14;
-const SMOOTH_SCALE = 0.25;
 
 let nextPacketVersion = 1;
 
@@ -525,7 +524,7 @@ export class MatteCache {
       if (!sameSmooth) {
         if (!v.smoothed || v.smoothed.length !== len) v.smoothed = new Uint8Array(len);
         v.smoothed.set(al.modelAlpha);
-        stabilizeBytes(v.smoothed, prevBytes, smooth * SMOOTH_SCALE);
+        stabilizeBytes(v.smoothed, prevBytes, smooth, al.w, al.h);
         v.smooth = smooth;
         v.prevSmoothedRef = prevBytes;
       }

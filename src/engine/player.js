@@ -678,21 +678,6 @@ export class Player extends Emitter {
         return;
       }
 
-      const targetT = tRaw >= end ? this._startAt() : t;
-      const nearEnd = !shouldLoop && tRaw >= end - Math.round((US / fps) * 0.25);
-      const checkReady = unified
-        ? this._allVideoFramesReady(targetT, 1)
-        : (!usesPersonMatte(this.store.project) || this._cutoutFramesReady(targetT, 1));
-      if (!nearEnd && this.compositor && !checkReady) {
-        // Buffer ran dry: pause audio and clock cleanly until BUFFER_LEAD_FRAMES are back.
-        this.state = 'buffering';
-        this.clock.stop();
-        this.pool.pauseAll();
-        this._startWait = null;
-        this._wakeProducer();
-        return;
-      }
-
       if (tRaw >= end && shouldLoop) {
         const startAt = this._startAt();
         this.timeStart = startAt;
@@ -704,13 +689,18 @@ export class Player extends Emitter {
         this._clockSeek(t);
       }
       this._wakeProducer();
+      if (this.dirty || this.state === 'playing') {
+        this.dirty = false;
+        this.renderFrame(this.time, Math.min(end, Math.max(0, tRaw)));
+      }
+      if (this.state === 'playing') this.raf = requestAnimationFrame(this._tick);
+      return;
     }
 
-    if (this.dirty || this.state === 'playing') {
+    if (this.dirty) {
       this.dirty = false;
       this.renderFrame(this.time);
     }
-    if (this.state === 'playing') this.raf = requestAnimationFrame(this._tick);
   }
 
   _resolve(layer) {
@@ -751,7 +741,7 @@ export class Player extends Emitter {
         };
       }
       if (!this.playing) this._requestCutoutFrame(layer, asset, idx, sec);
-      const coherent = (this.state === 'scrubbing' || this.state === 'paused' || this.state === 'buffering')
+      const coherent = (this.state === 'scrubbing' || this.state === 'paused' || this.state === 'buffering' || this.state === 'playing')
         ? (unified
             ? mc?.getCoherentAlphaPacket(layer.clip.id, asset.id, (aid, fidx) => this.frameCache.getExact(aid, fidx), layer, pktOpts)
             : mc?.getLastCoherentPacket(layer.clip.id, asset.id, layer, pktOpts))
@@ -811,7 +801,7 @@ export class Player extends Emitter {
         return info;
       }
       if (!this.playing) this._requestVideoFrame(clipKey, asset, idx, sec);
-      const coherent = (this.state !== 'playing' || !this.playing) ? this.frameCache.getLastCoherent(asset.id) : null;
+      const coherent = (this.state !== 'playing' || !this.playing || unified) ? this.frameCache.getLastCoherent(asset.id) : null;
       if (coherent?.canvas) {
         return {
           key: texKey,
@@ -942,21 +932,18 @@ export class Player extends Emitter {
       if (el.paused) {
         if (Math.abs(el.currentTime - sec) > (unified ? 0.01 : 0.03)) this.pool.seek(entry, sec);
         if (el.playbackRate !== baseRate) el.playbackRate = baseRate;
-        entry._playGraceUntil = performance.now() + 90;
+        entry._playGraceUntil = performance.now() + 300;
         el.play().catch(() => {});
       } else {
         const drift = sec - el.currentTime;
         const inGrace = performance.now() < (entry._playGraceUntil || 0);
-        const jumpTol = (inGrace ? 0.09 : (unified ? 0.045 : 0.2)) * baseRate;
+        const jumpTol = (unified ? (inGrace ? 0.45 : 0.25) : 0.2) * baseRate;
         if (!el.seeking && Math.abs(drift) > jumpTol) {
           this.pool.seek(entry, sec + this.pool.seekLead(entry) * baseRate);
           this.audioGraph.reset(entry);
+          entry._playGraceUntil = performance.now() + 300;
         }
-        if (unified && !el.seeking) {
-          const nudge = Math.abs(drift) > 0.012 * baseRate ? Math.max(-0.04, Math.min(0.04, drift * 2)) : 0;
-          const adj = Math.min(16, Math.max(0.0625, baseRate * (1 + nudge)));
-          if (Math.abs(el.playbackRate - adj) > 0.004 * adj) el.playbackRate = adj;
-        } else if (el.playbackRate !== baseRate) {
+        if (el.playbackRate !== baseRate) {
           el.playbackRate = baseRate;
         }
       }
@@ -964,7 +951,7 @@ export class Player extends Emitter {
       if (!el.paused) el.pause();
       if (entry.gain) entry.gain.gain.value = 0;
       if (this._useUnifiedVideoDecoder() && this.state === 'scrubbing') return;
-      const tol = this._useUnifiedVideoDecoder() ? 0.25 : (visual ? (running ? 0.5 / fps : 0.001) : 0.05);
+      const tol = this._useUnifiedVideoDecoder() ? 0.02 : (visual ? (running ? 0.5 / fps : 0.001) : 0.05);
       if (Math.abs(el.currentTime - sec) > tol) this.pool.seek(entry, sec);
     }
   }
@@ -995,7 +982,7 @@ export class Player extends Emitter {
     if (Math.abs(el.playbackRate - rate) > 0.01 * rate) el.playbackRate = rate;
   }
 
-  renderFrame(t) {
+  renderFrame(t, audioTime = t) {
     if (!this.compositor) return;
     const project = this.store.project;
     let layers = evaluate(project, t);
@@ -1003,7 +990,7 @@ export class Player extends Emitter {
     if (!layers.length && dur > 0 && t >= dur - 1000) {
       layers = evaluate(project, Math.max(0, dur - 1));
     }
-    this._frameElements = this._syncMedia(t, layers);
+    this._frameElements = this._syncMedia(audioTime, layers);
     this.compositor.render(layers, { settings: project.settings, time: t / US });
     this.text.sweep();
     this.lastLayers = layers;

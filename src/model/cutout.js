@@ -11,7 +11,7 @@
  *    brush diameter as a fraction of the frame height. Keep strokes add to
  *    the person, the others remove; later strokes win where they overlap.
  */
-export const CUTOUT_DEFAULT = Object.freeze({ feather: 25, shrink: 0, smooth: 40 });
+export const CUTOUT_DEFAULT = Object.freeze({ feather: 12, shrink: 10, smooth: 70 });
 
 const num = (v, lo, hi, d) => (Number.isFinite(+v) ? Math.min(hi, Math.max(lo, +v)) : d);
 
@@ -112,23 +112,68 @@ export function matteWindow(cutout) {
 
 function emaParams(smooth) {
   const s = Math.min(1, Math.max(0, smooth / 100));
-  const minAlpha = 0.02 + 0.25 * (1 - s) * (1 - s);
-  const sigma = 0.12 + 0.15 * s;
+  const minAlpha = 0.01 + 0.19 * Math.pow(1 - s, 2.5);
+  const sigma = 0.14 + 0.16 * s;
   return [minAlpha, sigma * sigma];
+}
+
+function localMotionAlpha(d, motionEnergy, minAlpha, sigma2) {
+  if (motionEnergy >= 0.38) return 1;
+  const e2 = motionEnergy * motionEnergy;
+  const local = minAlpha + (1 - minAlpha) * (e2 / (e2 + sigma2));
+  return d === 0 ? minAlpha : local;
 }
 
 /**
  * Continuous motion-adaptive dual-rate EMA in float [0, 1] space:
- * heavily damps small frame-to-frame segmentation noise on static edges
- * while smoothly ramping responsiveness to 1.0 on genuine motion.
+ * uses 5x5 spatial-neighborhood motion energy when `w` and `h` are provided so
+ * isolated boundary noise locks tightly while coherent local motion passes
+ * through immediately with zero ghosting.
  */
-export function stabilizeMatte(next, prev, smooth, out = null) {
+export function stabilizeMatte(next, prev, smooth, out = null, w = 0, h = 0) {
   const dst = out && out.length === next.length ? out : new Float32Array(next.length);
   if (!prev || prev.length !== next.length || smooth <= 0) {
     dst.set(next);
     return dst;
   }
   const [minAlpha, sigma2] = emaParams(smooth);
+  if (w > 4 && h > 4 && next.length === w * h) {
+    const src = dst === next ? new Float32Array(next) : next;
+    for (let y = 0; y < h; y++) {
+      const y0 = y > 1 ? y - 2 : 0;
+      const y1 = y < h - 2 ? y + 2 : h - 1;
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = row + x;
+        const p = prev[i];
+        const d = src[i] - p;
+        if (d === 0) {
+          dst[i] = p;
+          continue;
+        }
+        const x0 = x > 1 ? x - 2 : 0;
+        const x1 = x < w - 2 ? x + 2 : w - 1;
+        let sumAbs = 0;
+        let sumSigned = 0;
+        let count = 0;
+        for (let ny = y0; ny <= y1; ny++) {
+          const nrow = ny * w;
+          for (let nx = x0; nx <= x1; nx++) {
+            const j = nrow + nx;
+            const nd = src[j] - prev[j];
+            sumSigned += nd;
+            sumAbs += nd < 0 ? -nd : nd;
+            count++;
+          }
+        }
+        const invN = 1 / count;
+        const motionEnergy = 0.65 * Math.abs(sumSigned * invN) + 0.35 * (sumAbs * invN);
+        const alpha = localMotionAlpha(d, motionEnergy, minAlpha, sigma2);
+        dst[i] = p + d * alpha;
+      }
+    }
+    return dst;
+  }
   for (let i = 0; i < next.length; i++) {
     const d = next[i] - prev[i];
     if (Math.abs(d) > 0.2) {
@@ -142,13 +187,51 @@ export function stabilizeMatte(next, prev, smooth, out = null) {
 }
 
 /**
- * Byte-buffer variant (0..255) of the continuous motion-adaptive EMA for
- * auxiliary mattes such as hair segmentation.
+ * Byte-buffer variant (0..255) of the spatial motion-adaptive EMA for
+ * Alpha Matte and auxiliary segmentation buffers.
  */
-export function stabilizeBytes(next, prev, smooth) {
+export function stabilizeBytes(next, prev, smooth, w = 0, h = 0) {
   if (!prev || prev.length !== next.length || smooth <= 0) return next;
   const [minAlpha, sigma2] = emaParams(smooth);
   const inv255 = 1 / 255;
+  if (w > 4 && h > 4 && next.length === w * h) {
+    const src = new Uint8Array(next);
+    for (let y = 0; y < h; y++) {
+      const y0 = y > 1 ? y - 2 : 0;
+      const y1 = y < h - 2 ? y + 2 : h - 1;
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = row + x;
+        const pByte = prev[i];
+        const nByte = src[i];
+        if (nByte === pByte) continue;
+        const x0 = x > 1 ? x - 2 : 0;
+        const x1 = x < w - 2 ? x + 2 : w - 1;
+        let sumAbs = 0;
+        let sumSigned = 0;
+        let count = 0;
+        for (let ny = y0; ny <= y1; ny++) {
+          const nrow = ny * w;
+          for (let nx = x0; nx <= x1; nx++) {
+            const j = nrow + nx;
+            const nd = (src[j] - prev[j]) * inv255;
+            sumSigned += nd;
+            sumAbs += nd < 0 ? -nd : nd;
+            count++;
+          }
+        }
+        const invN = 1 / count;
+        const motionEnergy = 0.65 * Math.abs(sumSigned * invN) + 0.35 * (sumAbs * invN);
+        if (motionEnergy >= 0.38) continue;
+        const e2 = motionEnergy * motionEnergy;
+        const alpha = minAlpha + (1 - minAlpha) * (e2 / (e2 + sigma2));
+        const p = pByte * inv255;
+        const d = (nByte - pByte) * inv255;
+        next[i] = Math.round((p + d * alpha) * 255);
+      }
+    }
+    return next;
+  }
   for (let i = 0; i < next.length; i++) {
     const p = prev[i] * inv255;
     const d = next[i] * inv255 - p;
