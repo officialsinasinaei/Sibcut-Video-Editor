@@ -10,8 +10,10 @@ import { selectField } from './controls.js';
 import { fontOptions, fontCss } from '../model/catalog.js';
 import { FONT_ACCEPT } from '../media/fonts.js';
 import { deviceFonts, fontsVersion, loadDeviceFonts, onFontsChange, isFontInstalled, fontWeightsFor, closestFontWeight } from '../engine/font-registry.js';
+import { favoriteFonts, toggleFavoriteFont, onFavoriteFontsChange } from './prefs.js';
 
 const GROUP_LABELS = {
+  favorites: 'Favorites',
   uploaded: 'Your fonts',
   device: 'Device fonts',
 };
@@ -46,6 +48,13 @@ export function createFontPicker({
     spellcheck: false,
     autocomplete: 'off',
   });
+  let onlyFavorites = false;
+  const favFilterBtn = h('button.icon-btn.small.font-fav-filter', {
+    type: 'button',
+    'aria-label': 'Show favorite fonts only',
+    'aria-pressed': 'false',
+    'data-tip': 'Favorites only',
+  }, icon('star', 14));
   const refreshBtn = h('button.icon-btn.small.font-refresh', {
     type: 'button',
     'aria-label': 'Refresh device fonts',
@@ -59,7 +68,7 @@ export function createFontPicker({
     hidden: true,
   });
   const emptyMsg = h('li.font-empty', { role: 'presentation', hidden: true }, 'No matching fonts');
-  const popover = h('div.font-popover', { hidden: true }, h('div.font-popover-head', search, refreshBtn), list);
+  const popover = h('div.font-popover', { hidden: true }, h('div.font-popover-head', search, favFilterBtn, refreshBtn), list);
 
   let upload = null;
   let file = null;
@@ -101,30 +110,44 @@ export function createFontPicker({
   }
 
   const visibleOptionEls = () => optionEls.filter((el) => !el.hidden);
-  const sigOf = (proj) => `${fontsVersion()}|${(proj?.fonts || []).map((f) => f.family).join('|')}`;
+  const sigOf = (proj) => `${fontsVersion()}|${(proj?.fonts || []).map((f) => f.family).join('|')}|${favoriteFonts().join('\0')}`;
 
   const applyFilter = () => {
     const q = search.value.trim().toLowerCase();
     const visibleByGroup = new Map();
     let anyVisible = false;
     for (const el of optionEls) {
-      const match = !q || el._lower.includes(q);
+      const group = el.dataset.group || '';
+      const favOk = !onlyFavorites || group === 'favorites';
+      const match = favOk && (!q || el._lower.includes(q));
       if (el.hidden !== !match) el.hidden = !match;
       if (match) {
         anyVisible = true;
-        visibleByGroup.set(el.dataset.group || '', true);
+        visibleByGroup.set(group, true);
       }
     }
     for (const { el, group } of groupHeaders) {
       const hide = !visibleByGroup.has(group);
       if (el.hidden !== hide) el.hidden = hide;
     }
+    emptyMsg.textContent = onlyFavorites && !q ? 'No favorite fonts yet' : 'No matching fonts';
     if (emptyMsg.hidden !== anyVisible) emptyMsg.hidden = anyVisible;
   };
 
   const build = () => {
     const proj = getProject();
-    options = fontOptions(proj, { includeDefault, deviceFonts: deviceFonts() });
+    const baseOptions = fontOptions(proj, { includeDefault, deviceFonts: deviceFonts() });
+    const favSet = new Set(favoriteFonts());
+    const favItems = baseOptions
+      .filter((f) => f.value !== '' && favSet.has(f.value))
+      .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }))
+      .map((f) => ({ ...f, group: 'favorites' }));
+    if (favItems.length) {
+      const defIdx = baseOptions[0]?.value === '' ? 1 : 0;
+      options = [...baseOptions.slice(0, defIdx), ...favItems, ...baseOptions.slice(defIdx)];
+    } else {
+      options = baseOptions;
+    }
     sig = sigOf(proj);
     const items = [];
     optionEls = [];
@@ -143,12 +166,32 @@ export function createFontPicker({
         }
       }
       const css = f.css || fontCss(f.value);
+      const labelSpan = h('span.font-option-label', f.label);
+      let starBtn = null;
+      if (f.value !== '') {
+        const starred = favSet.has(f.value);
+        starBtn = h('button.icon-btn.font-star', {
+          type: 'button',
+          tabindex: '-1',
+          'aria-pressed': String(starred),
+          'aria-label': starred ? `Unfavorite ${f.label}` : `Favorite ${f.label}`,
+          'data-tip': starred ? 'Remove from favorites' : 'Add to favorites',
+        }, icon('star', 13));
+        starBtn.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        });
+        starBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          toggleFavoriteFont(f.value);
+        });
+      }
       const li = h('li.font-option', {
         role: 'option',
         id: `${id}-o${i}`,
         'aria-selected': 'false',
         dataset: { font: f.value, group: f.group || '', css },
-      }, f.label);
+      }, labelSpan, starBtn);
       li._lower = f.label.toLowerCase();
       if (observer) observer.observe(li);
       else if (i < 25) li.style.fontFamily = css;
@@ -253,6 +296,15 @@ export function createFontPicker({
     }
   });
 
+  favFilterBtn.addEventListener('pointerdown', (e) => e.preventDefault());
+  favFilterBtn.addEventListener('click', () => {
+    onlyFavorites = !onlyFavorites;
+    favFilterBtn.setAttribute('aria-pressed', String(onlyFavorites));
+    applyFilter();
+    list.scrollTop = 0;
+    setActiveVisible(0, { scroll: false });
+  });
+
   refreshBtn.addEventListener('pointerdown', (e) => e.preventDefault());
   refreshBtn.addEventListener('click', async () => {
     refreshBtn.disabled = true;
@@ -297,19 +349,23 @@ export function createFontPicker({
 
   let wasConnected = false;
   let unsub = null;
+  let unsubFav = null;
   const rowSpec = rowClass ? `div.field.${rowClass}.font-field` : 'div.field.font-field';
   const controlChildren = [btn, popover];
   if (upload && file) controlChildren.push(upload, file);
   const el = h(rowSpec, h('span.field-label', { id: labelId }, label), h('div.insp-row-control.font-wrap', ...controlChildren));
 
-  unsub = onFontsChange(() => {
+  const onSync = () => {
     if (el.isConnected) wasConnected = true;
     else if (wasConnected) {
       unsub?.();
+      unsubFav?.();
       return;
     }
     paint();
-  });
+  };
+  unsub = onFontsChange(onSync);
+  unsubFav = onFavoriteFontsChange(onSync);
   build();
   paint();
 
@@ -324,6 +380,7 @@ export function createFontPicker({
     },
     destroy() {
       unsub();
+      unsubFav();
       observer?.disconnect();
     },
   };

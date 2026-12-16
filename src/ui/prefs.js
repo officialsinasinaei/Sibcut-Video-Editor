@@ -10,6 +10,7 @@ const DEFAULTS = {
   homeSort: 'modified',
   zoom: null,
   exportSettings: null,
+  favoriteFonts: [],
 };
 
 let cache = null;
@@ -39,6 +40,32 @@ export function setPref(key, value) {
   } catch {
     /* private mode or quota: preferences just do not persist */
   }
+}
+
+const favListeners = new Set();
+
+export function favoriteFonts() {
+  const list = prefs().favoriteFonts;
+  return Array.isArray(list) ? list : [];
+}
+
+export function isFavoriteFont(id) {
+  return Boolean(id) && favoriteFonts().includes(id);
+}
+
+export function toggleFavoriteFont(id) {
+  if (!id) return false;
+  const cur = favoriteFonts();
+  const has = cur.includes(id);
+  const next = has ? cur.filter((x) => x !== id) : [...cur, id];
+  setPref('favoriteFonts', next);
+  for (const fn of favListeners) fn(next);
+  return !has;
+}
+
+export function onFavoriteFontsChange(fn) {
+  favListeners.add(fn);
+  return () => favListeners.delete(fn);
 }
 
 

@@ -683,10 +683,20 @@
   font-size: 12px;
 }
 
-.font-refresh {
+.font-refresh,
+.font-fav-filter {
   flex: none;
   width: 26px;
   height: 26px;
+}
+
+.font-fav-filter[aria-pressed='true'] {
+  color: #f5b83d;
+  background: var(--bg-hover);
+}
+
+.font-fav-filter[aria-pressed='true'] svg {
+  fill: currentColor;
 }
 
 .font-list {
@@ -724,17 +734,54 @@
 }
 
 .font-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   padding: 6px 8px;
   border-radius: var(--radius-xs);
   font-size: 15px;
   line-height: 1.3;
   color: var(--text);
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 31px;
+}
+
+.font-option[hidden] {
+  display: none;
+}
+
+.font-option-label {
+  flex: 1;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 31px;
+}
+
+.font-star {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  opacity: 0;
+  color: var(--text-3);
+  transition: opacity 0.1s ease, color 0.1s ease;
+}
+
+.font-option:hover .font-star,
+.font-option.active .font-star,
+.font-star[aria-pressed='true'] {
+  opacity: 1;
+}
+
+.font-star[aria-pressed='true'] {
+  color: #f5b83d;
+}
+
+.font-star[aria-pressed='true'] svg {
+  fill: currentColor;
 }
 
 .font-option:hover,

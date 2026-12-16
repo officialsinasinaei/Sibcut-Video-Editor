@@ -2,12 +2,15 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createFontPicker, createWeightPicker } from '../src/ui/font-picker.js';
 import { loadDeviceFonts, _resetDeviceFontsForTest } from '../src/engine/font-registry.js';
+import { setPref } from '../src/ui/prefs.js';
 
 describe('createFontPicker', () => {
   const origQueryLocalFonts = globalThis.queryLocalFonts;
 
   beforeEach(() => {
     _resetDeviceFontsForTest();
+    localStorage.clear();
+    setPref('favoriteFonts', []);
     document.body.innerHTML = '';
     Element.prototype.scrollIntoView = vi.fn();
   });
@@ -137,5 +140,55 @@ describe('createFontPicker', () => {
     expect(sel.disabled).toBe(true);
 
     wp.destroy();
+  });
+
+  it('stars and unstars fonts, pins Favorites at the top, filters by favorites, and syncs across pickers', async () => {
+    globalThis.queryLocalFonts = vi.fn().mockResolvedValue([
+      { family: 'Estedad' },
+      { family: 'Mikhak' },
+    ]);
+    await loadDeviceFonts();
+
+    const onChange = vi.fn();
+    const p1 = createFontPicker({ value: 'Inter', onChange });
+    const p2 = createFontPicker({ value: 'Inter', onChange });
+    document.body.append(p1.el, p2.el);
+
+    p1.el.querySelector('.font-button').click();
+    const starMikhak = p1.el.querySelector('.font-option[data-font="Mikhak"] .font-star');
+    expect(starMikhak).toBeTruthy();
+
+    // Star Mikhak -> stays open, does not call onChange, pins Favorites group at top
+    starMikhak.click();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(p1.el.querySelector('.font-popover').hidden).toBe(false);
+    expect([...p1.el.querySelectorAll('.font-group')].map((g) => g.textContent)[0]).toBe('Favorites');
+    expect(p1.el.querySelector('.font-option[data-group="favorites"]').dataset.font).toBe('Mikhak');
+
+    // Syncs live to second picker
+    expect(p2.el.querySelector('.font-option[data-group="favorites"]')?.dataset.font).toBe('Mikhak');
+
+    // Star Estedad as well, then toggle Favorites-only filter
+    p1.el.querySelector('.font-option[data-font="Estedad"] .font-star').click();
+    const favFilter = p1.el.querySelector('.font-fav-filter');
+    expect(favFilter).toBeTruthy();
+    favFilter.click();
+
+    const vis = [...p1.el.querySelectorAll('.font-option')].filter((o) => !o.hidden);
+    expect(vis.map((o) => o.dataset.font)).toEqual(['Estedad', 'Mikhak']);
+
+    // Combine with search text
+    const search = p1.el.querySelector('.font-search');
+    search.value = 'mik';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    const visSearch = [...p1.el.querySelectorAll('.font-option')].filter((o) => !o.hidden);
+    expect(visSearch.map((o) => o.dataset.font)).toEqual(['Mikhak']);
+
+    // Unstar Mikhak -> removed from Favorites
+    p1.el.querySelector('.font-option[data-font="Mikhak"] .font-star').click();
+    expect(p1.el.querySelector('.font-option[data-group="favorites"][data-font="Mikhak"]')).toBeNull();
+
+    p1.destroy();
+    p2.destroy();
   });
 });
