@@ -556,14 +556,14 @@ describe('Farsi / Persian RTL shaping and animations', () => {
         expect(words[0].cx).toBeGreaterThan(words[1].cx);
       }
 
-      // Character-level in/out/loop animations use connected Presentation Forms in visual RTL order.
+      // Character-level in/out/loop animations use standard Unicode + ZWJ in visual RTL order so OpenType fonts keep their typeface & weight.
       for (const anim of [[{ id: 'letters-rise', phase: 'in', p: 0.5 }], [{ id: 'letters-sink', phase: 'out', p: 0.5 }], [{ id: 'wave', phase: 'loop', p: 0.5 }]]) {
         const L = layoutText(farsiClip, 1, { anim });
         const glyphs = L.runs.filter((r) => !r.space);
-        // 'سلام' (3 with Lam-Alef ligature ﻼ) + 'دنیا' (4) = 7 non-space glyphs, first glyph is '\uFEB3' on the far right.
+        // 'سلام' (3 with Lam-Alef ligature) + 'دنیا' (4) = 7 non-space glyphs, first glyph is 'س\u200D' on the far right.
         expect(glyphs).toHaveLength(7);
-        expect(glyphs[0].text).toBe('\uFEB3');
-        expect(glyphs[1].text).toBe('\uFEFC');
+        expect(glyphs[0].text).toBe('\u0633\u200D');
+        expect(glyphs[1].text).toBe('\u200D\u0644\u0627');
         expect(glyphs[0].cx).toBeGreaterThan(glyphs[1].cx);
         expect(glyphs[2].cx).toBeGreaterThan(glyphs[3].cx);
       }

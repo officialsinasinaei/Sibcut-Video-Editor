@@ -92,14 +92,16 @@ export function lineOffsets(text, lines) {
  *  measurePlain(ch)    width of a single glyph without spacing
  */
 export function lineGlyphs(line, measureSpaced, measurePlain) {
-  const chars = graphemes(line);
+  const chars = Array.isArray(line) ? line : graphemes(line);
   const out = [];
   let prev = 0;
   let prefix = '';
   for (let i = 0; i < chars.length; i++) {
-    prefix += chars[i];
+    const token = typeof chars[i] === 'string' ? chars[i] : chars[i].ch;
+    const orig = typeof chars[i] === 'string' ? chars[i] : chars[i].orig;
+    prefix += token;
     const end = measureSpaced(prefix);
-    out.push({ ch: chars[i], x: prev, adv: end - prev, w: measurePlain(chars[i]) });
+    out.push({ ch: token, orig, x: prev, adv: end - prev, w: measurePlain(token) });
     prev = end;
   }
   return out;
@@ -186,13 +188,7 @@ const ARABIC_MARK = /^[\u064B-\u065F\u0670\u06D6-\u06ED]+$/;
 const canJoinLeft = (ch) => ch === '\u200D' || Boolean(ch && ARABIC_FORMS[ch]?.[2]);
 const canJoinRight = (ch) => ch === '\u200D' || Boolean(ch && ARABIC_FORMS[ch]?.[1]);
 
-/**
- * Shape Persian/Arabic graphemes into their contextual Unicode Presentation
- * Forms (initial, medial, final, isolated + Lam-Alef ligatures) so each
- * glyph keeps its connected cursive shape even when animated individually.
- * Handles ZWNJ (U+200C), ZWJ (U+200D), and transparent combining marks.
- */
-export function shapeArabicGraphemes(chars) {
+function shapeArabicTokens(chars, contextual) {
   const n = chars.length;
   const bases = chars.map((g) => g[0] || '');
   const isTransparent = (i) => ARABIC_MARK.test(chars[i]);
@@ -218,14 +214,20 @@ export function shapeArabicGraphemes(chars) {
   };
 
   const out = [];
+  let pendingZwnj = false;
   for (let i = 0; i < n; i++) {
     const g = chars[i];
     const base = bases[i];
-    if (base === '\u200C' || base === '\u200D') continue;
+    if (base === '\u200C' || base === '\u200D') {
+      if (base === '\u200C') pendingZwnj = true;
+      continue;
+    }
+    const zwnjPrefix = pendingZwnj ? '\u200C' : '';
+    pendingZwnj = false;
     const stripJoiners = (s) => s.replace(/[\u200C\u200D]/g, '');
     const forms = ARABIC_FORMS[base];
     if (!forms) {
-      out.push(g);
+      out.push(contextual ? { ch: g, orig: zwnjPrefix + g } : g);
       continue;
     }
     // Check Lam + Alef ligature.
@@ -236,20 +238,50 @@ export function shapeArabicGraphemes(chars) {
       if (lig) {
         const joinR = prevJoining(i);
         const marks = stripJoiners(g.slice(1) + chars[j].slice(1));
-        out.push((joinR ? lig[1] : lig[0]) + marks);
+        if (contextual) {
+          const orig = zwnjPrefix + g + chars.slice(i + 1, j + 1).join('');
+          out.push({ ch: (joinR ? '\u200D' : '') + base + chars[j][0] + marks, orig });
+        } else {
+          out.push((joinR ? lig[1] : lig[0]) + marks);
+        }
         i = j;
         continue;
       }
     }
     const joinR = prevJoining(i);
     const joinL = nextJoining(i);
-    let idx = 0;
-    if (joinR && joinL && forms[3]) idx = 3; // medial
-    else if (joinL && forms[2]) idx = 2; // initial
-    else if (joinR && forms[1]) idx = 1; // final
-    out.push((forms[idx] || forms[0]) + stripJoiners(g.slice(1)));
+    if (contextual) {
+      const marks = stripJoiners(g.slice(1));
+      const ch = (joinR && forms[1] ? '\u200D' : '') + base + marks + (joinL && forms[2] ? '\u200D' : '');
+      out.push({ ch, orig: zwnjPrefix + g });
+    } else {
+      let idx = 0;
+      if (joinR && joinL && forms[3]) idx = 3; // medial
+      else if (joinL && forms[2]) idx = 2; // initial
+      else if (joinR && forms[1]) idx = 1; // final
+      out.push((forms[idx] || forms[0]) + stripJoiners(g.slice(1)));
+    }
   }
   return out;
+}
+
+/**
+ * Shape Persian/Arabic graphemes into their contextual Unicode Presentation
+ * Forms (initial, medial, final, isolated + Lam-Alef ligatures) so each
+ * glyph keeps its connected cursive shape even when animated individually.
+ * Handles ZWNJ (U+200C), ZWJ (U+200D), and transparent combining marks.
+ */
+export function shapeArabicGraphemes(chars) {
+  return shapeArabicTokens(chars, false);
+}
+
+/**
+ * Shape Persian/Arabic graphemes using standard Unicode + ZWJ (U+200D)
+ * contextual joining so modern OpenType fonts without Presentation Forms-B
+ * keep their exact typeface, weight, and connected letterforms during animation.
+ */
+export function shapeArabicContextual(chars) {
+  return shapeArabicTokens(chars, true);
 }
 
 const RTL_MIRROR = { '(': ')', ')': '(', '[': ']', ']': '[', '{': '}', '}': '{', '<': '>', '>': '<', '«': '»', '»': '«', '‹': '›', '›': '‹' };

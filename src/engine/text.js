@@ -15,7 +15,7 @@ import { drawSticker, STICKER_SIZE, isAnimatedSticker, stickerColor } from './st
 import { drawAvatar } from './avatars.js';
 import { poseKey } from './avatar-motion.js';
 import { caseOf, applyCase } from '../model/text-style.js';
-import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, bidiPositions, graphemes, lineOffsets, isRtlText, hasArabicScript, shapeArabicGraphemes, mirrorRtlChar } from './text-layout.js';
+import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, bidiPositions, graphemes, lineOffsets, isRtlText, hasArabicScript, shapeArabicContextual, mirrorRtlChar } from './text-layout.js';
 import { glyphState, animKey, animMargin, isWordLevelOnly } from './text-anim.js';
 import { bubbleGeometry, drawBubble, hasBubble } from './bubbles.js';
 import { fontsVersion, onFontsChange } from './font-registry.js';
@@ -88,7 +88,7 @@ function glyphsFor(line, font, spacing) {
   const p = probe();
   p.font = font;
   const arabic = hasArabicScript(line);
-  const srcLine = arabic ? shapeArabicGraphemes(graphemes(line)).join('') : line;
+  const srcLine = arabic ? shapeArabicContextual(graphemes(line)) : line;
   if ('direction' in p) p.direction = arabic ? 'ltr' : p.direction;
   g = lineGlyphs(srcLine, (str) => {
     setSpacing(p, arabic ? 0 : spacing);
@@ -227,7 +227,7 @@ export function layoutText(clip, scale, opts = {}) {
             const gk = l.glyphs[k];
             minX = Math.min(minX, gk.vx);
             maxX = Math.max(maxX, gk.vx + gk.adv);
-            wordText += dir === 'R' ? mirrorRtlChar(gk.ch) : gk.ch;
+            wordText += dir === 'R' ? mirrorRtlChar(gk.orig ?? gk.ch) : (gk.orig ?? gk.ch);
           }
           const w = maxX - minX;
           const cx = (minX + maxX) / 2;
