@@ -11,15 +11,13 @@
  */
 import { hostMemoryInfo } from '../media/segmenter.js';
 import { allClipsDeep } from '../model/compound.js';
+import { resolveHostMemoryMB, releaseCanvasSurface, pickPlayheadEvictKey } from './playhead-cache.js';
 
 export const MAX_VIDEO_CACHE_BYTES = 256 * 1024 * 1024;
 const MAX_META_ENTRIES = 8000;
 
 export function computeVideoBudget({ totalMemMB = 0, freeMemMB = 0 } = {}) {
-  const mem = hostMemoryInfo();
-  const devMemMB = typeof navigator !== 'undefined' && navigator.deviceMemory ? navigator.deviceMemory * 1024 : 0;
-  const tot = totalMemMB || mem.totalMemMB || devMemMB || 16384;
-  const free = freeMemMB || mem.freeMemMB || Math.round(tot * 0.45);
+  const { total: tot, free } = resolveHostMemoryMB({ totalMemMB, freeMemMB }, hostMemoryInfo);
   let mb = 256;
   if (tot < 8192 || free < 1800) mb = 160;
   else if (tot < 12288 || free < 2800) mb = 208;
@@ -27,17 +25,6 @@ export function computeVideoBudget({ totalMemMB = 0, freeMemMB = 0 } = {}) {
 }
 
 let nextFrameVersion = 1;
-
-function releaseCanvas(canvas) {
-  if (!canvas) return;
-  if (typeof canvas.close === 'function') {
-    try { canvas.close(); } catch {}
-  }
-  try {
-    canvas.width = 0;
-    canvas.height = 0;
-  } catch {}
-}
 
 export class FrameCache {
   constructor({ maxBytes = MAX_VIDEO_CACHE_BYTES } = {}) {
@@ -143,38 +130,18 @@ export class FrameCache {
     if (this.lastCoherentBySource.get(entry.sourceId) === key) {
       this.lastCoherentBySource.delete(entry.sourceId);
     }
-    releaseCanvas(entry.canvas);
+    releaseCanvasSurface(entry.canvas);
     entry.canvas = null;
     entry.byteLength = 0;
   }
 
   _pickEvictKey(keepKey = null) {
-    if (this.frames.size <= 1) return null;
-    if (!this.playheadSourceId || this.playheadFrameIdx < 0) {
-      for (const k of this.frames.keys()) {
-        if (k !== keepKey) return k;
-      }
-      return null;
-    }
-    let bestKey = null;
-    let bestScore = -Infinity;
-    const total = this.frames.size;
-    let i = 0;
-    for (const [k, e] of this.frames) {
-      const ageBonus = (total - i) / Math.max(1, total);
-      i++;
-      if (k === keepKey) continue;
-      const sameSource = e.sourceId === this.playheadSourceId;
-      const dist = sameSource ? Math.abs(e.frameIdx - this.playheadFrameIdx) : 2000;
-      const score = (sameSource && dist <= this.protectedRadius)
-        ? (dist - 1e6 + ageBonus)
-        : (dist + ageBonus * 10);
-      if (score > bestScore) {
-        bestScore = score;
-        bestKey = k;
-      }
-    }
-    return bestKey;
+    return pickPlayheadEvictKey(this.frames, {
+      keepKey,
+      playheadId: this.playheadSourceId,
+      playheadFrameIdx: this.playheadFrameIdx,
+      protectedRadius: this.protectedRadius,
+    });
   }
 
   _evictIfNeeded(keepKey = null) {

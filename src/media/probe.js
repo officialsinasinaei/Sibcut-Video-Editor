@@ -150,16 +150,11 @@ async function probeWithElement(file, kind) {
   }
 }
 
-/** Facts about a media file. Throws with a readable message when unsupported. */
-export async function probe(file) {
-  const kind = guessKind(file);
-  if (!kind) throw new Error(`${file.name || 'This file'} is not a video, audio or image file.`);
-  if (!file.size) throw new Error('This file is empty.');
-  if (kind === 'image') {
-    const { width, height } = await probeImage(file);
-    return { kind, width, height, duration: 0, fps: 0, hasAudio: false, hasVideo: false };
-  }
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+/** Facts about a media Source (BlobSource or ranged CustomSource). Throws with a readable message when unsupported. */
+export async function probeSource(source, { name = '', size = 0, kind = guessKind({ name }), fallbackFile = null } = {}) {
+  if (!kind) throw new Error(`${name || 'This file'} is not a video, audio or image file.`);
+  if (!size) throw new Error('This file is empty.');
+  const input = new Input({ source, formats: ALL_FORMATS });
   try {
     const [video, audio] = await Promise.all([input.getPrimaryVideoTrack(), input.getPrimaryAudioTrack()]);
     if (!video && !audio) throw new Error('no tracks');
@@ -180,16 +175,28 @@ export async function probe(file) {
     const canAudio = audio ? await audio.canDecode().catch(() => false) : false;
     const realKind = video ? 'video' : 'audio';
     if ((video && !canVideo) || (!video && !canAudio)) {
-      // The demuxer understood it but WebCodecs cannot decode it here; the element may.
+      if (!fallbackFile) throw new Error('This file type is not supported by your browser.');
       input.dispose();
-      return { kind: realKind, ...(await probeWithElement(file, realKind)), decodable: false };
+      return { kind: realKind, ...(await probeWithElement(fallbackFile, realKind)), decodable: false };
     }
-    // soundUnsupported: a video whose sound this browser can't decode (AC-3 in camera files): it imports silent.
     return { kind: realKind, width, height, duration: Math.round(duration * US), fps, hasAudio: Boolean(audio) && canAudio, hasVideo: Boolean(video), decodable: true, ...(video && audio && !canAudio ? { soundUnsupported: true } : {}) };
   } catch (err) {
     if (err?.message === 'This file type is not supported by your browser.') throw err;
-    return { kind, ...(await probeWithElement(file, kind)), decodable: false };
+    if (!fallbackFile) throw err;
+    return { kind, ...(await probeWithElement(fallbackFile, kind)), decodable: false };
   } finally {
     if (!input.disposed) input.dispose();
   }
+}
+
+/** Facts about a media file. Throws with a readable message when unsupported. */
+export async function probe(file) {
+  const kind = guessKind(file);
+  if (!kind) throw new Error(`${file.name || 'This file'} is not a video, audio or image file.`);
+  if (!file.size) throw new Error('This file is empty.');
+  if (kind === 'image') {
+    const { width, height } = await probeImage(file);
+    return { kind, width, height, duration: 0, fps: 0, hasAudio: false, hasVideo: false };
+  }
+  return probeSource(new BlobSource(file), { name: file.name, size: file.size, kind, fallbackFile: file });
 }

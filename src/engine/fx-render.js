@@ -22,6 +22,7 @@ const UNIFORM_NAMES = new Map();
 const SINGLE_KEYS = new Map();
 const SUB_KEYS = new Map();
 const HEX_RE = /^#[0-9a-f]{6}$/i;
+const HEX_RGB_CACHE = new Map();
 const PYR_SLOTS = ['pyr0', 'pyr1', 'pyr2', 'pyr3'];
 const _pyrTargets = [null, null, null, null];
 const _fxRgb = [0, 0, 0];
@@ -30,9 +31,89 @@ const _timing = { time: 0, duration: 0 };
 const _zeroCrop = { l: 0, t: 0, r: 0, b: 0 };
 const _personOut = { tex: null, rect: new Float32Array(4), flip: [0, 0], texel: [0, 0] };
 const _fxBox = { cx: 0, cy: 0, w: 0, h: 0, skew: 0 };
-const _innerLayer = {};
+const _innerLayer = {
+  kind: 'media', clip: null, asset: null, track: null,
+  x: 0, y: 0, scale: 1, sx: 1, sy: 1, skew: 0, rotation: 0, opacity: 1, blur: 0,
+  width: 0, height: 0, pictureSize: null,
+  crop: null, flipH: false, flipV: false, blend: 'normal',
+  adjust: null, filter: null, grade: null, chroma: null,
+  masks: null, maskSpace: null, maskUse: null,
+  cutout: null, retouch: null, colorTarget: null, removal: null, enhance: null,
+  extras: null, effects: null, fxTime: 0, fxDur: 0, inner: false,
+  text: null, sticker: null, avatar: null,
+  sourceTime: 0, held: false, playbackRate: 1, local: 0, duration: 0,
+};
+const _innerExtras = { motion: null, denoise: null, relight: null };
+const _motionScratch = [];
 let _fixedInfo = null;
 const _fixedResolve = () => _fixedInfo;
+
+function parseFxRgb(v, def) {
+  const s = typeof v === 'string' ? v : String(v);
+  const valid = HEX_RE.test(s);
+  const key = valid ? s : def;
+  let cached = HEX_RGB_CACHE.get(key);
+  if (cached) return cached;
+  const n = parseInt(String(key).slice(1), 16);
+  const rgb = [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+  if (HEX_RGB_CACHE.size < 256) {
+    HEX_RGB_CACHE.set(key, rgb);
+    return rgb;
+  }
+  _fxRgb[0] = rgb[0];
+  _fxRgb[1] = rgb[1];
+  _fxRgb[2] = rgb[2];
+  return _fxRgb;
+}
+
+function fillInnerLayer(layer, extras) {
+  _innerLayer.kind = layer.kind;
+  _innerLayer.clip = layer.clip ?? null;
+  _innerLayer.asset = layer.asset ?? null;
+  _innerLayer.track = layer.track ?? null;
+  _innerLayer.x = 0;
+  _innerLayer.y = 0;
+  _innerLayer.scale = 1;
+  _innerLayer.sx = 1;
+  _innerLayer.sy = 1;
+  _innerLayer.skew = 0;
+  _innerLayer.rotation = 0;
+  _innerLayer.opacity = 1;
+  _innerLayer.blur = 0;
+  _innerLayer.width = layer.width ?? 0;
+  _innerLayer.height = layer.height ?? 0;
+  _innerLayer.pictureSize = layer.pictureSize ?? null;
+  _innerLayer.crop = layer.crop ?? null;
+  _innerLayer.flipH = layer.flipH ?? false;
+  _innerLayer.flipV = layer.flipV ?? false;
+  _innerLayer.blend = layer.blend ?? 'normal';
+  _innerLayer.adjust = layer.adjust ?? null;
+  _innerLayer.filter = layer.filter ?? null;
+  _innerLayer.grade = layer.grade ?? null;
+  _innerLayer.chroma = layer.chroma ?? null;
+  _innerLayer.masks = layer.masks ?? null;
+  _innerLayer.maskSpace = layer.maskSpace ?? null;
+  _innerLayer.maskUse = layer.maskUse ?? null;
+  _innerLayer.cutout = layer.cutout ?? null;
+  _innerLayer.retouch = layer.retouch ?? null;
+  _innerLayer.colorTarget = layer.colorTarget ?? null;
+  _innerLayer.removal = layer.removal ?? null;
+  _innerLayer.enhance = layer.enhance ?? null;
+  _innerLayer.extras = extras;
+  _innerLayer.effects = layer.effects ?? null;
+  _innerLayer.fxTime = layer.fxTime ?? 0;
+  _innerLayer.fxDur = layer.fxDur ?? 0;
+  _innerLayer.inner = Boolean(layer.inner);
+  _innerLayer.text = layer.text ?? null;
+  _innerLayer.sticker = layer.sticker ?? null;
+  _innerLayer.avatar = layer.avatar ?? null;
+  _innerLayer.sourceTime = layer.sourceTime ?? 0;
+  _innerLayer.held = layer.held ?? false;
+  _innerLayer.playbackRate = layer.playbackRate ?? 1;
+  _innerLayer.local = layer.local ?? 0;
+  _innerLayer.duration = layer.duration ?? 0;
+  return _innerLayer;
+}
 
 function uniformName(key) {
   let name = UNIFORM_NAMES.get(key);
@@ -64,12 +145,7 @@ function applyEffectUniforms(comp, p, id, params) {
     const uName = uniformName(d.key);
     const v = params?.[d.key] ?? d.def;
     if (d.type === 'color') {
-      const hex = HEX_RE.test(String(v)) ? v : d.def;
-      const n = parseInt(String(hex).slice(1), 16);
-      _fxRgb[0] = ((n >> 16) & 255) / 255;
-      _fxRgb[1] = ((n >> 8) & 255) / 255;
-      _fxRgb[2] = (n & 255) / 255;
-      comp._set(p, uName, _fxRgb);
+      comp._set(p, uName, parseFxRgb(v, d.def));
     } else {
       const num = Number(v);
       const n = Number.isFinite(num) ? num : d.def;
@@ -305,7 +381,7 @@ export function effectPass(comp, id, params, src, dst, timing = _defaultTiming, 
   if (effectIsOff(id, params)) return false;
   // Body effects need the clip's person matte (only in a clip's own stack).
   if (isBodyEffect(id) && !person) return false;
-  const multi = shaders.multiPassEffect?.(id) ?? shaders.effectMultiPass?.(id);
+  const multi = shaders.multiPassEffect?.(id);
   if (multi && typeof comp.gl?.createTexture === 'function') {
     if (multi.passes) return runPassChain(comp, id, params, src, dst, timing, person, multi.passes);
     return runPyramid(comp, id, params, src, dst, timing, person, multi);
@@ -331,7 +407,8 @@ export function effectPass(comp, id, params, src, dst, timing = _defaultTiming, 
 
 /* Buffers for clip effects, pooled by size --------------------------------- */
 
-function makeTarget(gl, w, h, float) {
+function makeTarget(comp, w, h, float) {
+  const gl = comp.gl;
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texStorage2D(gl.TEXTURE_2D, 1, float ? gl.RGBA16F : gl.RGBA8, w, h);
@@ -342,6 +419,7 @@ function makeTarget(gl, w, h, float) {
   const fb = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  comp._invalidateGlState?.();
   return { fb, tex, w, h, used: 0 };
 }
 
@@ -371,7 +449,7 @@ export function poolTarget(comp, slot, w, h, float = false) {
         if (sMap) sMap.delete(e._dimKey);
       }
     }
-    t = makeTarget(comp.gl, w, h, float);
+    t = makeTarget(comp, w, h, float);
     t._slot = slot;
     t._dimKey = dimKey;
     bySize.set(dimKey, t);
@@ -400,7 +478,7 @@ export function sweepClipFx(comp, maxAge = 120) {
 /** Pre-compile GLSL shader programs for an effect (single or multi-pass) without rendering. */
 export function warmEffectProgram(comp, id) {
   if (!id || failed.has(id)) return;
-  const multi = shaders.multiPassEffect?.(id) ?? shaders.effectMultiPass?.(id);
+  const multi = shaders.multiPassEffect?.(id);
   if (multi && typeof comp.gl?.createTexture === 'function') {
     if (multi.passes) {
       for (let i = 0; i < multi.passes.length; i++) {
@@ -465,25 +543,47 @@ const bucket = (s) => 2 ** (Math.ceil(Math.log2(Math.max(1e-3, s)) * 2) / 2);
  * the transform is applied once, when the buffer is placed.
  */
 function innerExtras(layer, W, H, natW, natH) {
-  if (!layer.extras) return layer.extras;
+  const src = layer.extras;
+  if (!src) return src;
   // The canvas fill is behind the clip, on the frame (drawLayerWithEffects draws it there).
-  const { canvas, ...ex } = layer.extras;
-  void canvas;
-  if (!Object.keys(ex).length) return null;
-  if (!ex.motion) return ex;
-  const inv = inverse(poseMatrix(layer, false));
-  if (!inv) return { ...ex, motion: null };
-  const motion = ex.motion.map(m => {
-    const dx = (m.x - layer.x) * W;
-    const dy = (m.y - layer.y) * H;
-    return {
-      x: (inv[0] * dx + inv[2] * dy) / natW,
-      y: (inv[1] * dx + inv[3] * dy) / natH,
-      scale: 1,
-      ...axes(multiply(inv, poseMatrix(m, false))),
-    };
-  });
-  return { ...ex, motion };
+  const hasOther = Boolean(src.motion || src.denoise || src.relight);
+  if (!hasOther) {
+    if (!src.canvas) {
+      for (const k in src) { if (k !== 'canvas') return src; }
+    }
+    return null;
+  }
+  if (!src.canvas && !src.motion) return src;
+  let motionOut = null;
+  if (src.motion) {
+    const inv = inverse(poseMatrix(layer, false));
+    if (inv) {
+      const srcMotion = src.motion;
+      _motionScratch.length = srcMotion.length;
+      for (let i = 0; i < srcMotion.length; i++) {
+        const m = srcMotion[i];
+        const dx = (m.x - layer.x) * W;
+        const dy = (m.y - layer.y) * H;
+        const a = axes(multiply(inv, poseMatrix(m, false)));
+        let slot = _motionScratch[i];
+        if (!slot) {
+          slot = { x: 0, y: 0, scale: 1, sx: 1, sy: 1, rotation: 0 };
+          _motionScratch[i] = slot;
+        }
+        slot.x = (inv[0] * dx + inv[2] * dy) / natW;
+        slot.y = (inv[1] * dx + inv[3] * dy) / natH;
+        slot.scale = 1;
+        slot.sx = a.sx;
+        slot.sy = a.sy;
+        slot.rotation = a.rotation;
+      }
+      motionOut = _motionScratch;
+    }
+  }
+  _innerExtras.motion = motionOut;
+  _innerExtras.denoise = src.denoise ?? null;
+  _innerExtras.relight = src.relight ?? null;
+  return _innerExtras;
 }
 
 /**
@@ -540,18 +640,7 @@ export function drawLayerWithEffects(comp, layer, time) {
   comp.projH = natH;
   _fixedInfo = info;
   comp.resolve = _fixedResolve;
-  for (const key in _innerLayer) delete _innerLayer[key];
-  Object.assign(_innerLayer, layer);
-  _innerLayer.x = 0;
-  _innerLayer.y = 0;
-  _innerLayer.scale = 1;
-  _innerLayer.sx = 1;
-  _innerLayer.sy = 1;
-  _innerLayer.skew = 0;
-  _innerLayer.rotation = 0;
-  _innerLayer.opacity = 1;
-  _innerLayer.blur = 0;
-  _innerLayer.extras = innerExtras(layer, savedProjW, savedProjH, natW, natH);
+  fillInnerLayer(layer, innerExtras(layer, savedProjW, savedProjH, natW, natH));
   let ok;
   try {
     ok = comp._drawLayer(_innerLayer, time);

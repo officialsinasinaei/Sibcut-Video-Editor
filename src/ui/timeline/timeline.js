@@ -12,26 +12,23 @@ import { icon } from '../../lib/icons.js';
 import { US, timecode, spokenDuration, snapToFrame } from '../../lib/time.js';
 import { shortcutLabel } from '../../lib/platform.js';
 import * as T from '../../model/timeline.js';
-import { beatTimes } from '../../model/audio.js';
-import { hasCurve, sourceMapper } from '../../model/speed-curve.js';
+import { hasCurve } from '../../model/speed-curve.js';
 import { keyTimes } from '../../model/keyframes.js';
 import { TRANSITIONS } from '../../model/catalog.js';
-import { MediaService } from '../../media/media-service.js';
-import { pictureSizeFor } from '../../model/picture-size.js';
 import { drawRuler } from './ruler.js';
 import { showMenu } from '../menu.js';
 import { prefs, setPref } from '../prefs.js';
 import { isBodyEffect } from '../../model/body-effects.js';
-import { saveClipPreset, presetMenu } from '../clip-presets.js';
 import { toast } from '../dialog.js';
-import { LABEL_COLORS, LABEL_NAMES, EASE_LABELS, easeLabel } from '../organize-actions.js';
-import { CLIP_LABELS } from '../../model/project.js';
+import { LABEL_COLORS, LABEL_NAMES, easeLabel } from '../organize-actions.js';
 import { canHaveEffects } from '../../model/clip-effects.js';
 import { angleAt, angleName, visibleCuts } from '../../model/multicam.js';
 import { createPinch, longPress } from '../../lib/gestures.js';
 import '../../styles/organize.css';
 import { createKeyframePanel } from './keyframe-panel.js';
 import { pref, onPrefsChange } from '../preferences-dialog.js';
+import { createTimelineCanvases } from './timeline-canvases.js';
+import { openTrackMenu, openKeyMenu, openClipMenu } from './timeline-menus.js';
 
 const BASE_PAD = 16; // px before time 0 (half the view on phones, see setCentered)
 const GAP_TOP = 28; // drop zone above the first track
@@ -53,11 +50,6 @@ const TOOL_ICON = { select: 'select', split: 'split', forwardTrack: 'arrowRight'
 // Touch screens get lanes tall enough for 40px tap targets.
 const coarse = globalThis.matchMedia?.('(pointer: coarse)') || { matches: false };
 
-function cssVar(el, name, fallback) {
-  const v = getComputedStyle(el).getPropertyValue(name).trim();
-  return v || fallback;
-}
-
 export function createTimeline(ctx) {
   const { store, player, actions, media } = ctx;
   let PAD = BASE_PAD;
@@ -68,7 +60,6 @@ export function createTimeline(ctx) {
   let drag = null;
   let renderQueued = false;
   let contentH = 0; // laid-out height of the tracks area, kept so the playhead never forces a layout
-  let canvasQueued = false;
   let activeId = null; // roving focus clip
   // The clip the last mouse press landed on: the press captures the pointer to
   // the lanes, so the click and dblclick that follow are aimed at them, not the clip.
@@ -327,24 +318,7 @@ export function createTimeline(ctx) {
   }
 
   function trackMenu(anchor, track) {
-    const av = track.kind === 'audio' || track.kind === 'video';
-    const tracks = store.project.tracks;
-    const i = tracks.indexOf(track);
-    const canUp = !track.main && tracks[i - 1]?.kind === track.kind && !tracks[i - 1]?.main;
-    const canDown = !track.main && tracks[i + 1]?.kind === track.kind && !tracks[i + 1]?.main;
-    showMenu(anchor, [
-      { label: 'Rename track...', icon: 'pencil', onSelect: () => actions.renameTrack(track.id) },
-      { label: 'Select all clips on track', icon: 'select', disabled: !track.clips.length, onSelect: () => actions.selectTrackClips(track.id) },
-      av ? { label: track.solo ? 'Unsolo track' : 'Solo track', icon: 'solo', checked: Boolean(track.solo), onSelect: () => actions.toggleSolo(track.id) } : null,
-      { label: 'Track height', icon: 'rows', submenu: () => ['small', 'medium', 'large'].map((sz) => ({ label: sz[0].toUpperCase() + sz.slice(1), radio: true, checked: (track.size || 'medium') === sz, onSelect: () => actions.setTrackSize(track.id, sz) })) },
-      'separator',
-      { label: 'Move up', icon: 'arrowUp', disabled: !canUp, onSelect: () => actions.moveTrack(track.id, -1) },
-      { label: 'Move down', icon: 'arrowDown', disabled: !canDown, onSelect: () => actions.moveTrack(track.id, 1) },
-      { label: `Add ${TRACK_NAME[track.kind].toLowerCase()} track above`, icon: 'insertAbove', onSelect: () => actions.addTrackNear(track.id, track.kind, false) },
-      track.kind !== 'video' || !track.main ? { label: `Add ${TRACK_NAME[track.kind].toLowerCase()} track below`, icon: 'insertBelow', onSelect: () => actions.addTrackNear(track.id, track.kind, true) } : null,
-      'separator',
-      { label: track.main ? 'Clear base track' : 'Delete track', icon: 'trash', danger: true, disabled: track.main && !track.clips.length, onSelect: () => actions.deleteTrack(track.id) },
-    ].filter(Boolean), { label: track._label || 'Track' });
+    openTrackMenu({ store, actions }, anchor, track, TRACK_NAME);
   }
 
   function visibleRange() {
@@ -692,15 +666,7 @@ export function createTimeline(ctx) {
       markers: store.project.markers,
       range: store.project.range || null,
       startLabelX: capReach() + 3,
-      colors: {
-        major: cssVar(el, '--ruler', '#888'),
-        minor: cssVar(el, '--border-strong', '#444'),
-        text: cssVar(el, '--text-3', '#888'),
-        marker: cssVar(el, '--marker', '#f5b83d'),
-        range: cssVar(el, '--range-fill', 'rgba(79,143,247,0.22)'),
-        rangeEdge: cssVar(el, '--accent', '#4f8ff7'),
-        labelBg: cssVar(el, '--range-label-bg', 'rgba(0,0,0,0.55)'),
-      },
+      colors: canvases.colors(),
     });
   }
 
@@ -711,139 +677,18 @@ export function createTimeline(ctx) {
   }
 
   // ---- Clip canvases (filmstrip, waveform) --------------------------------
-  function queueCanvases() {
-    if (canvasQueued) return;
-    canvasQueued = true;
-    requestAnimationFrame(drawCanvases);
-  }
-
-  function drawCanvases() {
-    canvasQueued = false;
-    const dpr = Math.min(2, globalThis.devicePixelRatio || 1);
-    const viewL = scroller.scrollLeft;
-    const viewR = viewL + scroller.clientWidth;
-    for (const row of rows) {
-      for (const clip of row.track.clips) {
-        const e = clipEls.get(clip.id);
-        if (!e || !e.node.isConnected) continue;
-        const x = timeToX(clip.start);
-        const w = (clip.duration / US) * pps;
-        // Visible slice of the clip, in clip-local px.
-        const s0 = Math.max(0, viewL - x - 50);
-        const s1 = Math.min(w, viewR - x + 50);
-        const cv = e.cv;
-        if (s1 <= s0 || !['video', 'image', 'audio'].includes(clip.type)) {
-          cv.width = 0;
-          continue;
-        }
-        const ch = row.h - (clip.type === 'audio' ? 16 : 18);
-        const cw = Math.ceil(s1 - s0);
-        cv.style.left = `${s0}px`;
-        cv.style.width = `${cw}px`;
-        cv.style.height = `${ch}px`;
-        cv.width = Math.ceil(cw * dpr);
-        cv.height = Math.ceil(ch * dpr);
-        const g = cv.getContext('2d');
-        if (!g) continue;
-        g.setTransform(dpr, 0, 0, dpr, 0, 0);
-        const asset = store.project.assets[clip.assetId];
-        if (!asset) continue;
-        if (clip.type === 'audio') {
-          drawWave(g, clip, asset, s0, cw, ch, false);
-          if (clip.beats) drawBeats(g, clip, s0, cw, ch);
-        }
-        else {
-          drawFilm(g, clip, asset, s0, cw, ch);
-        }
-      }
-    }
-  }
-
-  function drawFilm(g, clip, asset, s0, cw, ch) {
-    const pictureSize = pictureSizeFor(clip, asset);
-    const size = pictureSize || asset;
-    const aspect = size.width && size.height ? size.width / size.height : 16 / 9;
-    const tw = Math.max(16, ch * aspect);
-    const first = Math.floor(s0 / tw);
-    const speed = clip.freeze ? 0 : clip.speed || 1;
-    const step = MediaService.stepFor(pps / Math.max(0.1, speed || 1), tw);
-    // Source time per thumbnail follows the speed curve, if any.
-    const map = sourceMapper(clip);
-    for (let i = first; i * tw < s0 + cw; i++) {
-      const lx = i * tw;
-      const local = ((lx + tw / 2) / pps) * US;
-      const sec = (clip.in + map(local)) / US;
-      const bmp = media.thumb(asset, Math.max(0, Math.min(sec, asset.duration / US - 0.05)), step);
-      if (!bmp) continue;
-      const dimensions = pictureSize || bmp;
-      const k = Math.max(tw / dimensions.width, ch / dimensions.height);
-      const dw = dimensions.width * k;
-      const dh = dimensions.height * k;
-      g.save();
-      g.beginPath();
-      g.rect(lx - s0, 0, tw, ch);
-      g.clip();
-      g.drawImage(bmp, lx - s0 + (tw - dw) / 2, (ch - dh) / 2, dw, dh);
-      g.restore();
-    }
-  }
-
-  /** Detected beats as short ticks along the bottom of an audio clip. */
-  function drawBeats(g, clip, s0, cw, ch) {
-    g.fillStyle = cssVar(el, '--marker', '#f5b83d');
-    for (const t of beatTimes(clip)) {
-      const x = Math.round(((t - clip.start) / US) * pps - s0);
-      if (x >= 0 && x <= cw) g.fillRect(x, ch - 6, 1, 6);
-    }
-  }
-
-  function drawWave(g, clip, asset, s0, cw, ch) {
-    const pk = media.peaksNow(asset);
-    if (!pk || !pk.data.length) return;
-    const color = cssVar(el, '--clip-audio-wave', '#9be0b8');
-    g.fillStyle = color;
-    const mid = ch / 2;
-    // Scale to the file's own peak so quiet recordings stay readable.
-    if (pk.max === undefined) {
-      let m = 0;
-      for (let i = 0; i < pk.data.length; i++) m = Math.max(m, Math.abs(pk.data[i]));
-      pk.max = m || 1;
-    }
-    const gain = (Math.min(2, clip.volume ?? 1) * 0.95) / Math.max(0.25, pk.max);
-    const n = pk.data.length / 2;
-    const map = clip.freeze ? (x) => x * (clip.speed || 1) : sourceMapper(clip);
-    for (let px = 0; px < cw; px++) {
-      const a = ((s0 + px) / pps) * US;
-      const b = ((s0 + px + 1) / pps) * US;
-      const sa = (clip.in + map(a)) / US;
-      const sb = (clip.in + map(b)) / US;
-      let i0 = Math.floor(sa * pk.rate);
-      let i1 = Math.max(i0 + 1, Math.ceil(sb * pk.rate));
-      if (i0 >= n) break;
-      i1 = Math.min(n, i1);
-      let lo = 0;
-      let hi = 0;
-      for (let i = i0; i < i1; i++) {
-        lo = Math.min(lo, pk.data[i * 2]);
-        hi = Math.max(hi, pk.data[i * 2 + 1]);
-      }
-      const y0 = mid - hi * mid * gain;
-      const y1 = mid - lo * mid * gain;
-      g.fillRect(px, y0, 1, Math.max(1, y1 - y0));
-    }
-  }
-
-  const mediaOffs = [media.on('thumb', queueCanvases), media.on('peaks', queueCanvases)];
-  // Ask for peaks of every audible asset once.
-  function warmPeaks() {
-    for (const t of store.project.tracks) {
-      if (t.kind !== 'audio') continue;
-      for (const c of t.clips) {
-        const a = store.project.assets[c.assetId];
-        if (a) media.peaks(a);
-      }
-    }
-  }
+  const canvases = createTimelineCanvases({
+    el,
+    scroller,
+    store,
+    media,
+    getRows: () => rows,
+    getClipEls: () => clipEls,
+    getPps: () => pps,
+    timeToX,
+  });
+  const queueCanvases = canvases.queueCanvases;
+  const warmPeaks = canvases.warmPeaks;
 
   // ---- Pointer interactions ---------------------------------------------
   function contentPoint(e) {
@@ -999,15 +844,7 @@ export function createTimeline(ctx) {
   }
 
   function keyMenu(anchor, id, local) {
-    const clip = T.findClip(store.project, id)?.clip;
-    if (!clip) return;
-    const cur = T.keyEaseAt(clip, local, Math.round(US / store.fps / 2));
-    showMenu(anchor, [
-      ...Object.entries(EASE_LABELS).map(([k, label]) => ({ label, icon: 'easing', radio: true, checked: cur === k, onSelect: () => actions.setKeyEase(k, id, local) })),
-      'separator',
-      { label: 'Go to keyframe', icon: 'keyframe', onSelect: () => store.seek(clip.start + local) },
-      { label: 'Delete keyframe', icon: 'trash', danger: true, onSelect: () => actions.removeKeyframesAt(id, local) },
-    ], { label: 'Keyframe' });
+    openKeyMenu({ store, actions }, anchor, id, local);
   }
 
   function startMarquee(e, p0) {
@@ -1665,69 +1502,7 @@ export function createTimeline(ctx) {
   });
 
   function clipMenu(anchor, id) {
-    const f = T.findClip(store.project, id);
-    if (!f) return;
-    const c = f.clip;
-    const k = (cmd) => ctx.commands.keyFor(cmd);
-    const media = c.type === 'video' || c.type === 'image' || c.type === 'audio';
-    const visual = 'transform' in c;
-    const multi = store.selection.size > 1;
-    const sel = store.selectedIds.map((x) => T.findClip(store.project, x)?.clip).filter(Boolean);
-    const allOff = sel.length > 0 && sel.every((x) => x.disabled);
-    const grouped = sel.some((x) => x.group);
-    const oneGroup = sel.length > 1 && sel.every((x) => x.group && x.group === sel[0].group);
-    const hasAudio = c.type === 'video' && store.project.assets[c.assetId]?.hasAudio && !c.audioDetached;
-    const editItems = [
-      c.type === 'video' ? { label: 'Freeze frame', icon: 'freeze', shortcut: k('freeze'), onSelect: () => actions.freeze() } : null,
-      c.type === 'video' && !c.freeze ? { label: c.reversed ? 'Play forward' : 'Reverse', icon: 'reverse', onSelect: () => actions.reverseClip(id) } : null,
-      visual ? { label: 'Mirror', icon: 'flipH', onSelect: () => actions.mirror() } : null,
-      visual ? { label: 'Rotate 90 degrees', icon: 'rotate', onSelect: () => actions.rotate() } : null,
-      c.type === 'video' || c.type === 'image' ? { label: 'Crop...', icon: 'crop', shortcut: k('crop'), onSelect: () => ctx.openCrop?.(id) } : null,
-      hasAudio ? { label: 'Detach audio', icon: 'detachAudio', shortcut: k('detachAudio'), onSelect: () => actions.detachAudio() } : null,
-      c.type === 'video' && store.project.assets[c.assetId]?.hasAudio ? { label: 'Extract audio', icon: 'fileAudio', onSelect: () => actions.extractAudio(id) } : null,
-      c.type === 'video' && !c.freeze ? { label: 'Split at scene changes', icon: 'scissors', onSelect: () => actions.splitScenes(id) } : null,
-      c.type === 'video' || c.type === 'image' ? { label: c.cutout ? 'Keep background' : 'Remove background', icon: 'cutout', disabled: f.track.locked, onSelect: () => actions.removeBackground(id) } : null,
-      c.type === 'video' || c.type === 'image' ? { label: 'Remove object...', icon: 'eraser', onSelect: () => ctx.inspector?.showVideoSub?.('remove') } : null,
-      c.type === 'video' && !c.freeze ? { label: 'Stabilize...', icon: 'focus', onSelect: () => actions.stabilize(id) } : null,
-      c.type === 'video' && !c.freeze ? { label: 'Remove flicker...', icon: 'brightness', onSelect: () => actions.removeFlicker(id) } : null,
-      visual && !f.track.main ? { label: 'Track motion...', icon: 'crosshair', disabled: f.track.locked, onSelect: () => ctx.openTracking?.(id) } : null,
-      store.selection.size === 2 ? { label: 'Sync the two clips by sound', icon: 'waveform', onSelect: () => actions.syncBySound() } : null,
-    ].filter(Boolean);
-    showMenu(anchor, [
-      { label: 'Copy', icon: 'copy', shortcut: k('copy'), onSelect: () => actions.copy() },
-      { label: 'Cut', icon: 'scissors', shortcut: k('cut'), onSelect: () => actions.cut() },
-      { label: 'Paste', icon: 'paste', shortcut: k('paste'), disabled: !actions.hasClipboard(), onSelect: () => actions.paste() },
-      { label: 'Duplicate', icon: 'copy', shortcut: k('duplicate'), onSelect: () => actions.duplicate() },
-      { label: 'Delete', icon: 'trash', shortcut: k('delete'), danger: true, onSelect: () => actions.deleteSelected() },
-      'separator',
-      { label: 'Copy attributes', icon: 'clipboard', shortcut: k('copyAttributes'), onSelect: () => actions.copyAttributes(id) },
-      { label: 'Paste attributes...', icon: 'paste', shortcut: k('pasteAttributes'), disabled: !actions.hasAttributes(), onSelect: () => actions.pasteAttributes() },
-      { label: 'Save as preset...', icon: 'bookmark', onSelect: () => saveClipPreset(ctx, id) },
-      { label: 'Apply preset', icon: 'bookmark', submenu: () => presetMenu(ctx, c) },
-      'separator',
-      { label: 'Split', icon: 'split', shortcut: k('split'), onSelect: () => actions.split() },
-      editItems.length ? { label: 'Edit', icon: 'wand', submenu: () => editItems } : null,
-      media && c.type !== 'image' ? { label: c.muted ? 'Unmute clip' : 'Mute clip', icon: c.muted ? 'volume' : 'mute', onSelect: () => actions.toggleClipMute(id) } : null,
-      media ? { label: 'Replace clip', icon: 'replace', submenu: () => {
-        const list = Object.values(store.project.assets).filter((a) => a.id !== c.assetId && (c.type === 'audio' ? a.kind !== 'image' : a.kind !== 'audio'));
-        return list.length ? list.map((a) => ({ label: a.name, icon: a.kind === 'image' ? 'image' : a.kind === 'audio' ? 'music' : 'film', onSelect: () => actions.replaceClip(id, a) })) : [{ label: 'Import media first', disabled: true }];
-      } } : null,
-      'separator',
-      { label: 'Create compound clip', icon: 'layers', shortcut: k('compound'), onSelect: () => actions.createCompound() },
-      c.type === 'compound' ? { label: 'Open compound clip', icon: 'layers', onSelect: () => actions.openCompound(id) } : null,
-      c.type === 'compound' ? { label: 'Break apart', icon: 'ungroup', shortcut: k('breakApart'), onSelect: () => actions.breakApartCompound(id) } : null,
-      multi && sel.filter((x) => x.type === 'video').length >= 2 ? { label: 'Create multi-camera clip...', icon: 'multicam', onSelect: () => actions.createMulticam() } : null,
-      c.multicam ? { label: 'Flatten multi-camera clip', icon: 'rows', onSelect: () => actions.flattenMulticam(id) } : null,
-      multi && !oneGroup ? { label: 'Group', icon: 'group', shortcut: k('group'), onSelect: () => actions.group() } : null,
-      grouped ? { label: 'Ungroup', icon: 'ungroup', shortcut: k('ungroup'), onSelect: () => actions.ungroup() } : null,
-      { label: allOff ? 'Enable clip' : 'Disable clip', icon: allOff ? 'power' : 'powerOff', shortcut: k('toggleDisabled'), onSelect: () => actions.toggleDisabled() },
-      { label: 'Label', icon: 'tag', submenu: () => [
-        { label: 'None', radio: true, checked: !c.label, onSelect: () => actions.setLabel(null) },
-        ...CLIP_LABELS.map((l) => ({ label: LABEL_NAMES[l], radio: true, checked: c.label === l, swatch: LABEL_COLORS[l], onSelect: () => actions.setLabel(l) })),
-      ] },
-      { label: 'Mark as in and out', icon: 'range', shortcut: k('markClip'), onSelect: () => actions.rangeFromSelection() },
-      c.transition ? { label: 'Remove transition', icon: 'transition', onSelect: () => actions.applyTransition(null, { clipId: id }) } : null,
-    ].filter(Boolean), { label: T.clipLabel(store.project, c) });
+    openClipMenu(ctx, anchor, id);
   }
 
   tracksEl.addEventListener('dblclick', (e) => {
@@ -2031,7 +1806,7 @@ export function createTimeline(ctx) {
     dispose() {
       kfPanel.dispose();
       offs.forEach((f) => f());
-      mediaOffs.forEach((f) => f());
+      canvases.dispose();
       ro.disconnect();
       stopAutoScroll();
       press?.cancel();
@@ -2039,7 +1814,7 @@ export function createTimeline(ctx) {
     },
   };
   const kfPanel = createKeyframePanel(ctx, api);
-  offs.push(onPrefsChange(() => render(true)));
+  offs.push(onPrefsChange(() => { canvases.invalidateTheme(); render(true); }));
   el.insertBefore(kfPanel.el, emptyHint);
   return api;
 }

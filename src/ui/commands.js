@@ -9,6 +9,7 @@ import { editPoint, findClip } from '../model/timeline.js';
 import { isMulticam } from '../model/multicam.js';
 import { prefs, setPref } from './prefs.js';
 import { KEY_LAYOUTS, DEFAULT_LAYOUT, findLayout, layoutKeys, findConflicts } from './shortcut-layouts.js';
+import { saveClipPreset, managePresets } from './clip-presets.js';
 
 /** Groups shown in the Keyboard shortcuts dialog. */
 export const SHORTCUT_GROUPS = ['Playback', 'Editing', 'Timeline', 'Markers and range', 'Player', 'File', 'Help'];
@@ -86,8 +87,8 @@ export function createCommands(ctx) {
     { id: 'dub', label: 'Dub into another language', group: 'Editing', keys: [], run: () => import('./dub-dialog.js').then((m) => m.openDubDialog(ctx)) },
     { id: 'assistant', label: 'AI assistant', group: 'Editing', keys: ['Mod+K'], run: () => ctx.assistant?.toggle() },
     { id: 'trackMotion', label: 'Track motion', group: 'Editing', keys: [], run: () => ctx.openTracking?.(), enabled: () => Boolean(store.selected && !store.selected.track.locked && 'transform' in store.selected.clip) },
-    { id: 'savePreset', label: 'Save clip as preset', group: 'Editing', keys: [], run: () => import('./clip-presets.js').then((m) => m.saveClipPreset(ctx)), enabled: () => Boolean(store.selected) },
-    { id: 'managePresets', label: 'Manage clip presets', group: 'Editing', keys: [], run: () => import('./clip-presets.js').then((m) => m.managePresets(ctx)) },
+    { id: 'savePreset', label: 'Save clip as preset', group: 'Editing', keys: [], run: () => saveClipPreset(ctx), enabled: () => Boolean(store.selected) },
+    { id: 'managePresets', label: 'Manage clip presets', group: 'Editing', keys: [], run: () => managePresets(ctx) },
     { id: 'removeBackground', label: 'Remove background', group: 'Editing', keys: [], run: () => actions.removeBackground(), enabled: () => [...store.selection].some((id) => {
       const f = findClip(store.project, id);
       return f && !f.track.locked && /^(video|image)$/.test(f.clip.type);

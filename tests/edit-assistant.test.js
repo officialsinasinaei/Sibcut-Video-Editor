@@ -4,8 +4,8 @@ import { createActions } from '../src/ui/actions.js';
 import { createAssistantRunner, styleWords } from '../src/ui/assistant-actions.js';
 import { mainTrack, allClips, findClip } from '../src/model/timeline.js';
 import {
-  TOOLS, toolSpecs, validateCall, resolveClips, askForEdits, parseActionList, toolCallsFrom, summarize,
-  projectBrief, catalogBrief, buildMessages, assistState, normColor, textStyle, stepLabel, HISTORY_LIMIT,
+  TOOLS, validateCall, resolveClips, summarize,
+  projectBrief, catalogBrief, assistState, normColor, textStyle, stepLabel,
 } from '../src/media/edit-assistant.js';
 import { addTimeline } from '../src/model/timelines.js';
 import { createCompound } from '../src/model/compound.js';
@@ -20,25 +20,9 @@ function setup(...mainClips) {
   return { store, ctx, main: () => mainTrack(store.project) };
 }
 
-/** A chat stand-in answering with OpenAI-style tool calls. */
-const toolReply = (...calls) => ({
-  message: { role: 'assistant', content: null, tool_calls: calls.map(([name, args], i) => ({ id: `call_${i}`, type: 'function', function: { name, arguments: JSON.stringify(args) } })) },
-});
-
 const twoClips = () => setup(clip('video', 0, 4), clip('video', 4, 4));
 
 describe('edit assistant tools', () => {
-  it('describes every tool as an OpenAI-style function', () => {
-    const specs = toolSpecs();
-    expect(specs).toHaveLength(TOOLS.length);
-    for (const t of specs) {
-      expect(t.type).toBe('function');
-      expect(t.function.name).toMatch(/^[a-z_]+$/);
-      expect(t.function.parameters.type).toBe('object');
-    }
-    expect(specs.map((t) => t.function.name)).toEqual(expect.arrayContaining(['split', 'remove_time_range', 'set_speed', 'add_text', 'edit_text', 'set_filter', 'add_captions', 'remove_silences', 'set_aspect_ratio']));
-  });
-
   it('resolves clip ids and clip words, leaving out locked and unsuitable clips', () => {
     const { store, main } = twoClips();
     const [a, b] = main().clips;
@@ -94,55 +78,8 @@ describe('edit assistant tools', () => {
   });
 });
 
-describe('reading replies', () => {
-  it('reads OpenAI-style tool calls and tool_use blocks', () => {
-    expect(toolCallsFrom(toolReply(['split', { time: 2 }]))).toEqual([{ name: 'split', args: { time: 2 } }]);
-    const blocks = { message: { content: [{ type: 'text', text: 'Sure.' }, { type: 'tool_use', id: 't1', name: 'set_speed', input: { clips: ['selected'], speed: 2 } }] } };
-    expect(toolCallsFrom(blocks)).toEqual([{ name: 'set_speed', args: { clips: ['selected'], speed: 2 } }]);
-    expect(toolCallsFrom('just words')).toEqual([]);
-  });
-
-  it('parses JSON action lists in several shapes', () => {
-    const fenced = 'Here you go:\n```json\n{"actions":[{"tool":"split","args":{"time":3}}],"reply":"Split it."}\n```';
-    expect(parseActionList(fenced)).toEqual({ calls: [{ name: 'split', args: { time: 3 } }], reply: 'Split it.' });
-    expect(parseActionList('[{"name":"set_speed","arguments":"{\\"clips\\":[\\"all\\"],\\"speed\\":2}"}]').calls).toEqual([{ name: 'set_speed', args: { clips: ['all'], speed: 2 } }]);
-    expect(parseActionList('{"tool":"move_playhead","time":4}').calls).toEqual([{ name: 'move_playhead', args: { time: 4 } }]);
-    expect(parseActionList('{"steps":[{"function":{"name":"add_marker","arguments":{"time":1}}}]}').calls).toEqual([{ name: 'add_marker', args: { time: 1 } }]);
-    expect(parseActionList('{"actions":[],"reply":"Which clip?"}')).toEqual({ calls: [], reply: 'Which clip?' });
-    expect(parseActionList('No JSON at all')).toBe(null);
-  });
-
-  it('asks again for a JSON action list when no tool calls come back', async () => {
-    const { store } = twoClips();
-    const chat = vi.fn()
-      .mockResolvedValueOnce({ message: { content: 'I would split it at 2 seconds.' } })
-      .mockResolvedValueOnce('{"actions":[{"tool":"split","args":{"time":2}}],"reply":"Split at 2s."}');
-    const r = await askForEdits({ request: 'split at 2s', state: assistState(store), chat });
-    expect(r).toEqual({ calls: [{ name: 'split', args: { time: 2 } }], text: 'Split at 2s.', via: 'json' });
-    expect(chat).toHaveBeenCalledTimes(2);
-    expect(chat.mock.calls[0][1].tools.length).toBe(TOOLS.length);
-    expect(chat.mock.calls[1][1]).toBeUndefined();
-    expect(chat.mock.calls[1][0][0].content).toMatch(/reply with only a JSON object/);
-  });
-
-  it('falls back to JSON when tool calling fails, and keeps a plain answer when there is nothing to do', async () => {
-    const { store } = twoClips();
-    const failing = vi.fn().mockRejectedValueOnce(new Error('tools not supported')).mockResolvedValueOnce('[{"tool":"move_playhead","args":{"time":1}}]');
-    expect((await askForEdits({ request: 'go to 1s', state: assistState(store), chat: failing })).calls).toEqual([{ name: 'move_playhead', args: { time: 1 } }]);
-    const chatty = vi.fn().mockResolvedValueOnce({ message: { content: 'Which clip do you mean?' } }).mockResolvedValueOnce('{"actions":[]}');
-    expect(await askForEdits({ request: 'make it pop', state: assistState(store), chat: chatty })).toEqual({ calls: [], text: 'Which clip do you mean?', via: 'none' });
-  });
-
-  it('stops waiting as soon as the request is cancelled', async () => {
-    const { store } = twoClips();
-    const ac = new AbortController();
-    const chat = () => new Promise(() => {});
-    const p = askForEdits({ request: 'x', state: assistState(store), chat, signal: ac.signal });
-    ac.abort();
-    await expect(p).rejects.toMatchObject({ name: 'AbortError' });
-  });
-
-  it('summarizes the project and keeps recent conversation', () => {
+describe('project brief and summary', () => {
+  it('summarizes the project and catalogs for the assistant', () => {
     const { store, ctx, main } = twoClips();
     const t = ctx.actions.addText('plain', { text: 'Hello there', start: s(1) });
     store.select(t.id);
@@ -154,11 +91,6 @@ describe('reading replies', () => {
     expect(brief).toMatch(/text 1\.0s-4\.0s "Hello there"/);
     expect(catalogBrief()).toMatch(/Filters: .*warm/);
     expect(catalogBrief()).toMatch(/Transitions: mix \(Dissolve\)/);
-    const history = Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `m${i}` }));
-    const msgs = buildMessages(assistState(store), history, 'now');
-    expect(msgs[0].role).toBe('system');
-    expect(msgs).toHaveLength(HISTORY_LIMIT + 2);
-    expect(msgs.at(-1)).toEqual({ role: 'user', content: 'now' });
   });
 });
 

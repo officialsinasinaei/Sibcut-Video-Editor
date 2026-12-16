@@ -51,11 +51,15 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
         ort = require('onnxruntime-node');
         const modelPath = resolveModelPath();
         if (!modelPath) throw new Error('PP-MattingV2 model file not found.');
-        const eps = [
-          { name: 'dml', deviceId: 1 },
-          { name: 'dml', deviceId: 0 },
-          'cpu',
-        ];
+        const pref = String(process.env.SIBCUT_ORT_EP || '').toLowerCase();
+        const eps = pref === 'cpu'
+          ? ['cpu']
+          : [
+              { name: 'dml', deviceId: 1 },
+              { name: 'dml', deviceId: 0 },
+              'cpu',
+            ];
+        const cpuThreads = Math.max(2, Math.min(8, os.cpus()?.length || 4));
         for (const ep of eps) {
           try {
             inferenceSession = await ort.InferenceSession.create(modelPath, {
@@ -63,6 +67,8 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
               graphOptimizationLevel: 'all',
               enableCpuMemArena: true,
               enableMemPattern: true,
+              logSeverityLevel: 3,
+              ...(ep === 'cpu' ? { intraOpNumThreads: cpuThreads, interOpNumThreads: 1 } : {}),
             });
             activeProvider = typeof ep === 'string' ? `ort-node-${ep}` : `ort-node-dml-${ep.deviceId}`;
             return inferenceSession;

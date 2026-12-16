@@ -1,7 +1,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const crypto = require('node:crypto');
 const { app, dialog, BrowserWindow } = require('electron');
+const { isNotFound, windowFrom, atomicWriteFile, toBuffer, writeAll } = require('./ipc-utils.cjs');
 
 function getLocalAppData() {
   if (process.env.LOCALAPPDATA) return process.env.LOCALAPPDATA;
@@ -33,27 +35,11 @@ function resolveScopedPath(baseDir, relPath) {
   return resolved;
 }
 
-function isNotFound(err) {
-  return err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
-}
-
-async function atomicWriteFile(filePath, data) {
-  const dir = path.dirname(filePath);
-  await fs.promises.mkdir(dir, { recursive: true });
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    await fs.promises.writeFile(tmpPath, data);
-    await fs.promises.rename(tmpPath, filePath);
-  } catch (err) {
-    await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
-    throw err;
-  }
-}
-
 function createStorageHandlers(deps = {}) {
   const dlg = deps.dialog || dialog;
-  const getWindow = deps.getWindow || ((event) => (event?.sender ? BrowserWindow.fromWebContents(event.sender) : null));
+  const getWindow = deps.getWindow || ((event) => windowFrom(event, BrowserWindow));
   const paths = () => resolveSibcutPaths(deps.paths);
+  const streams = new Map();
 
   const scopeRoot = (scope) => {
     const p = paths();
@@ -64,6 +50,7 @@ function createStorageHandlers(deps = {}) {
 
   return {
     getPaths: () => paths(),
+    resolveScopedFile: (scope, relPath) => resolveScopedPath(scopeRoot(scope), relPath),
 
     async readText(_event, scope, relPath) {
       const target = resolveScopedPath(scopeRoot(scope), relPath);
@@ -99,6 +86,61 @@ function createStorageHandlers(deps = {}) {
           ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
           : Buffer.from(bytes);
       await atomicWriteFile(target, buf);
+    },
+
+    async openStream(_event, scope, relPath) {
+      const target = resolveScopedPath(scopeRoot(scope), relPath);
+      await fs.promises.mkdir(path.dirname(target), { recursive: true });
+      const partPath = `${target}.part-${crypto.randomUUID()}`;
+      const handle = await fs.promises.open(partPath, 'w');
+      const streamId = crypto.randomUUID();
+      streams.set(streamId, { target, partPath, handle });
+      return { streamId };
+    },
+
+    async writeStream(_event, payload = {}) {
+      const { streamId, data, position } = payload || {};
+      const entry = streams.get(streamId);
+      if (!entry) throw new Error(`Storage stream not found: ${streamId}`);
+      let pos = null;
+      if (position !== undefined && position !== null) {
+        pos = Number(position);
+        if (!Number.isSafeInteger(pos) || pos < 0) throw new Error(`Invalid write position: ${position}`);
+      }
+      await writeAll(entry.handle, toBuffer(data), pos);
+    },
+
+    async closeStream(_event, payload = {}) {
+      const { streamId } = payload || {};
+      const entry = streams.get(streamId);
+      if (!entry) return null;
+      streams.delete(streamId);
+      await entry.handle.close();
+      await fs.promises.rename(entry.partPath, entry.target);
+      const st = await fs.promises.stat(entry.target);
+      return { size: st.size };
+    },
+
+    async abortStream(_event, payload = {}) {
+      const { streamId } = payload || {};
+      const entry = streams.get(streamId);
+      if (!entry) return;
+      streams.delete(streamId);
+      await entry.handle.close().catch(() => {});
+      await fs.promises.rm(entry.partPath, { force: true }).catch(() => {});
+    },
+
+    async urlFor(_event, scope, relPath) {
+      const target = resolveScopedPath(scopeRoot(scope), relPath);
+      try {
+        const st = await fs.promises.stat(target);
+        if (!st.isFile()) return null;
+        const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+        return `sibcut-media://storage/${encodeURIComponent(scope || 'library')}/${clean.split('/').map(encodeURIComponent).join('/')}`;
+      } catch (err) {
+        if (isNotFound(err)) return null;
+        throw err;
+      }
     },
 
     async remove(_event, scope, relPath) {
@@ -175,7 +217,7 @@ function createStorageHandlers(deps = {}) {
       if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
         throw new Error('Project file path must be an absolute path.');
       }
-      await atomicWriteFile(filePath, String(content ?? ''));
+      await atomicWriteFile(filePath, String(content ?? ''), 'utf8');
       return { filePath };
     },
 
@@ -200,6 +242,11 @@ function registerStorageIpc(ipcMain, deps = {}) {
   ipcMain.handle('sibcut:storage-write-text', h.writeText);
   ipcMain.handle('sibcut:storage-read-bytes', h.readBytes);
   ipcMain.handle('sibcut:storage-write-bytes', h.writeBytes);
+  ipcMain.handle('sibcut:storage-stream-open', h.openStream);
+  ipcMain.handle('sibcut:storage-stream-write', h.writeStream);
+  ipcMain.handle('sibcut:storage-stream-close', h.closeStream);
+  ipcMain.handle('sibcut:storage-stream-abort', h.abortStream);
+  ipcMain.handle('sibcut:storage-url', h.urlFor);
   ipcMain.handle('sibcut:storage-remove', h.remove);
   ipcMain.handle('sibcut:storage-list', h.list);
   ipcMain.handle('sibcut:project-open-dialog', h.openProjectDialog);

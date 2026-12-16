@@ -25,6 +25,7 @@ import { stackPreview } from '../panels/previews.js';
 import { toast } from '../dialog.js';
 import { defaultLength } from '../preferences-dialog.js';
 import { choiceGrid, slider, propSection, note } from './common.js';
+import { renderStill } from '../../engine/exporter.js';
 import '../../styles/avatar.css';
 
 // These controls are rendered into the source picture. Placement, masks and
@@ -98,7 +99,6 @@ export async function clipPicture(ctx, clip, time) {
   const local = Math.min(Math.max(0, time - clip.start), Math.max(0, clip.duration - 1000));
   const project = { ...p, settings: { ...p.settings, width: sourceW, height: sourceH, background: { type: 'color', color: '#000000', blur: 0 } }, tracks: [makeTrack('video', { main: true, clips: [one] })], markers: [] };
   delete project.range;
-  const { renderStill } = await import('../../engine/exporter.js');
   const bmp = await renderStill(project, ctx.library, local, { pixelSize: { width: w, height: hh } });
   const c = document.createElement('canvas');
   c.width = bmp.width;

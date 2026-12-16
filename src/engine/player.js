@@ -15,6 +15,7 @@ import { TextCache } from './text.js';
 import { FrameSource } from './frame-source.js';
 import { FrameCache } from './frame-cache.js';
 import { TimelineClock } from './timeline-clock.js';
+import { mediaSourceFor } from '../storage/library.js';
 import { evaluate, audibleClips, gainAt, upcomingVideoStarts } from './scene.js';
 import { sourceTimeAt, clipEnd } from '../model/timeline.js';
 import { hasCurve, speedAt } from '../model/speed-curve.js';
@@ -214,18 +215,21 @@ export class Player extends Emitter {
     this._videoJobs = new Map(); // assetId -> { inFlight, latest, active }
     this._producerWake = null;
     this.clock = new TimelineClock();
-    this.timeStart = 0;
-    this.clockStart = 0;
     this.previewTime = null; // hover preview position, or null
     this.renderScale = 1;
     this.raf = 0;
     this.dirty = true;
     const urlFor = (a) => (a.proxyOf ? proxies.url(a.proxyOf) : library.mediaURL(a));
     const blobFor = (a) => (a.proxyOf ? proxies.blob(a.proxyOf).then((b) => b || Promise.reject(new Error('Proxy missing'))) : library.mediaBlob(a));
+    const sourceFor = (a) => (a.proxyOf ? proxies.blob(a.proxyOf).then(async (b) => {
+      if (!b) throw new Error('Proxy missing');
+      const { BlobSource } = await import('mediabunny');
+      return new BlobSource(b);
+    }) : mediaSourceFor(library, a));
     this.pool = new MediaPool({ library, onReady: () => this.invalidate(), urlFor });
     this.audioGraph = new AudioGraph(this.pool, { onReady: () => this.invalidate() });
     this.text = new TextCache({ onFontLoaded: () => this.invalidate() });
-    this.frames = new FrameSource({ library, onFrame: () => this.invalidate(), blobFor });
+    this.frames = new FrameSource({ library, onFrame: () => this.invalidate(), blobFor, sourceFor });
     this.frameCache = new FrameCache();
     try {
       this.compositor = new Compositor(canvas, { resolve: (layer) => this._resolve(layer) });
@@ -235,12 +239,14 @@ export class Player extends Emitter {
     }
     this._syncDynamicBudget();
     this._lastStructSig = projectStructSig(this.store.project);
+    this._hasCutout = usesPersonMatte(this.store.project);
     this.offs = [
       store.on('change', () => {
         const sig = projectStructSig(this.store.project);
         const structural = sig !== this._lastStructSig;
         if (structural) {
           this._lastStructSig = sig;
+          this._hasCutout = usesPersonMatte(this.store.project);
           this._bgGen++;
           this._syncDynamicBudget();
           this.frameCache.reconcile(this.store.project, { proxySuffix: PROXY_ID });
@@ -253,7 +259,7 @@ export class Player extends Emitter {
             this._warmFrameAt(this.time);
             this._warmCutoutAt(this.time);
             this._scheduleBgPreanalyze();
-          } else if (usesPersonMatte(this.store.project)) {
+          } else if (this._hasCutout) {
             this._warmCutoutAt(this.time);
           }
         }
@@ -307,6 +313,24 @@ export class Player extends Emitter {
         this._scheduleBgPreanalyze();
       }
     });
+  }
+
+  get timeStart() {
+    return this.clock ? this.clock.timeStart : (this._fallbackTimeStart ?? 0);
+  }
+
+  set timeStart(v) {
+    if (this.clock) this.clock.setAnchorTime(v);
+    else this._fallbackTimeStart = v;
+  }
+
+  get clockStart() {
+    return this.clock ? this.clock.clockStart : (this._fallbackClockStart ?? 0);
+  }
+
+  set clockStart(v) {
+    if (this.clock) this.clock.setAnchorClock(v);
+    else this._fallbackClockStart = v;
   }
 
   _useUnifiedVideoDecoder() {
@@ -499,9 +523,7 @@ export class Player extends Emitter {
     if (this.disposed || this._epoch !== epoch || this.state === 'playing') return;
     this.state = 'playing';
     const now = performance.now();
-    this.timeStart = this.store.time;
-    this.clockStart = now;
-    this.clock.start(this.timeStart, now, this.pool.audioCtx);
+    this.clock.start(this.store.time, now, this.pool.audioCtx);
     this._startWait = null;
     this.renderFrame(this.store.time);
     if (!this.raf && this.state === 'playing') this.raf = requestAnimationFrame(this._tick);
@@ -530,15 +552,13 @@ export class Player extends Emitter {
     this.audioGraph.prepare();
 
     const startTime = this.store.time;
-    const hasCutout = Boolean(this.compositor && usesPersonMatte(this.store.project));
+    const hasCutout = Boolean(this.compositor && this._hasCutout);
     const unified = Boolean(this.compositor && this._useUnifiedVideoDecoder());
     const hasVideoAtStart = collectVideoLayers(evaluate(this.store.project, startTime)).length > 0;
 
     if (!unified && !hasCutout) {
       this.state = 'playing';
       const now = performance.now();
-      this.clockStart = now;
-      this.timeStart = startTime;
       this.clock.start(startTime, now, this.pool.audioCtx);
       this._holdClock();
       this.emit('play', { playing: true });
@@ -561,8 +581,6 @@ export class Player extends Emitter {
       return;
     }
     const now = performance.now();
-    this.clockStart = now;
-    this.timeStart = startTime;
     this.clock.start(startTime, now, this.pool.audioCtx);
     if (!unified) this._holdClock();
     else this._startWait = null;
@@ -642,12 +660,10 @@ export class Player extends Emitter {
   _restartClock(t) {
     this._epoch++;
     const now = performance.now();
-    this.timeStart = t;
-    this.clockStart = now;
     this.clock.start(t, now, this.pool.audioCtx);
     if (!this._useUnifiedVideoDecoder()) this._holdClock();
     this._wakeProducer();
-    if (this.playing && (this._useUnifiedVideoDecoder() || (this.compositor && usesPersonMatte(this.store.project)))) {
+    if (this.playing && (this._useUnifiedVideoDecoder() || (this.compositor && this._hasCutout))) {
       this._startVideoProducer(this._epoch);
     }
     this.invalidate();
@@ -663,7 +679,6 @@ export class Player extends Emitter {
       const end = this._stopAt();
       const fps = Math.max(1, this.store.fps || 30);
       const unified = this._useUnifiedVideoDecoder();
-      this.clock.syncExternalAnchors(this.timeStart, this.clockStart);
       const held = (!unified && this._startWait) ? this._heldTime(now) : null;
       const tRaw = held ?? this.clock.currentUs(now, this.pool.audioCtx);
       const t = (unified && tRaw < end)
@@ -681,8 +696,6 @@ export class Player extends Emitter {
       let audioTime = Math.min(end, Math.max(0, tRaw));
       if (tRaw >= end && shouldLoop) {
         const startAt = this._startAt();
-        this.timeStart = startAt;
-        this.clockStart = now;
         this.clock.start(startAt, now, this.pool.audioCtx);
         if (!unified) this._holdClock();
         this._clockSeek(startAt);
@@ -873,7 +886,9 @@ export class Player extends Emitter {
       const w = this._startWait;
       if (w && !w.ref && this.state === 'playing' && !entry.el.paused && !layer.held && !layer.clip.freeze && layer.playbackRate == null && !hasCurve(layer.clip)) w.ref = { entry, sec, t, speed: Math.min(16, Math.max(0.0625, layer.clip.speed || 1)) };
     };
-    for (const l of layers) want(l);
+    if (!this._useUnifiedVideoDecoder()) {
+      for (const l of layers) want(l);
+    }
     // Sound: audio clips (and video clips whose picture is hidden) still play.
     const heard = new Set();
     for (const { clip, track } of audibleClips(project)) {
@@ -898,7 +913,7 @@ export class Player extends Emitter {
     // past their cut in a transition (the export cuts their sound there too).
     for (const [id, entry] of map) if (entry.gain && !heard.has(id)) entry.gain.gain.value = 0;
     // Warm up clips about to start so the first frame is ready.
-    if (this.state === 'playing') {
+    if (!this._useUnifiedVideoDecoder() && this.state === 'playing') {
       for (const { clip: c, prev, from, sourceTime } of upcomingVideoStarts(project, t, 1.5 * US)) {
         if (from <= t || map.has(c.id) || !project.assets[c.assetId]) continue;
         if (prev && map.has(prev.id) && continuesInto(prev, c)) continue;
@@ -1072,7 +1087,7 @@ export class Player extends Emitter {
 
   /** Eagerly decode & infer cutout frame(s) at timeline time `t` so cold open / paused edits never flash black. */
   _warmCutoutAt(t) {
-    if (this.disposed || !this.compositor || !usesPersonMatte(this.store.project)) return;
+    if (this.disposed || !this.compositor || !this._hasCutout) return;
     const mc = (this.compositor._matteCache ||= new MatteCache());
     const unified = this._useUnifiedVideoDecoder();
     const fps = Math.max(1, this.store.fps || 30);
@@ -1315,7 +1330,7 @@ export class Player extends Emitter {
           const end = this._stopAt();
           const shouldLoop = (this._loopOverride ?? this.loop) && end - this._startAt() > 50_000;
           const baseT = this.state === 'buffering' ? this.store.time : Math.max(this.store.time, this.time);
-          const mc = usesPersonMatte(this.store.project) ? (this.compositor._matteCache ||= new MatteCache()) : null;
+          const mc = this._hasCutout ? (this.compositor._matteCache ||= new MatteCache()) : null;
 
           let picked = null;
           const mcHeadroom = !mc || mc.totalBytes < mc.maxBytes * 0.92 || this.state === 'buffering';

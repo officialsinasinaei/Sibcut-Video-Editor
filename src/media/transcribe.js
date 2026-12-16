@@ -6,7 +6,8 @@
  * Cue times in this module are seconds; buildCaptionClips converts them to
  * the project's integer microseconds.
  */
-import { Input, BlobSource, ALL_FORMATS, AudioBufferSink } from 'mediabunny';
+import { Input, ALL_FORMATS, AudioBufferSink } from 'mediabunny';
+import { mediaSourceFor } from '../storage/library.js';
 import { US } from '../lib/time.js';
 import { abortable } from '../lib/abort.js';
 import { makeClip, DEFAULT_TEXT_STYLE } from '../model/project.js';
@@ -431,8 +432,8 @@ export async function mixdown(project, library, { scope = 'all', sampleRate = ST
   for (const { clip } of items) {
     if (signal?.aborted) throw abortError();
     const asset = project.assets[clip.assetId];
-    const blob = await abortable(() => library.mediaBlob(asset), signal);
-    const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+    const source = await abortable(() => mediaSourceFor(library, asset), signal);
+    const input = new Input({ source, formats: ALL_FORMATS });
     let frames;
     try {
       const track = await abortable(() => input.getPrimaryAudioTrack(), signal);

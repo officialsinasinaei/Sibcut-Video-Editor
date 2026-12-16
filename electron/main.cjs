@@ -16,7 +16,9 @@ const {
   getMimeTypeForPath,
 } = require('./launch-args.cjs');
 
+const { Readable } = require('node:stream');
 const APP_SCHEME = 'sibcut';
+const MEDIA_SCHEME = 'sibcut-media';
 const APP_HOST = 'app';
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
@@ -25,6 +27,16 @@ const DEV_URL = process.env.ELECTRON_RENDERER_URL || '';
 protocol.registerSchemesAsPrivileged([
   {
     scheme: APP_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+  {
+    scheme: MEDIA_SCHEME,
     privileges: {
       standard: true,
       secure: true,
@@ -78,7 +90,91 @@ let mainWindow = null;
 let ffmpegExportManager = null;
 let exportStreamManager = null;
 let rvmController = null;
+let storageHandlers = null;
+let mediaHandlers = null;
 const launchCoordinator = createLaunchCoordinator();
+
+function streamLocalFileResponse(filePath, request) {
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch {
+    return new Response('Not Found', { status: 404 });
+  }
+  if (!st.isFile()) return new Response('Not Found', { status: 404 });
+  const total = st.size;
+  const mime = getMimeTypeForPath(filePath);
+  const rangeHeader = request.headers.get('range');
+  if (rangeHeader) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+    if (!m) {
+      return new Response('Range Not Satisfiable', {
+        status: 416,
+        headers: { 'Content-Range': `bytes */${total}` },
+      });
+    }
+    let start = m[1] ? Number(m[1]) : 0;
+    let end = m[2] ? Number(m[2]) : total - 1;
+    if (!m[1] && m[2]) {
+      start = Math.max(0, total - Number(m[2]));
+      end = total - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+      return new Response('Range Not Satisfiable', {
+        status: 416,
+        headers: { 'Content-Range': `bytes */${total}` },
+      });
+    }
+    end = Math.min(end, total - 1);
+    const stream = Readable.toWeb(fs.createReadStream(filePath, { start, end }));
+    return new Response(stream, {
+      status: 206,
+      headers: {
+        'Content-Type': mime,
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        'Content-Length': String(end - start + 1),
+      },
+    });
+  }
+  const stream = Readable.toWeb(fs.createReadStream(filePath));
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': mime,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(total),
+    },
+  });
+}
+
+function registerMediaProtocol() {
+  protocol.handle(MEDIA_SCHEME, (request) => {
+    const url = new URL(request.url);
+    if (url.hostname === 'local') {
+      const filePath = url.searchParams.get('p');
+      if (!filePath || !mediaHandlers?.isPathAllowed?.(filePath)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      return streamLocalFileResponse(path.resolve(filePath), request);
+    }
+    if (url.hostname === 'storage') {
+      const parts = decodeURIComponent(url.pathname || '').replace(/^\/+/, '').split('/');
+      const scope = parts.shift() || 'library';
+      const relPath = parts.join('/');
+      if (!relPath || !storageHandlers?.resolveScopedFile) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      try {
+        const resolved = storageHandlers.resolveScopedFile(scope, relPath);
+        return streamLocalFileResponse(resolved, request);
+      } catch {
+        return new Response('Forbidden', { status: 403 });
+      }
+    }
+    return new Response('Not Found', { status: 404 });
+  });
+}
 
 function createMainWindow() {
   const win = new BrowserWindow({
@@ -267,8 +363,8 @@ function registerIpcHandlers() {
     return { ok: false, filePath };
   });
 
-  registerStorageIpc(ipcMain);
-  registerMediaIpc(ipcMain);
+  storageHandlers = registerStorageIpc(ipcMain);
+  mediaHandlers = registerMediaIpc(ipcMain);
   ffmpegExportManager = registerFfmpegExportIpc({ ipcMain, app, dialog, BrowserWindow });
   exportStreamManager = registerExportStreamIpc({ ipcMain, BrowserWindow });
   registerUpdaterIpc({ ipcMain, app, dialog, getMainWindow: () => mainWindow });
@@ -355,6 +451,7 @@ if (!gotLock) {
     app.setName('Sibcut');
     configurePermissions();
     if (!DEV_URL) registerAppProtocol();
+    registerMediaProtocol();
     registerIpcHandlers();
     createMainWindow();
 

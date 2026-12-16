@@ -15,17 +15,19 @@ import {
   AUDIO_FORMATS,
   CONTAINERS,
   DEFAULT_SETTINGS,
-  FrameRenderer,
   PEOPLE_TOOLS_FAILED,
   frameCount,
   frameTime,
   outputSize,
-  preloadFonts,
   safeFileName,
-  thumbnail,
   videoBitrate,
+} from './export-spec.js';
+import {
+  FrameRenderer,
+  preloadFonts,
+  thumbnail,
   yieldToEventLoop,
-} from './exporter.js';
+} from './frame-renderer.js';
 
 const abortError = () => new DOMException('Export canceled', 'AbortError');
 const checkAbort = (signal) => {

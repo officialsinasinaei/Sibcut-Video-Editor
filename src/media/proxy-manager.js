@@ -26,21 +26,74 @@ export const PROXY_ROOT = 'video-studio-cache';
 const MAX_REMEMBERED = 300;
 
 /** Encoder in a worker: generate({ blob, plan, base, tolerance, signal, onProgress }) -> { name, size, blob? }. */
-export function workerGenerator({ root = PROXY_ROOT, dir = PROXY_DIR } = {}) {
+export function workerGenerator({ root = PROXY_ROOT, dir = PROXY_DIR, streamStorage = null } = {}) {
   let worker = null;
   let seq = 0;
-  const pending = new Map(); // id -> { resolve, reject, onProgress }
+  const pending = new Map(); // id -> { resolve, reject, onProgress, streamId, streamQueue }
   const failAll = (msg) => {
-    for (const p of pending.values()) p.reject(new Error(msg));
+    for (const p of pending.values()) {
+      if (p.streamId && streamStorage?.abortStream) void streamStorage.abortStream({ streamId: p.streamId }).catch(() => {});
+      p.reject(new Error(msg));
+    }
     pending.clear();
+  };
+  const replyRpc = (rpcId, ok, value, err) => {
+    worker?.postMessage({ op: 'rpc-reply', rpcId, ok, value, error: err?.message || (err ? String(err) : undefined) });
   };
   const get = () => {
     if (worker) return worker;
     worker = new Worker(new URL('../workers/proxy-worker.js', import.meta.url), { type: 'module' });
-    worker.onmessage = (e) => {
-      const { id, ok, result, error, code, partial } = e.data;
+    worker.onmessage = async (e) => {
+      const { id, ok, result, error, code, partial, rpcId, op, name, data, position } = e.data;
       const p = pending.get(id);
       if (!p) return;
+      if (op === 'stream-open') {
+        try {
+          const opened = await streamStorage.openStream('cache', `${dir}/${name}`);
+          p.streamId = opened.streamId;
+          p.streamQueue = Promise.resolve();
+          replyRpc(rpcId, true, opened.streamId);
+        } catch (err) {
+          replyRpc(rpcId, false, null, err);
+        }
+        return;
+      }
+      if (op === 'stream-write') {
+        p.streamQueue = (p.streamQueue || Promise.resolve()).then(() =>
+          streamStorage.writeStream({ streamId: p.streamId, data, position }),
+        );
+        try {
+          await p.streamQueue;
+          replyRpc(rpcId, true);
+        } catch (err) {
+          replyRpc(rpcId, false, null, err);
+        }
+        return;
+      }
+      if (op === 'stream-close') {
+        try {
+          await (p.streamQueue || Promise.resolve());
+          const stat = await streamStorage.closeStream({ streamId: p.streamId });
+          p.streamId = null;
+          replyRpc(rpcId, true, stat);
+        } catch (err) {
+          replyRpc(rpcId, false, null, err);
+        }
+        return;
+      }
+      if (op === 'stream-abort') {
+        try {
+          await (p.streamQueue || Promise.resolve()).catch(() => {});
+          if (p.streamId) {
+            await streamStorage.abortStream({ streamId: p.streamId });
+            p.streamId = null;
+          }
+          replyRpc(rpcId, true);
+        } catch (err) {
+          replyRpc(rpcId, false, null, err);
+        }
+        return;
+      }
       if (partial) {
         p.onProgress?.(partial.progress);
         return;
@@ -56,11 +109,12 @@ export function workerGenerator({ root = PROXY_ROOT, dir = PROXY_DIR } = {}) {
     };
     return worker;
   };
+  const useDesktopStream = Boolean(streamStorage?.openStream);
   const generate = ({ blob, plan, base, tolerance, signal, onProgress }) =>
     new Promise((resolve, reject) => {
       const id = ++seq;
-      pending.set(id, { resolve, reject, onProgress });
-      get().postMessage({ id, op: 'proxy', blob, plan, root, dir, base, tolerance });
+      pending.set(id, { resolve, reject, onProgress, streamId: null, streamQueue: null });
+      get().postMessage({ id, op: 'proxy', blob, plan, root, dir, base, tolerance, desktopStream: useDesktopStream });
       signal?.addEventListener('abort', () => worker?.postMessage({ op: 'cancel', target: id }), { once: true });
     });
   generate.dispose = () => {
@@ -95,9 +149,11 @@ export class ProxyManager extends Emitter {
   constructor({ library, cache, generate, memory } = {}) {
     super();
     this.library = library;
+    const desktopBridge = getDesktopBridge();
     const useDesktopCache = !cache && desktopStorageAvailable();
-    this.cache = cache || (useDesktopCache ? desktopBackend(getDesktopBridge(), 'cache') : opfsAvailable() ? opfsBackend(PROXY_ROOT) : memoryBackend());
-    this.generate = generate || (typeof Worker === 'function' ? workerGenerator({ root: useDesktopCache ? null : PROXY_ROOT }) : mainThreadGenerator());
+    this.cache = cache || (useDesktopCache ? desktopBackend(desktopBridge, 'cache') : opfsAvailable() ? opfsBackend(PROXY_ROOT) : memoryBackend());
+    const streamStorage = useDesktopCache && desktopBridge?.storage?.openStream ? desktopBridge.storage : null;
+    this.generate = generate || (typeof Worker === 'function' ? workerGenerator({ root: useDesktopCache ? null : PROXY_ROOT, streamStorage }) : mainThreadGenerator());
     this.memory = memory || inMemory();
     this.entries = new Map(); // hash -> { state, progress, name, size, error, manual, ctrl }
     this.assets = new Map(); // hash -> asset, the latest seen
@@ -282,15 +338,28 @@ export class ProxyManager extends Emitter {
     return this.cache.readBlob(`${PROXY_DIR}/${e.name}`);
   }
 
-  /** Object URL of an asset's proxy, created once. */
+  /** Object URL (or streaming sibcut-media:// URL on desktop) of an asset's proxy, created once. */
   url(asset) {
     const hash = asset.hash;
     let u = this.urls.get(hash);
     if (!u) {
-      u = this.blob(asset).then((b) => {
-        if (!b) throw new Error('Proxy missing');
-        return URL.createObjectURL(b);
-      });
+      const e = this.entries.get(hash);
+      const urlFor = this.cache?.isDesktop ? getDesktopBridge()?.storage?.urlFor : null;
+      if (e?.state === 'ready' && urlFor) {
+        u = urlFor('cache', `${PROXY_DIR}/${e.name}`).then((streamUrl) => {
+          if (streamUrl) return streamUrl;
+          const b = this.blob(asset);
+          return b.then((blob) => {
+            if (!blob) throw new Error('Proxy missing');
+            return URL.createObjectURL(blob);
+          });
+        });
+      } else {
+        u = this.blob(asset).then((b) => {
+          if (!b) throw new Error('Proxy missing');
+          return URL.createObjectURL(b);
+        });
+      }
       u.catch(() => this.urls.delete(hash));
       this.urls.set(hash, u);
     }
@@ -300,7 +369,9 @@ export class ProxyManager extends Emitter {
   _dropUrl(hash) {
     const u = this.urls.get(hash);
     this.urls.delete(hash);
-    u?.then((url) => URL.revokeObjectURL(url)).catch(() => {});
+    u?.then((url) => {
+      if (typeof url === 'string' && url.startsWith('blob:')) URL.revokeObjectURL(url);
+    }).catch(() => {});
   }
 
   /** Delete an asset's proxy (or stop making it); auto will not make it again on this device. */

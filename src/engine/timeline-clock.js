@@ -35,7 +35,19 @@ export class TimelineClock {
     this._manualOverride = false;
   }
 
-  /** Detect direct anchor overrides from tests manipulating player.timeStart / clockStart. */
+  setAnchorTime(timeStart) {
+    this.timeStart = timeStart;
+    this.audioStartSec = null;
+    this._manualOverride = true;
+  }
+
+  setAnchorClock(clockStart) {
+    this.clockStart = clockStart;
+    this.audioStartSec = null;
+    this._manualOverride = true;
+  }
+
+  /** Detect direct anchor overrides from external callers. */
   syncExternalAnchors(timeStart, clockStart) {
     if (timeStart !== this._anchorTimeStart || clockStart !== this._anchorClockStart) {
       this.timeStart = timeStart;

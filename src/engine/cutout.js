@@ -19,6 +19,7 @@
  */
 import { FRAME_SLACK } from '../lib/time.js';
 import { computeMatteDims, createMatteSession, segmentFrame, ready, segmenterState, onSegmenterChange, hostMemoryInfo } from '../media/segmenter.js';
+import { resolveHostMemoryMB, pickPlayheadEvictKey } from './playhead-cache.js';
 import { matteWindow, stabilizeBytes, strokeOverride, quantizeMatte, CUTOUT_DEFAULT } from '../model/cutout.js';
 import { retouchAmounts } from '../model/retouch.js';
 import { clipUsesBodyEffect } from '../model/body-effects.js';
@@ -39,10 +40,7 @@ const DEFAULT_FRAME_WINDOW_BYTES = 64 * 1024 * 1024;
  * keep an active playhead window warm.
  */
 export function computeDynamicBudget({ width = 1920, height = 1080, totalMemMB = 0, freeMemMB = 0 } = {}) {
-  const mem = hostMemoryInfo();
-  const devMemMB = typeof navigator !== 'undefined' && navigator.deviceMemory ? navigator.deviceMemory * 1024 : 0;
-  const tot = totalMemMB || mem.totalMemMB || devMemMB || 16384;
-  const free = freeMemMB || mem.freeMemMB || Math.round(tot * 0.45);
+  const { total: tot, free } = resolveHostMemoryMB({ totalMemMB, freeMemMB }, hostMemoryInfo);
   let maxMB = 256;
   if (tot >= 28000 && free >= 8000) maxMB = 384;
   else if (tot >= 14000 && free >= 3500) maxMB = 320;
@@ -283,32 +281,12 @@ export class MatteCache {
   }
 
   _pickEvictAlphaKey(keepKey = null) {
-    if (this.alphas.size <= 1) return null;
-    if (!this.playheadAssetId || this.playheadFrameIdx < 0) {
-      for (const k of this.alphas.keys()) {
-        if (k !== keepKey) return k;
-      }
-      return null;
-    }
-    let bestKey = null;
-    let bestScore = -Infinity;
-    const total = this.alphas.size;
-    let idx = 0;
-    for (const [k, al] of this.alphas) {
-      const ageBonus = (total - idx) / Math.max(1, total);
-      idx++;
-      if (k === keepKey) continue;
-      const sameAsset = al.assetId === this.playheadAssetId;
-      const dist = sameAsset ? Math.abs(al.frameIdx - this.playheadFrameIdx) : 2000;
-      const score = (sameAsset && dist <= this.protectedRadius)
-        ? (dist - 1e6 + ageBonus)
-        : (dist + ageBonus * 10);
-      if (score > bestScore) {
-        bestScore = score;
-        bestKey = k;
-      }
-    }
-    return bestKey;
+    return pickPlayheadEvictKey(this.alphas, {
+      keepKey,
+      playheadId: this.playheadAssetId,
+      playheadFrameIdx: this.playheadFrameIdx,
+      protectedRadius: this.protectedRadius,
+    });
   }
 
   _enforceBudget(keepKey = null) {

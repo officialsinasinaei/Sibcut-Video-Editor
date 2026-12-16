@@ -23,6 +23,7 @@ import { projectDuration } from '../model/timeline.js';
 import { parseCube, lutName } from '../model/cube.js';
 import { opfsBackend, opfsAvailable } from './backends.js';
 import { getDesktopBridge } from '../desktop/bridge.js';
+import { mediaMime, guessKind } from '../media/media-types.js';
 
 function resolveDesktopPath(file) {
   if (!file) return '';
@@ -493,6 +494,8 @@ export class Library extends Emitter {
 
   /**
    * Import a media file by its Windows path on desktop with zero duplicate copying.
+   * Uses ranged IPC reads + streaming SHA-256 fingerprint when available so
+   * multi-GB videos are never copied into renderer RAM on import.
    */
   async importPath(filePath, opts = {}) {
     if (!filePath || typeof filePath !== 'string') throw new Error('Media file path is required.');
@@ -500,10 +503,57 @@ export class Library extends Emitter {
     if (!bridge?.media?.readFile) throw new Error('Desktop media bridge is unavailable.');
     const info = await bridge.media.statPaths?.([filePath]).then((list) => list?.[0]).catch(() => null);
     if (info && !info.exists) throw new Error(`Media file not found: ${filePath}`);
+    const name = info?.name || filePath.split(/[\\/]/).pop() || 'Media';
+    const kind = guessKind({ name });
+    const isSvg = /\.svg$/i.test(name);
+    if (bridge.media.fingerprintPath && info?.size > 0 && kind && kind !== 'image' && !isSvg) {
+      const [{ CustomSource }, { probeSource, extOf }] = await Promise.all([
+        import('mediabunny'),
+        import('../media/probe.js'),
+      ]);
+      const source = new CustomSource({
+        getSize: () => info.size,
+        read: async (start, end) => (await bridge.media.readFile(filePath, { start, end })) || new Uint8Array(0),
+        prefetchProfile: 'fileSystem',
+        maxCacheSize: 4 * 1024 * 1024,
+      });
+      const mime = mediaMime({ name });
+      let probed = null;
+      try {
+        probed = await probeSource(source, { name, size: info.size, kind });
+      } catch {
+        // Fallback for containers Mediabunny cannot demux without element probing.
+        probed = null;
+      }
+      if (probed) {
+        const hash = await bridge.media.fingerprintPath(filePath);
+        if (!hash) throw new Error(`Media file not found: ${filePath}`);
+        const asset = normalizeAsset({
+          id: uid('a'),
+          kind: probed.kind,
+          pictureSize: opts.pictureSize,
+          name,
+          hash,
+          ext: extOf(name, mime),
+          mime,
+          size: info.size,
+          duration: probed.duration,
+          width: probed.width,
+          height: probed.height,
+          fps: probed.fps,
+          hasAudio: probed.hasAudio,
+          hasVideo: probed.hasVideo,
+          added: Date.now(),
+          origin: opts.origin || 'import',
+          sourcePath: filePath,
+        });
+        if (probed.soundUnsupported) opts.onNote?.(`${name}: its sound can't be played in this browser, so it was added without sound.`);
+        this.emit('media-available', { hash });
+        return asset;
+      }
+    }
     const bytes = await bridge.media.readFile(filePath);
     if (!bytes) throw new Error(`Media file not found: ${filePath}`);
-    const name = info?.name || filePath.split(/[\\/]/).pop() || 'Media';
-    const { mediaMime } = await import('../media/media-types.js');
     const file = new File([bytes], name, {
       type: mediaMime({ name }),
       lastModified: info?.lastModified || Date.now(),
@@ -688,11 +738,55 @@ export class Library extends Emitter {
     return blob;
   }
 
-  /** Object URL for an asset, created once and reused. */
+  /**
+   * Mediabunny Source for an asset: streams byte ranges via `sibcutDesktop.media.readFile`
+   * when backed by a desktop `sourcePath` (zero full-file RAM buffer), otherwise wraps
+   * `mediaBlob(asset)` in a `BlobSource`.
+   */
+  async mediaSource(asset, { maxCacheSize = 8 * 1024 * 1024 } = {}) {
+    const [{ CustomSource, BlobSource }] = await Promise.all([import('mediabunny')]);
+    const bridge = getDesktopBridge();
+    if (asset?.sourcePath && !this.blobs.has(asset.hash) && bridge?.media?.readFile) {
+      let size = Number(asset.size) || 0;
+      if (!size && bridge.media.statPaths) {
+        const st = await bridge.media.statPaths([asset.sourcePath]).then((l) => l?.[0]).catch(() => null);
+        if (!st?.exists) throw new Error(`Media file missing: ${asset.name}`);
+        size = st.size || 0;
+      }
+      if (size > 0) {
+        const filePath = asset.sourcePath;
+        return new CustomSource({
+          getSize: () => size,
+          read: async (start, end) => {
+            const chunk = await bridge.media.readFile(filePath, { start, end });
+            if (!chunk) throw new Error(`Media file missing: ${asset.name}`);
+            return chunk;
+          },
+          prefetchProfile: 'fileSystem',
+          maxCacheSize,
+        });
+      }
+    }
+    const blob = await this.mediaBlob(asset);
+    return new BlobSource(blob);
+  }
+
+  /** Object URL (or streaming sibcut-media:// URL on desktop) for an asset, created once and reused. */
   async mediaURL(asset) {
     const generation = this.mediaGeneration;
     const have = this.urls.get(asset.hash);
     if (have) return have;
+    const bridge = getDesktopBridge();
+    if (asset?.sourcePath && bridge?.media?.urlForPath && !this.blobs.has(asset.hash)) {
+      const streamed = await bridge.media.urlForPath(asset.sourcePath).catch(() => null);
+      if (generation !== this.mediaGeneration) throw new DOMException('Media request canceled', 'AbortError');
+      if (streamed) {
+        const shared = this.urls.get(asset.hash);
+        if (shared) return shared;
+        this.urls.set(asset.hash, streamed);
+        return streamed;
+      }
+    }
     const blob = await this.mediaBlob(asset);
     if (generation !== this.mediaGeneration) throw new DOMException('Media request canceled', 'AbortError');
     // Another caller may have created the URL while this one waited for the shared read.
@@ -783,11 +877,23 @@ export class Library extends Emitter {
   /** Release cached blobs and URLs (when leaving the editor). */
   releaseMedia() {
     this.mediaGeneration++;
-    for (const url of this.urls.values()) URL.revokeObjectURL(url);
+    for (const url of this.urls.values()) {
+      if (typeof url === 'string' && url.startsWith('blob:')) URL.revokeObjectURL(url);
+    }
     this.urls.clear();
     // Keep blobs for files not stored yet: they are the only copy.
     for (const key of [...this.blobs.keys()]) if (!this.uploads.has(key) && !this.failed.has(key)) this.blobs.delete(key);
   }
+}
+
+/**
+ * Resolve a Mediabunny Source for an asset, streaming ranges via `library.mediaSource`
+ * when available and falling back to `BlobSource(library.mediaBlob)` for mocks/tests.
+ */
+export async function mediaSourceFor(library, asset) {
+  if (typeof library?.mediaSource === 'function') return library.mediaSource(asset);
+  const { BlobSource } = await import('mediabunny');
+  return new BlobSource(await library.mediaBlob(asset));
 }
 
 /** Autosave: debounced writes after edits, with retry and status events. */

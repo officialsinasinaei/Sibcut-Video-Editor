@@ -27,6 +27,7 @@ import { generateVideo, videoAspectFor, fitSeconds, videoModel, modelForFrames, 
 import { generateImage, aspectForSize, imageFileName, IMAGE_STYLES, IMAGE_ASPECTS } from '../media/imagegen.js';
 import { editPicture, fitSize } from '../media/restyle.js';
 import { synthesize, speechFile, TTS_VOICES } from '../media/tts.js';
+import { renderStill } from '../engine/exporter.js';
 import { createAssistantRunner } from './assistant-actions.js';
 import { clipPicture, replacePicture } from './inspector/stylize.js';
 import { defaultLength } from './preferences-dialog.js';
@@ -51,7 +52,6 @@ const elapsed = (ms) => {
 export async function framePicture(ctx, t) {
   const p = ctx.store.project;
   const size = fitSize(p.settings.width, p.settings.height);
-  const { renderStill } = await import('../engine/exporter.js');
   const bmp = await renderStill(p, ctx.library, Math.max(0, Math.min(t, ctx.store.duration - 1)), { maxWidth: size.w });
   const c = document.createElement('canvas');
   c.width = bmp.width;

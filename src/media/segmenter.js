@@ -1,10 +1,8 @@
 /**
- * Studio-grade video matting powered by Robust Video Matting (RVM, MobileNetV3,
- * Apache-2.0). Runs on native `onnxruntime-node` in the Electron Desktop Shell
- * with an `onnxruntime-web` WASM fallback for browser mode.
- * Carries 4 recurrent temporal hidden states (r1..r4) per clip and outputs a
- * continuous high-resolution alpha matte (up to 1080p) with adaptive
- * downsample_ratio.
+ * On-device foreground person matting powered by PP-MattingV2 (512x512,
+ * Apache-2.0). Runs on native `onnxruntime-node` (DirectML GPU with CPU SIMD
+ * fallback) in the Electron Desktop Shell, and `onnxruntime-web` WASM in plain
+ * browser mode.
  */
 import wasmUrl from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
 import modelUrl from './models/ppmattingv2-human.onnx?url';
@@ -20,11 +18,6 @@ let runQueue = Promise.resolve();
 let nextSessionId = 1;
 
 const desktopCutout = () => (typeof window !== 'undefined' ? window.sibcutDesktop?.cutout || null : null);
-
-function disposeTensors(list) {
-  if (!list) return;
-  for (const tensor of list) tensor?.dispose?.();
-}
 
 async function getOrt() {
   if (!ortModule) {

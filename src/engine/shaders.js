@@ -933,7 +933,7 @@ export function effectShader(id) {
 
 const fxFull = (body) => FX_HEAD + FX_LIB + body;
 
-const KAWASE_DOWN_FS = fxFull(`
+export const KAWASE_DOWN_FS = fxFull(`
 void main() {
   vec2 d = u_texel * (u_strength * 2.2);
   vec4 acc = src(v_uv) * 4.0;
@@ -944,7 +944,7 @@ void main() {
   outColor = acc * 0.125;
 }`);
 
-const KAWASE_UP_FS = fxFull(`
+export const KAWASE_UP_FS = fxFull(`
 void main() {
   vec2 d = u_texel * (u_strength * 2.2);
   vec4 acc = src(v_uv + vec2(-d.x * 2.0, 0.0));

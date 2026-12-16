@@ -7,6 +7,7 @@
  */
 import { Input, BlobSource, ALL_FORMATS, CanvasSink } from 'mediabunny';
 import { FRAME_SLACK } from '../lib/time.js';
+import { mediaSourceFor } from '../storage/library.js';
 
 function cloneCanvasSnapshot(srcCanvas) {
   if (!srcCanvas) return null;
@@ -30,24 +31,27 @@ function releaseSnap(snap) {
 }
 
 export class FrameSource {
-  /** blobFor(asset): the file to decode (default the library's; the player passes proxies). */
-  constructor({ library, onFrame, height = 720, blobFor }) {
+  /** sourceFor(asset): Mediabunny Source (default streaming via library.mediaSource). */
+  constructor({ library, onFrame, height = 720, blobFor, sourceFor }) {
     this.library = library;
     this.blobFor = blobFor || ((asset) => library.mediaBlob(asset));
+    this.sourceFor = sourceFor || (blobFor
+      ? async (asset) => new BlobSource(await blobFor(asset))
+      : (asset) => mediaSourceFor(library, asset));
     this.onFrame = onFrame;
     this.height = height;
     this.entries = new Map(); // assetId -> { track, sink, exactSink, pairSink, input, ... }
   }
 
   async _open(asset) {
-    let blob;
+    let source;
     try {
-      blob = await this.blobFor(asset);
+      source = await this.sourceFor(asset);
     } catch (err) {
       // Reading the file failed (a network error, say): worth trying again later.
       throw Object.assign(new Error(err?.message || 'read failed'), { retry: true });
     }
-    const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+    const input = new Input({ source, formats: ALL_FORMATS });
     try {
       const track = await input.getPrimaryVideoTrack();
       if (!track || !(await track.canDecode())) throw new Error('cannot decode');

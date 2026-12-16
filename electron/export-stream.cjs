@@ -1,43 +1,16 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { windowFrom, toBuffer, writeAll } = require('./ipc-utils.cjs');
 
 const MAX_CLOSED_PATHS = 32;
-
-function toBuffer(data) {
-  if (Buffer.isBuffer(data)) return data;
-  if (ArrayBuffer.isView(data)) {
-    return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  }
-  if (data instanceof ArrayBuffer) {
-    return Buffer.from(data);
-  }
-  throw new TypeError('Export stream chunk data must be a Buffer, TypedArray, or ArrayBuffer.');
-}
-
-async function writeAll(handle, buf, position) {
-  let offset = 0;
-  let pos = position;
-  while (offset < buf.byteLength) {
-    const { bytesWritten } = await handle.write(buf, offset, buf.byteLength - offset, pos);
-    if (bytesWritten <= 0) {
-      throw new Error('Failed to write bytes to export stream.');
-    }
-    offset += bytesWritten;
-    if (pos != null) pos += bytesWritten;
-  }
-}
 
 /**
  * Creates IPC-compatible handlers for streaming WebCodecs/Mediabunny export
  * chunks directly to the Local Filesystem without buffering in RAM.
  */
 function createExportStreamHandlers(deps = {}) {
-  const getWindow = deps.getWindow || ((event) => (
-    event?.sender && deps.BrowserWindow?.fromWebContents
-      ? deps.BrowserWindow.fromWebContents(event.sender)
-      : null
-  ));
+  const getWindow = deps.getWindow || ((event) => windowFrom(event, deps.BrowserWindow));
 
   const active = new Map();
   const closedPaths = new Map();

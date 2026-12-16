@@ -20,12 +20,7 @@ import { CAPTION_STYLES } from '../model/caption-styles.js';
 import { isBodyEffect } from '../model/body-effects.js';
 import { canHaveEffects } from '../model/clip-effects.js';
 import { LANGUAGES, CAPTION_POSITIONS } from './transcribe.js';
-import { chatText, extractJson } from './script-video.js';
 
-/** How many earlier messages go along with a request (follow-ups like "make it red instead"). */
-export const HISTORY_LIMIT = 12;
-/** Longest request accepted from the input. */
-export const REQUEST_MAX = 1000;
 /** Clips listed one by one in the summary; the rest are counted. */
 const CLIP_LIMIT = 160;
 
@@ -493,11 +488,6 @@ export function textStyle(raw) {
   return out;
 }
 
-/** The tools as OpenAI-style function definitions for puter.ai.chat({ tools }). */
-export function toolSpecs() {
-  return TOOLS.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
-}
-
 /**
  * Check one call against the project: { ok: true, name, args } with
  * clamped arguments, or { ok: false, name, error }.
@@ -601,180 +591,6 @@ export function catalogBrief() {
     `Caption styles: ${ids(CAPTION_STYLES)}.`,
     `Fonts: ${FONTS.map((f) => f.id).join(', ')}.`,
   ].join('\n');
-}
-
-const RULES = [
-  'You are the edit assistant inside a browser video editor. You change the open project by calling the edit tools.',
-  'Times are in seconds from the start of the video. Use clip ids exactly as listed in the project summary, or the clip words (selected, all, all_video, all_text, all_captions, all_audio, base_track, first, last). Never invent ids.',
-  '"It", "this" or "that" usually means the selected clips or the clips changed in the previous request.',
-  'Do everything the request asks in one reply, calling several tools when needed, in the order they should happen. Later calls see the result of earlier ones, so prefer clip words over ids of clips an earlier call may have removed.',
-  '"Fade out at the end" usually means an out animation fade-out on the last base track clip plus a sound fade out on clips with sound that end there.',
-  'A warm or cool "look" is a filter (for example warm or cool) unless the request asks for exact adjustments.',
-  'If the request is unclear or cannot be done with these tools, do not call tools; answer in one or two short sentences instead.',
-];
-
-/** The system message: rules, the current project and the catalogs. json asks for a JSON action list instead of tool calls. */
-export function systemPrompt(state, { json = false } = {}) {
-  const parts = [...RULES];
-  if (json) {
-    parts.push(
-      'Tool calling is not available, so reply with only a JSON object and nothing else, in this form:',
-      '{"actions":[{"tool":"<tool name>","args":{...}}],"reply":"<one short sentence for the user>"}',
-      'Use an empty actions list when nothing should change. The tools and their arguments (JSON schema):',
-      JSON.stringify(TOOLS.map((t) => ({ name: t.name, description: t.description, args: t.parameters.properties }))),
-    );
-  }
-  parts.push('', 'Current project:', projectBrief(state), '', 'Ids you can use:', catalogBrief());
-  return parts.join('\n');
-}
-
-/** Chat messages for a request: system, the recent conversation, then the request. */
-export function buildMessages(state, history, request, { json = false } = {}) {
-  const recent = (history || []).filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string').slice(-HISTORY_LIMIT);
-  return [{ role: 'system', content: systemPrompt(state, { json }) }, ...recent, { role: 'user', content: String(request).slice(0, REQUEST_MAX) }];
-}
-
-// ---- Reading replies -------------------------------------------------------------
-
-function parseArgs(v) {
-  if (v && typeof v === 'object') return v;
-  if (typeof v !== 'string' || !v.trim()) return {};
-  try {
-    const parsed = JSON.parse(v);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    const loose = extractJson(v);
-    return loose && typeof loose === 'object' && !Array.isArray(loose) ? loose : {};
-  }
-}
-
-/** Tool calls in a chat reply ({ name, args }), from OpenAI-style tool_calls or tool_use content blocks. */
-export function toolCallsFrom(reply) {
-  const msg = reply?.message || reply;
-  const out = [];
-  const calls = msg?.tool_calls || reply?.tool_calls;
-  if (Array.isArray(calls)) {
-    for (const c of calls) {
-      const name = c?.function?.name || c?.name;
-      if (name) out.push({ name: String(name), args: parseArgs(c.function?.arguments ?? c.arguments ?? c.input) });
-    }
-  }
-  if (Array.isArray(msg?.content)) {
-    for (const b of msg.content) if (b?.type === 'tool_use' && b.name) out.push({ name: String(b.name), args: parseArgs(b.input) });
-  }
-  return out;
-}
-
-/** The text part of a reply (no tool blocks). */
-export function replyText(reply) {
-  const c = reply?.message?.content;
-  if (Array.isArray(c)) return c.filter((b) => typeof b === 'string' || b?.type === 'text').map((b) => (typeof b === 'string' ? b : b.text || '')).join('').trim();
-  if (reply?.message && (c === null || c === undefined)) return '';
-  return chatText(reply).trim();
-}
-
-const NAME_KEYS = ['tool', 'name', 'action', 'function', 'type', 'op'];
-const ARG_KEYS = ['args', 'arguments', 'parameters', 'params', 'input'];
-
-function actionFrom(item) {
-  if (!item || typeof item !== 'object') return null;
-  let name = null;
-  let nameKey = null;
-  for (const k of NAME_KEYS) {
-    const v = item[k];
-    if (typeof v === 'string' && v.trim()) {
-      name = v.trim();
-      nameKey = k;
-      break;
-    }
-    if (v && typeof v === 'object' && typeof v.name === 'string') {
-      return { name: v.name, args: parseArgs(v.arguments ?? v.args) };
-    }
-  }
-  if (!name) return null;
-  const argKey = ARG_KEYS.find((k) => item[k] !== undefined);
-  let args;
-  if (argKey) args = parseArgs(item[argKey]);
-  else {
-    // Arguments written next to the name: {"tool":"split","time":3}
-    args = { ...item };
-    delete args[nameKey];
-  }
-  return { name, args };
-}
-
-/**
- * Edits written as JSON in a text reply: {"actions":[...],"reply":"..."},
- * a bare array of actions, or one action object. Each action names its tool
- * (tool / name / action / function) and its arguments (args / arguments /
- * parameters / input, or fields beside the name). Code fences and chatter
- * around the JSON are ignored. Returns { calls, reply } or null when the
- * reply has no JSON.
- */
-export function parseActionList(reply) {
-  const data = extractJson(reply);
-  if (data === null || typeof data !== 'object') return null;
-  let items = null;
-  let text = '';
-  if (Array.isArray(data)) items = data;
-  else {
-    items = ['actions', 'calls', 'tool_calls', 'steps', 'edits'].map((k) => data[k]).find(Array.isArray) || null;
-    text = str(data.reply ?? data.message ?? data.summary ?? data.answer ?? '', 1000);
-    if (!items) {
-      const one = actionFrom(data);
-      items = one && !text ? [data] : [];
-    }
-  }
-  const calls = items.map(actionFrom).filter(Boolean);
-  return { calls, reply: text };
-}
-
-const aborted = () => new DOMException('Cancelled', 'AbortError');
-
-/** Resolve with p, or reject as soon as signal aborts (Puter chat calls cannot be stopped, only ignored). */
-function abortable(p, signal) {
-  if (!signal) return p;
-  if (signal.aborted) return Promise.reject(aborted());
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(aborted());
-    signal.addEventListener('abort', onAbort, { once: true });
-    p.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
-  });
-}
-
-/**
- * Ask the model what to do. chat(messages, options) is puter.ai.chat (or
- * a stand-in in tests). First with the edit tools; when the reply has no
- * tool calls (or tool calling fails), the request is asked again for a JSON
- * action list. Returns { calls, text, via: 'tools' | 'json' | 'none' }.
- */
-export async function askForEdits({ request, state, history = [], chat, signal }) {
-  let reply = null;
-  let failure = null;
-  try {
-    reply = await abortable(Promise.resolve(chat(buildMessages(state, history, request), { tools: toolSpecs() })), signal);
-  } catch (err) {
-    if (err?.name === 'AbortError') throw err;
-    failure = err;
-  }
-  const text = reply ? replyText(reply) : '';
-  if (reply) {
-    const calls = toolCallsFrom(reply);
-    if (calls.length) return { calls, text, via: 'tools' };
-    const inline = parseActionList(text);
-    if (inline?.calls.length) return { calls: inline.calls, text: inline.reply, via: 'json' };
-  }
-  let second = null;
-  try {
-    second = await abortable(Promise.resolve(chat(buildMessages(state, history, request, { json: true }))), signal);
-  } catch (err) {
-    if (err?.name === 'AbortError') throw err;
-    if (reply) return { calls: [], text, via: 'none' };
-    throw failure || err;
-  }
-  const parsed = parseActionList(second);
-  if (parsed?.calls.length) return { calls: parsed.calls, text: parsed.reply, via: 'json' };
-  return { calls: [], text: parsed?.reply || text || chatText(second).trim(), via: 'none' };
 }
 
 // ---- After an edit -------------------------------------------------------------------

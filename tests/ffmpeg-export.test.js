@@ -806,6 +806,23 @@ describe('exportWithFfmpeg renderer pre-mix ordering', () => {
       },
       pcm16: (ch) => new Int16Array(ch[0].length * ch.length),
     }));
+    vi.doMock('../src/engine/frame-renderer.js', async (importOriginal) => {
+      const actual = await importOriginal();
+      return {
+        ...actual,
+        preloadFonts: async () => {},
+        thumbnail: async () => null,
+        yieldToEventLoop: async () => {},
+        FrameRenderer: class {
+          constructor() {
+            this.canvas = {};
+            this.compositor = { gl: { RGBA: 0x1908, UNSIGNED_BYTE: 0x1401, readPixels: () => {} } };
+          }
+          async render() {}
+          async dispose() {}
+        },
+      };
+    });
     vi.doMock('../src/engine/exporter.js', async (importOriginal) => {
       const actual = await importOriginal();
       return {
@@ -863,6 +880,7 @@ describe('exportWithFfmpeg renderer pre-mix ordering', () => {
     vi.doUnmock('../src/engine/luts.js');
     vi.doUnmock('../src/engine/cutout.js');
     vi.doUnmock('../src/engine/audio-mix.js');
+    vi.doUnmock('../src/engine/frame-renderer.js');
     vi.doUnmock('../src/engine/exporter.js');
   });
 
@@ -895,6 +913,23 @@ describe('exportWithFfmpeg renderer pre-mix ordering', () => {
     vi.doMock('../src/engine/scene.js', () => ({ audibleClips: () => [] }));
     vi.doMock('../src/engine/luts.js', () => ({ ensureLuts: async () => {} }));
     vi.doMock('../src/engine/cutout.js', () => ({ ensureCutout: async () => true }));
+    vi.doMock('../src/engine/frame-renderer.js', async (importOriginal) => {
+      const actual = await importOriginal();
+      return {
+        ...actual,
+        preloadFonts: async () => {},
+        thumbnail: async () => null,
+        yieldToEventLoop: async () => {},
+        FrameRenderer: class {
+          constructor() {
+            this.canvas = {};
+            this.compositor = { gl: { RGBA: 0x1908, UNSIGNED_BYTE: 0x1401, readPixels: () => {} } };
+          }
+          async render() {}
+          async dispose() {}
+        },
+      };
+    });
     vi.doMock('../src/engine/exporter.js', async (importOriginal) => {
       const actual = await importOriginal();
       return {
@@ -952,6 +987,7 @@ describe('exportWithFfmpeg renderer pre-mix ordering', () => {
     vi.doUnmock('../src/engine/scene.js');
     vi.doUnmock('../src/engine/luts.js');
     vi.doUnmock('../src/engine/cutout.js');
+    vi.doUnmock('../src/engine/frame-renderer.js');
     vi.doUnmock('../src/engine/exporter.js');
   });
 
@@ -977,6 +1013,29 @@ describe('exportWithFfmpeg renderer pre-mix ordering', () => {
     vi.doMock('../src/engine/scene.js', () => ({ audibleClips: () => [] }));
     vi.doMock('../src/engine/luts.js', () => ({ ensureLuts: async () => {} }));
     vi.doMock('../src/engine/cutout.js', () => ({ ensureCutout: async () => true }));
+    vi.doMock('../src/engine/frame-renderer.js', async (importOriginal) => {
+      const actual = await importOriginal();
+      return {
+        ...actual,
+        preloadFonts: async () => {},
+        thumbnail: async () => null,
+        yieldToEventLoop: async () => {},
+        FrameRenderer: class {
+          constructor(_p, _l, w, h) {
+            this.width = w;
+            this.height = h;
+            this.canvas = {};
+            this.compositor = { gl: { RGBA: 0x1908, UNSIGNED_BYTE: 0x1401, readPixels: () => {} } };
+          }
+          async render() {
+            renderCount += 1;
+          }
+          async dispose() {
+            disposed = true;
+          }
+        },
+      };
+    });
     vi.doMock('../src/engine/exporter.js', async (importOriginal) => {
       const actual = await importOriginal();
       return {
@@ -1068,6 +1127,7 @@ describe('exportWithFfmpeg renderer pre-mix ordering', () => {
     vi.doUnmock('../src/engine/scene.js');
     vi.doUnmock('../src/engine/luts.js');
     vi.doUnmock('../src/engine/cutout.js');
+    vi.doUnmock('../src/engine/frame-renderer.js');
     vi.doUnmock('../src/engine/exporter.js');
   });
 

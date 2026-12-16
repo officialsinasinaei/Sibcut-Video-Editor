@@ -42,6 +42,11 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     writeText: (scope, relPath, text) => ipcRenderer.invoke('sibcut:storage-write-text', scope, relPath, text),
     readBytes: (scope, relPath) => ipcRenderer.invoke('sibcut:storage-read-bytes', scope, relPath),
     writeBytes: (scope, relPath, bytes) => ipcRenderer.invoke('sibcut:storage-write-bytes', scope, relPath, bytes),
+    openStream: (scope, relPath) => ipcRenderer.invoke('sibcut:storage-stream-open', scope, relPath),
+    writeStream: (streamId, data, position) => ipcRenderer.invoke('sibcut:storage-stream-write', { streamId, data, position }),
+    closeStream: (streamId) => ipcRenderer.invoke('sibcut:storage-stream-close', { streamId }),
+    abortStream: (streamId) => ipcRenderer.invoke('sibcut:storage-stream-abort', { streamId }),
+    urlFor: (scope, relPath) => ipcRenderer.invoke('sibcut:storage-url', scope, relPath),
     remove: (scope, relPath) => ipcRenderer.invoke('sibcut:storage-remove', scope, relPath),
     list: (scope, relDir) => ipcRenderer.invoke('sibcut:storage-list', scope, relDir),
     getPaths: () => ipcRenderer.invoke('sibcut:storage-paths'),
@@ -56,6 +61,8 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     pickFiles: (opts) => ipcRenderer.invoke('sibcut:media-pick-files', opts),
     statPaths: (filePaths) => ipcRenderer.invoke('sibcut:media-stat', filePaths),
     readFile: (filePath, opts) => ipcRenderer.invoke('sibcut:media-read', filePath, opts),
+    fingerprintPath: (filePath) => ipcRenderer.invoke('sibcut:media-fingerprint', filePath),
+    urlForPath: (filePath) => ipcRenderer.invoke('sibcut:media-url', filePath),
     getPathForFile: (file) => {
       try {
         return webUtils?.getPathForFile?.(file) || null;

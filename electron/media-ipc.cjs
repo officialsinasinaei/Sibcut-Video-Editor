@@ -1,11 +1,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { dialog, BrowserWindow } = require('electron');
+const { isNotFound, windowFrom } = require('./ipc-utils.cjs');
 
 const VIDEO_EXTS = ['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', 'mts', 'm2ts'];
 const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'opus', 'wma'];
 const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif'];
 const ALL_MEDIA_EXTS = [...VIDEO_EXTS, ...AUDIO_EXTS, ...IMAGE_EXTS];
+const MB = 1 << 20;
 
 function filtersForKind(kind) {
   if (kind === 'video') {
@@ -37,38 +40,90 @@ function filtersForKind(kind) {
   ];
 }
 
-function isNotFound(err) {
-  return err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
+async function readRange(fh, start, len) {
+  const buf = Buffer.allocUnsafe(len);
+  let offset = 0;
+  while (offset < len) {
+    const { bytesRead } = await fh.read(buf, offset, len - offset, start + offset);
+    if (bytesRead <= 0) break;
+    offset += bytesRead;
+  }
+  return offset === len ? buf : buf.subarray(0, offset);
 }
 
-async function statOne(filePath) {
-  if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
-    return { path: String(filePath || ''), exists: false };
-  }
+/** Match src/lib/ids.js fingerprint(blob) byte-for-byte without loading full media into RAM. */
+async function fingerprintFile(filePath) {
+  const fh = await fs.promises.open(filePath, 'r');
   try {
-    const st = await fs.promises.stat(filePath);
-    if (!st.isFile()) {
-      return { path: filePath, exists: false, isFile: false };
+    const st = await fh.stat();
+    const size = st.size;
+    const hash = crypto.createHash('sha256');
+    if (size <= 3 * MB) {
+      const buf = Buffer.allocUnsafe(Math.min(256 * 1024, Math.max(1, size)));
+      let pos = 0;
+      while (pos < size) {
+        const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, size - pos), pos);
+        if (bytesRead <= 0) break;
+        hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+        pos += bytesRead;
+      }
+      return hash.digest('hex');
     }
-    return {
-      path: filePath,
-      exists: true,
-      isFile: true,
-      size: st.size,
-      lastModified: Math.round(st.mtimeMs),
-      name: path.basename(filePath),
-    };
-  } catch (err) {
-    if (isNotFound(err)) return { path: filePath, exists: false };
-    throw err;
+    hash.update(`${size}:`);
+    const mid = Math.floor(size / 2);
+    for (const start of [0, mid, size - MB]) {
+      hash.update(await readRange(fh, start, MB));
+    }
+    return hash.digest('hex');
+  } finally {
+    await fh.close();
   }
 }
 
 function createMediaHandlers(deps = {}) {
   const dlg = deps.dialog || dialog;
-  const getWindow = deps.getWindow || ((event) => (event?.sender ? BrowserWindow.fromWebContents(event.sender) : null));
+  const getWindow = deps.getWindow || ((event) => windowFrom(event, BrowserWindow));
+  const allowedPaths = new Set();
+
+  function allowPath(filePath) {
+    if (filePath && typeof filePath === 'string' && path.isAbsolute(filePath)) {
+      allowedPaths.add(path.resolve(filePath));
+    }
+  }
+
+  function isPathAllowed(filePath) {
+    if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) return false;
+    return allowedPaths.has(path.resolve(filePath));
+  }
+
+  async function statOne(filePath) {
+    if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
+      return { path: String(filePath || ''), exists: false };
+    }
+    try {
+      const st = await fs.promises.stat(filePath);
+      if (!st.isFile()) {
+        return { path: filePath, exists: false, isFile: false };
+      }
+      allowPath(filePath);
+      return {
+        path: filePath,
+        exists: true,
+        isFile: true,
+        size: st.size,
+        lastModified: Math.round(st.mtimeMs),
+        name: path.basename(filePath),
+      };
+    } catch (err) {
+      if (isNotFound(err)) return { path: filePath, exists: false };
+      throw err;
+    }
+  }
 
   return {
+    allowPath,
+    isPathAllowed,
+
     async pickFiles(event, opts = {}) {
       const win = getWindow(event);
       const multiple = opts?.multiple !== false;
@@ -95,6 +150,7 @@ function createMediaHandlers(deps = {}) {
       if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
         throw new Error('Media file path must be an absolute path.');
       }
+      allowPath(filePath);
       try {
         if (opts && Number.isFinite(opts.start) && Number.isFinite(opts.end)) {
           const start = Math.max(0, Math.floor(opts.start));
@@ -103,9 +159,8 @@ function createMediaHandlers(deps = {}) {
           if (len === 0) return new Uint8Array(0);
           const fh = await fs.promises.open(filePath, 'r');
           try {
-            const buf = Buffer.allocUnsafe(len);
-            const { bytesRead } = await fh.read(buf, 0, len, start);
-            return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+            const buf = await readRange(fh, start, len);
+            return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
           } finally {
             await fh.close();
           }
@@ -117,6 +172,25 @@ function createMediaHandlers(deps = {}) {
         throw err;
       }
     },
+
+    async fingerprintPath(_event, filePath) {
+      if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
+        throw new Error('Media file path must be an absolute path.');
+      }
+      allowPath(filePath);
+      try {
+        return await fingerprintFile(filePath);
+      } catch (err) {
+        if (isNotFound(err) || err?.code === 'EISDIR') return null;
+        throw err;
+      }
+    },
+
+    async urlForPath(_event, filePath) {
+      const st = await statOne(filePath);
+      if (!st.exists) return null;
+      return `sibcut-media://local/?p=${encodeURIComponent(path.resolve(filePath))}`;
+    },
   };
 }
 
@@ -125,6 +199,8 @@ function registerMediaIpc(ipcMain, deps = {}) {
   ipcMain.handle('sibcut:media-pick-files', h.pickFiles);
   ipcMain.handle('sibcut:media-stat', h.statPaths);
   ipcMain.handle('sibcut:media-read', h.readFile);
+  ipcMain.handle('sibcut:media-fingerprint', h.fingerprintPath);
+  ipcMain.handle('sibcut:media-url', h.urlForPath);
   return h;
 }
 

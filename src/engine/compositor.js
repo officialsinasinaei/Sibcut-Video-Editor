@@ -116,6 +116,12 @@ export class Compositor {
     this._highlightTint = [1, 1, 1];
     this._gradeOut = gradeParams(null, null);
     this._bgFake = { kind: 'media', x: 0, y: 0, rotation: 0, opacity: 1, blur: 0, scale: 1, sx: 1, sy: 1, skew: 0, masks: null, extras: null, enhance: null, crop: ZERO_CROP };
+    this._activeProg = null;
+    this._boundFb = undefined;
+    this._vpW = -1;
+    this._vpH = -1;
+    this._activeUnit = -1;
+    this._bound2d = new Array(16).fill(undefined);
     if (canvas.addEventListener) {
       canvas.addEventListener('webglcontextlost', (e) => {
         e.preventDefault();
@@ -133,7 +139,17 @@ export class Compositor {
     this._init();
   }
 
+  _invalidateGlState() {
+    this._activeProg = null;
+    this._boundFb = undefined;
+    this._vpW = -1;
+    this._vpH = -1;
+    this._activeUnit = -1;
+    if (this._bound2d) this._bound2d.fill(undefined);
+  }
+
   _init() {
+    this._invalidateGlState();
     const gl = this.gl;
     this.quad = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
@@ -200,6 +216,7 @@ export class Compositor {
     gl.activeTexture(gl.TEXTURE0 + LUT_UNIT);
     gl.bindTexture(gl.TEXTURE_3D, lut);
     gl.activeTexture(gl.TEXTURE0);
+    this._activeUnit = 0;
   }
 
   /** Baked curves texture for a packed grade (cached by the curve points). */
@@ -285,6 +302,9 @@ export class Compositor {
     const fb = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    this._boundFb = fb;
+    if (this._bound2d) this._bound2d.fill(undefined);
+    this._activeUnit = -1;
     t = { fb, tex, w, h };
     this.targets[name] = t;
     return t;
@@ -317,13 +337,16 @@ export class Compositor {
       const info = gl.getActiveUniform(prog, i);
       uniforms.set(info.name.replace(/\[0\]$/, ''), gl.getUniformLocation(prog, info.name));
     }
-    p = { prog, u: uniforms };
+    p = { prog, u: uniforms, vals: new Map(), ivals: new Map() };
     this.programs.set(key, p);
     return p;
   }
 
   _use(p) {
-    this.gl.useProgram(p.prog);
+    if (this._activeProg !== p.prog) {
+      this._activeProg = p.prog;
+      this.gl.useProgram(p.prog);
+    }
     return p;
   }
 
@@ -331,8 +354,17 @@ export class Compositor {
     const loc = p.u.get(name);
     if (loc === undefined || loc === null) return;
     const gl = this.gl;
+    const vals = p.vals;
     if (b !== undefined) {
       if (d !== undefined) {
+        let cur = vals.get(name);
+        if (cur && cur.length === 4) {
+          if (cur[0] === a && cur[1] === b && cur[2] === c && cur[3] === d) return;
+          cur[0] = a; cur[1] = b; cur[2] = c; cur[3] = d;
+        } else {
+          cur = [a, b, c, d];
+          vals.set(name, cur);
+        }
         if (gl.uniform4f) gl.uniform4f(loc, a, b, c, d);
         else {
           const v4 = this._v4 || (this._v4 = new Float32Array(4));
@@ -340,34 +372,83 @@ export class Compositor {
           gl.uniform4fv(loc, v4);
         }
       } else if (c !== undefined) {
+        let cur = vals.get(name);
+        if (cur && cur.length === 3) {
+          if (cur[0] === a && cur[1] === b && cur[2] === c) return;
+          cur[0] = a; cur[1] = b; cur[2] = c;
+        } else {
+          cur = [a, b, c];
+          vals.set(name, cur);
+        }
         if (gl.uniform3f) gl.uniform3f(loc, a, b, c);
         else {
           const v3 = this._v3 || (this._v3 = new Float32Array(3));
           v3[0] = a; v3[1] = b; v3[2] = c;
           gl.uniform3fv(loc, v3);
         }
-      } else gl.uniform2f(loc, a, b);
+      } else {
+        let cur = vals.get(name);
+        if (cur && cur.length === 2) {
+          if (cur[0] === a && cur[1] === b) return;
+          cur[0] = a; cur[1] = b;
+        } else {
+          cur = [a, b];
+          vals.set(name, cur);
+        }
+        gl.uniform2f(loc, a, b);
+      }
       return;
     }
     if (Array.isArray(a) || a instanceof Float32Array) {
-      if (a.length === 9) gl.uniformMatrix3fv(loc, false, a);
-      else if (a.length === 4) gl.uniform4fv(loc, a);
-      else if (a.length === 3) gl.uniform3fv(loc, a);
-      else if (a.length === 2) gl.uniform2fv(loc, a);
+      const len = a.length;
+      let cur = vals.get(name);
+      if (cur && cur.length === len) {
+        let same = true;
+        for (let i = 0; i < len; i++) {
+          if (cur[i] !== a[i]) { same = false; break; }
+        }
+        if (same) return;
+        for (let i = 0; i < len; i++) cur[i] = a[i];
+      } else {
+        cur = new Array(len);
+        for (let i = 0; i < len; i++) cur[i] = a[i];
+        vals.set(name, cur);
+      }
+      if (len === 9) gl.uniformMatrix3fv(loc, false, a);
+      else if (len === 4) gl.uniform4fv(loc, a);
+      else if (len === 3) gl.uniform3fv(loc, a);
+      else if (len === 2) gl.uniform2fv(loc, a);
       return;
     }
-    if (typeof a === 'boolean') gl.uniform1i(loc, a ? 1 : 0);
-    else gl.uniform1f(loc, a);
+    if (typeof a === 'boolean') {
+      const iv = a ? 1 : 0;
+      if (p.ivals.get(name) === iv) return;
+      p.ivals.set(name, iv);
+      gl.uniform1i(loc, iv);
+    } else {
+      if (vals.get(name) === a) return;
+      vals.set(name, a);
+      gl.uniform1f(loc, a);
+    }
   }
 
   _seti(p, name, v) {
     const loc = p.u.get(name);
-    if (loc !== undefined && loc !== null) this.gl.uniform1i(loc, v);
+    if (loc === undefined || loc === null) return;
+    if (p.ivals.get(name) === v) return;
+    p.ivals.set(name, v);
+    this.gl.uniform1i(loc, v);
   }
 
   _bindTex(unit, tex) {
+    const bound = this._bound2d;
+    if (bound && bound[unit] === tex) return;
     const gl = this.gl;
-    gl.activeTexture(gl.TEXTURE0 + unit);
+    if (this._activeUnit !== unit) {
+      this._activeUnit = unit;
+      gl.activeTexture(gl.TEXTURE0 + unit);
+    }
+    if (bound) bound[unit] = tex;
     gl.bindTexture(gl.TEXTURE_2D, tex);
   }
 
@@ -376,17 +457,31 @@ export class Compositor {
   }
 
   _into(target) {
+    const fb = target ? target.fb : null;
+    const vw = target ? target.w : this.width;
+    const vh = target ? target.h : this.height;
     const gl = this.gl;
     this._bound = target || null;
     this.bound = this._bound; // per-clip effects return to the caller's target
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fb : null);
-    gl.viewport(0, 0, target ? target.w : this.width, target ? target.h : this.height);
+    if (this._boundFb !== fb) {
+      this._boundFb = fb;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    }
+    if (this._vpW !== vw || this._vpH !== vh) {
+      this._vpW = vw;
+      this._vpH = vh;
+      gl.viewport(0, 0, vw, vh);
+    }
   }
 
   /** Upload (or reuse) the texture for a resolved source. */
   _texture(info) {
     // A slowed clip between two source frames: the in-between frame (slow-motion.js).
-    if (info.between) return betweenTexture(this, info);
+    if (info.between) {
+      const out = betweenTexture(this, info);
+      this._invalidateGlState();
+      return out;
+    }
     const gl = this.gl;
     let entry = this.textures.get(info.key);
     // A playing video is uploaded once per rendered frame, however often the frame draws it
@@ -394,6 +489,7 @@ export class Compositor {
     const needsUpload = !entry || (info.dynamic ? entry.uploaded !== this.frame : entry.version !== info.version);
     if (!entry) {
       const tex = gl.createTexture();
+      if (this._bound2d) this._bound2d.fill(undefined);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -402,7 +498,10 @@ export class Compositor {
       entry = { tex, version: null, w: 0, h: 0, srcW: 0, srcH: 0, used: 0 };
       this.textures.set(info.key, entry);
     }
-    gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+    if (needsUpload || (this._bound2d && this._bound2d[this._activeUnit] !== entry.tex)) {
+      if (this._bound2d) this._bound2d.fill(undefined);
+      gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+    }
     if (needsUpload) {
       const srcW = info.source?.videoWidth || info.source?.naturalWidth || info.source?.displayWidth || info.source?.width || info.width || 0;
       const srcH = info.source?.videoHeight || info.source?.naturalHeight || info.source?.displayHeight || info.source?.height || info.height || 0;
@@ -590,7 +689,10 @@ export class Compositor {
     let entry = this._texture(info);
     if (!entry) return false;
     // Object removal and enhance work on the source picture itself (source-fx.js).
-    if (layer.removal || layer.enhance) entry = processSource(this, layer, info, entry, time);
+    if (layer.removal || layer.enhance) {
+      entry = processSource(this, layer, info, entry, time);
+      this._invalidateGlState();
+    }
     const gl = this.gl;
     const p = this._use(this._program('layer', QUAD_VS, LAYER_FS));
     const box = this._layerBox(layer, info, this._box || (this._box = { cx: 0, cy: 0, w: 0, h: 0, skew: 0 }));
@@ -622,6 +724,8 @@ export class Compositor {
     }
     bindLayerMask(this, p, layer, box);
     bindLayerMatte(this, p, layer, info);
+    if (this._bound2d) this._bound2d.fill(undefined);
+    this._activeUnit = -1;
     this._bindTex(0, entry.tex);
     this._seti(p, 'u_tex', 0);
     gl.bindVertexArray(this.vao);
@@ -860,6 +964,7 @@ export class Compositor {
     const w = this.width;
     const hgt = this.height;
     const raw = new Uint8Array(w * hgt * 4);
+    this._boundFb = null;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.readPixels(0, 0, w, hgt, gl.RGBA, gl.UNSIGNED_BYTE, raw);
     // GL rows run bottom-up.

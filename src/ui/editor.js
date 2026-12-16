@@ -33,6 +33,8 @@ import { confirmLeave, finishUploads } from './leave.js';
 import { openShortcutsDialog } from './shortcuts-dialog.js';
 import { createHistoryPanel } from './history-panel.js';
 import { createReviewPanel } from './review/review-panel.js';
+import { openShareDialog } from './review/share-dialog.js';
+import { renderStill } from '../engine/exporter.js';
 import { createAiPanel } from './ai-panel.js';
 import { openPreferences, pref, onPrefsChange } from './preferences-dialog.js';
 import { prefs, setPref, onThemeChange } from './prefs.js';
@@ -128,7 +130,7 @@ export class Editor {
       openTracking: (id) => import('./tracking-dialog.js').then((m) => m.openTrackingDialog(ctx, id)),
       openShareReview: () => {
         while (store.nest?.length) store.closeCompound();
-        return import('./review/share-dialog.js').then((m) => m.openShareDialog(ctx));
+        return openShareDialog(ctx);
       },
       exportStill: () => this.exportStill(),
       snapshotToMedia: () => this.exportStill({ toMedia: true }),
@@ -379,7 +381,6 @@ export class Editor {
       return;
     }
     try {
-      const { renderStill } = await import('../engine/exporter.js');
       const t = Math.min(store.time, Math.max(0, store.duration - 1));
       const bmp = await renderStill(store.project, this.library, t, { maxWidth: store.project.settings.width });
       const c = document.createElement('canvas');
@@ -431,14 +432,16 @@ export class Editor {
   }
 
   openAbout() {
+    const desktop = isDesktop();
     openDialog({
-      title: 'About Video Studio',
+      title: `About ${desktop ? 'Sibcut' : 'Video Studio'}`,
       className: 'small',
       body: h('div.about',
         h('div.about-logo', appIcon(64)),
-        h('p', 'A multi-track video editor that runs in your browser. Decoding and encoding use your device\'s hardware through WebCodecs, the preview is drawn with WebGL2, and audio math runs in WebAssembly.'),
-        h('p', 'Projects and media are saved as files in your Puter cloud.'),
-        h('p', h('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Powered by Puter')),
+        h('p', 'A multi-track video editor built on WebCodecs hardware decoding/encoding, WebGL2 compositing, and WebAssembly/native codecs.'),
+        desktop
+          ? h('p', 'Projects and Media Assets are stored locally on your PC, with optional Puter cloud backup and review sharing.')
+          : h('p', 'Projects and media are saved locally in your browser or optionally in your Puter cloud.'),
       ),
     });
   }
@@ -489,7 +492,6 @@ export class Editor {
     const project = store.project;
     try {
       const t = project.cover?.time ?? Math.min(store.duration - 1, 1_000_000);
-      const { renderStill } = await import('../engine/exporter.js');
       if (controller.signal.aborted) return;
       const bmp = await renderStill(project, this.library, t, { maxWidth: 480, signal: controller.signal });
       const c = document.createElement('canvas');
