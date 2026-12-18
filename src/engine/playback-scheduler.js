@@ -160,6 +160,18 @@ export class PlaybackScheduler {
     fn?.();
   }
 
+  _waitProducer(ms = 6) {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        if (this._producerWake === done) this._producerWake = null;
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      this._producerWake = done;
+    });
+  }
+
   /** Eagerly decode video frame(s) at timeline time `t` into FrameCache so cold open / paused edits never blank. */
   warmFrameAt(t) {
     const h = this.host;
@@ -438,13 +450,11 @@ export class PlaybackScheduler {
 
           if (!picked) {
             if (h.state === 'buffering') h._enterPlaying(epoch);
-            await new Promise((r) => {
-              this._producerWake = r;
-              setTimeout(r, 6);
-            });
+            await this._waitProducer(6);
             continue;
           }
 
+          let progressed = false;
           let fcEntry = picked.hasFc ? h.frameCache.getExact(picked.assetId, picked.idx) : null;
           if (!fcEntry?.canvas) {
             const snap = await pool.acquire(
@@ -457,35 +467,47 @@ export class PlaybackScheduler {
               releaseCanvas(snap?.canvas);
               break;
             }
-            if (!snap?.canvas) continue;
+            if (!snap?.canvas) {
+              await this._waitProducer(16);
+              continue;
+            }
             h.frameCache.set(picked.assetId, picked.idx, { canvas: snap.canvas, sec: picked.sec, ts: snap.ts });
             fcEntry = h.frameCache.getExact(picked.assetId, picked.idx);
+            progressed = true;
           }
 
-          if (picked.needsCut && fcEntry?.canvas && mc) {
-            if (segmenterState() !== 'ready') {
-              await segmenterReady();
-              if (h._epoch !== epoch || !h.playing || h.disposed) break;
-              fcEntry = h.frameCache.getExact(picked.assetId, picked.idx);
-            }
-            if (fcEntry?.canvas && !mc.hasAlpha(picked.assetId, picked.idx)) {
-              await mc.inferFromCanvas(picked.layer, {
-                assetId: picked.assetId,
-                sourceCanvas: fcEntry.canvas,
-                ownsSourceCanvas: false,
-                sec: picked.sec,
-                frameIdx: picked.idx,
-                width: picked.asset.width || fcEntry.canvas.width,
-                height: picked.asset.height || fcEntry.canvas.height,
-                priority: 'urgent',
-                seq: ++this.urgentSeq,
-              });
+          if (picked.needsCut && fcEntry?.canvas) {
+            const activeMc = mc || this._matteCache(true);
+            if (activeMc) {
+              if (segmenterState() !== 'ready') {
+                await segmenterReady();
+                if (h._epoch !== epoch || !h.playing || h.disposed) break;
+                fcEntry = h.frameCache.getExact(picked.assetId, picked.idx);
+              }
+              if (fcEntry?.canvas && !activeMc.hasAlpha(picked.assetId, picked.idx)) {
+                const pkt = await activeMc.inferFromCanvas(picked.layer, {
+                  assetId: picked.assetId,
+                  sourceCanvas: fcEntry.canvas,
+                  ownsSourceCanvas: false,
+                  sec: picked.sec,
+                  frameIdx: picked.idx,
+                  width: picked.asset.width || fcEntry.canvas.width,
+                  height: picked.asset.height || fcEntry.canvas.height,
+                  priority: 'urgent',
+                  seq: ++this.urgentSeq,
+                });
+                if (pkt) progressed = true;
+              }
             }
           }
 
           if (h._epoch !== epoch || !h.playing || h.disposed) break;
           if (h.state === 'buffering' && this.allVideoFramesReady(h.store.time, BUFFER_LEAD_FRAMES)) {
             h._enterPlaying(epoch);
+            progressed = true;
+          }
+          if (!progressed) {
+            await this._waitProducer(16);
           }
         }
       } catch (err) {

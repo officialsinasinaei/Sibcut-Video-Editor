@@ -477,11 +477,72 @@ describe('v3 Heavy AI Cutout Unification & Zero-Reinference Sliders', () => {
     expect(player.scheduler.bgGen).toBe(genBefore);
     expect(mc.reconcile).not.toHaveBeenCalled();
 
-    // Non-structural change events skip hashing completely.
+    // Non-structural property edits do not trigger cache reconciliation.
     player.store.update('Non-structural tweak', (proj) => {
       proj.tracks[0].clips[0].opacity = 0.5;
     }, { structural: false });
     expect(mc.reconcile).not.toHaveBeenCalled();
+  });
+
+  it('updates _hasCutout when cutout is toggled via { structural: false } (editClip path)', () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 10, { id: 'cToggle', assetId: 'vid' }));
+    const store = new EditorStore(p);
+    const player = new Player({ store, library: { mediaURL: () => 'blob:x', mediaBlob: async () => new Blob() }, canvas: document.createElement('canvas') });
+    players.push(player);
+    const mc = { setPlayhead: vi.fn(), hasAlpha: vi.fn(() => false), reconcile: vi.fn(), dispose: vi.fn() };
+    player.compositor = makeMockComp(mc);
+
+    expect(player._hasCutout).toBe(false);
+    player.store.update('Remove background', (proj) => {
+      proj.tracks[0].clips[0].cutout = { feather: 12, shrink: 10, smooth: 70 };
+    }, { structural: false });
+    expect(player._hasCutout).toBe(true);
+    expect(mc.reconcile).toHaveBeenCalledTimes(1);
+
+    mc.reconcile.mockClear();
+    player.store.update('Keep background', (proj) => {
+      delete proj.tracks[0].clips[0].cutout;
+    }, { structural: false });
+    expect(player._hasCutout).toBe(false);
+    expect(mc.reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it('never spins synchronously in startVideoProducer when _hasCutout is stale or inferFromCanvas returns null', async () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 10, { id: 'cSpin', assetId: 'vid', cutout: { feather: 12, shrink: 10, smooth: 70 } }));
+    const store = new EditorStore(p);
+    const player = new Player({ store, library: { mediaURL: () => 'blob:x', mediaBlob: async () => new Blob() }, canvas: document.createElement('canvas') });
+    players.push(player);
+
+    // Pre-populate video frames without alpha, then force stale _hasCutout = false
+    for (let i = 0; i < 4; i++) player.frameCache.set('vid', i, { canvas: { width: 1280, height: 720 }, sec: i / 30, ts: i / 30 });
+    let inferCalls = 0;
+    const mc = {
+      totalBytes: 0,
+      maxBytes: 256 * 1024 * 1024,
+      setPlayhead: vi.fn(),
+      hasAlpha: () => false,
+      inferFromCanvas: vi.fn(async () => {
+        inferCalls++;
+        return null;
+      }),
+      reconcile: vi.fn(),
+      dispose: vi.fn(),
+    };
+    player.compositor = makeMockComp(mc);
+    player._hasCutout = false;
+    player.frames.isFailed = () => false;
+
+    const t0 = performance.now();
+    player.play();
+    expect(player.state).toBe('buffering');
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(mc.inferFromCanvas).toHaveBeenCalled();
+    expect(inferCalls).toBeLessThan(10);
+    player.pause();
   });
 });
 

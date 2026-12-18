@@ -173,20 +173,20 @@ export class Player extends Emitter {
     this._hasCutout = usesPersonMatte(this.store.project);
 
     this.offs = [
-      store.on('change', (ev) => {
-        let structural = false;
-        if (ev?.structural !== false) {
-          const sig = projectStructSig(this.store.project);
-          structural = sig !== this._lastStructSig;
-          if (structural) {
-            this._lastStructSig = sig;
-            this._hasCutout = usesPersonMatte(this.store.project);
-            this.scheduler.cancelBackground();
-            this._syncDynamicBudget();
-            this.frameCache.reconcile(this.store.project, { proxySuffix: PROXY_ID });
-            this.compositor?.caches?.peek('matte')?.reconcile?.(this.store.project, { proxySuffix: PROXY_ID });
-            this.compositor?.warmProjectPrograms?.(this.store.project);
-          }
+      store.on('change', () => {
+        // Always check the allocation-free structural hash so inspector toggles
+        // that go through editClip/removeBackground ({ structural: false })
+        // still update _hasCutout, reconcile caches, and warm shaders.
+        const sig = projectStructSig(this.store.project);
+        const structural = sig !== this._lastStructSig;
+        if (structural) {
+          this._lastStructSig = sig;
+          this._hasCutout = usesPersonMatte(this.store.project);
+          this.scheduler.cancelBackground();
+          this._syncDynamicBudget();
+          this.frameCache.reconcile(this.store.project, { proxySuffix: PROXY_ID });
+          this.compositor?.caches?.peek('matte')?.reconcile?.(this.store.project, { proxySuffix: PROXY_ID });
+          this.compositor?.warmProjectPrograms?.(this.store.project);
         }
         this.invalidate();
         if (!this.playing) {
