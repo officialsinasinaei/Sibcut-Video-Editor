@@ -384,7 +384,90 @@ function defaultExecFile(file, args, timeoutMs = 5000) {
   });
 }
 
-async function probeEncoders(ffmpegPath, execFn = defaultExecFile) {
+const ENCODER_CACHE_VERSION = 1;
+
+function getBinaryCacheKey(ffmpegPath) {
+  if (!ffmpegPath || ffmpegPath === 'ffmpeg') return null;
+  try {
+    const stat = fs.statSync(ffmpegPath);
+    if (!stat.isFile()) return null;
+    return { ffmpegPath, size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function cacheKeyMatches(entryKey, currentKey) {
+  if (!entryKey || !currentKey) return false;
+  return (
+    entryKey.ffmpegPath === currentKey.ffmpegPath &&
+    entryKey.size === currentKey.size &&
+    entryKey.mtimeMs === currentKey.mtimeMs
+  );
+}
+
+function isValidCachedCaps(caps) {
+  return Boolean(
+    caps &&
+    typeof caps === 'object' &&
+    caps.available === true &&
+    Array.isArray(caps.encoders) &&
+    Array.isArray(caps.hardware) &&
+    Array.isArray(caps.software) &&
+    Array.isArray(caps.codecs) &&
+    Array.isArray(caps.tenBitEncoders) &&
+    Array.isArray(caps.tenBitCodecs) &&
+    Array.isArray(caps.audio) &&
+    Array.isArray(caps.audioFormats) &&
+    caps.encoderBitDepths &&
+    typeof caps.encoderBitDepths === 'object',
+  );
+}
+
+async function readEncoderCache(cacheFile, currentKey) {
+  if (!cacheFile || !currentKey) return null;
+  try {
+    const raw = await fs.promises.readFile(cacheFile, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      parsed.version !== ENCODER_CACHE_VERSION ||
+      !cacheKeyMatches(parsed.key, currentKey) ||
+      !isValidCachedCaps(parsed.caps)
+    ) {
+      return null;
+    }
+    return parsed.caps;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      console.warn('[ffmpeg-export] Ignoring invalid encoder probe cache:', err?.message || err);
+    }
+    return null;
+  }
+}
+
+async function writeEncoderCache(cacheFile, currentKey, caps) {
+  if (!cacheFile || !currentKey || !isValidCachedCaps(caps)) return;
+  const dir = path.dirname(cacheFile);
+  const tmpFile = `${cacheFile}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.promises.mkdir(dir, { recursive: true });
+    const payload = JSON.stringify({ version: ENCODER_CACHE_VERSION, key: currentKey, caps });
+    await fs.promises.writeFile(tmpFile, payload, 'utf8');
+    await fs.promises.rename(tmpFile, cacheFile);
+  } catch (err) {
+    await fs.promises.unlink(tmpFile).catch(() => {});
+    console.warn('[ffmpeg-export] Failed to write encoder probe cache:', err?.message || err);
+  }
+}
+
+async function probeEncoders(ffmpegPath, execFn = defaultExecFile, { cacheFile = null, forceRefresh = false } = {}) {
+  const cacheKey = cacheFile ? getBinaryCacheKey(ffmpegPath) : null;
+  if (cacheFile && cacheKey && !forceRefresh) {
+    const hit = await readEncoderCache(cacheFile, cacheKey);
+    if (hit) return hit;
+  }
+
   const listRes = await execFn(ffmpegPath, ['-hide_banner', '-encoders'], 5000);
   if (!listRes.ok) {
     return {
@@ -484,7 +567,7 @@ async function probeEncoders(ffmpegPath, execFn = defaultExecFile) {
   if (audio.includes('opus')) audioFormats.push('ogg');
   if (audio.includes('flac')) audioFormats.push('flac');
 
-  return {
+  const caps = {
     available: true,
     ffmpegPath,
     hardware,
@@ -497,6 +580,10 @@ async function probeEncoders(ffmpegPath, execFn = defaultExecFile) {
     audio,
     audioFormats,
   };
+  if (cacheFile && cacheKey) {
+    await writeEncoderCache(cacheFile, cacheKey, caps);
+  }
+  return caps;
 }
 
 function writeWithBackpressure(stream, chunk) {
@@ -558,10 +645,21 @@ function endStream(stream) {
   });
 }
 
-function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, execFn = defaultExecFile } = {}) {
+function createExportManager({
+  app,
+  dialog,
+  BrowserWindow,
+  spawnFn = spawn,
+  execFn = defaultExecFile,
+  cacheFile,
+} = {}) {
   const sessions = new Map();
   let cachedCaps = null;
   let seq = 0;
+
+  const resolvedCacheFile = cacheFile !== undefined
+    ? cacheFile
+    : (app?.getPath ? path.join(app.getPath('userData'), 'cache', 'ffmpeg-encoders.json') : null);
 
   const getFfmpegPath = () => resolveFfmpegPath({
     isPackaged: Boolean(app?.isPackaged),
@@ -570,7 +668,10 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
 
   async function getCapabilities(forceRefresh = false) {
     if (cachedCaps && !forceRefresh) return cachedCaps;
-    cachedCaps = await probeEncoders(getFfmpegPath(), execFn);
+    cachedCaps = await probeEncoders(getFfmpegPath(), execFn, {
+      cacheFile: resolvedCacheFile,
+      forceRefresh,
+    });
     return cachedCaps;
   }
 
@@ -618,11 +719,17 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
         });
 
     let tempWavPath = null;
-    let tempWavFd = null;
+    let tempWavFh = null;
     if (hasTempWav) {
       tempWavPath = path.join(os.tmpdir(), `sibcut-audio-${process.pid}-${sessionId}.wav`);
-      tempWavFd = fs.openSync(tempWavPath, 'w');
-      fs.writeSync(tempWavFd, buildWavHeader(0, sampleRate, channels));
+      tempWavFh = await fs.promises.open(tempWavPath, 'w');
+      try {
+        await tempWavFh.write(buildWavHeader(0, sampleRate, channels), 0, 44, 0);
+      } catch (err) {
+        await tempWavFh.close().catch(() => {});
+        await fs.promises.unlink(tempWavPath).catch(() => {});
+        throw err;
+      }
     }
 
     const session = {
@@ -635,8 +742,11 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
       sampleRate,
       channels,
       tempWavPath,
-      tempWavFd,
+      tempWavFh,
       audioBytesWritten: 0,
+      wavWriteQueue: Promise.resolve(),
+      spawning: false,
+      spawnPromise: null,
       child: null,
       exitPromise: null,
       stderr: '',
@@ -644,7 +754,7 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     };
 
     if (!hasTempWav) {
-      spawnSessionProcess(session);
+      await spawnSessionProcess(session);
     }
 
     sessions.set(sessionId, session);
@@ -658,52 +768,63 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
   }
 
   function spawnSessionProcess(session) {
-    if (session.child) return;
-    if (session.tempWavFd !== null) {
-      fs.writeSync(
-        session.tempWavFd,
-        buildWavHeader(session.audioBytesWritten, session.sampleRate, session.channels),
-        0,
-        44,
-        0,
-      );
-      fs.closeSync(session.tempWavFd);
-      session.tempWavFd = null;
-    }
+    if (session.child) return Promise.resolve();
+    if (session.spawnPromise) return session.spawnPromise;
+    session.spawning = true;
+    session.spawnPromise = (async () => {
+      if (session.tempWavFh !== null) {
+        await session.wavWriteQueue;
+        if (session.canceled) throw new Error('Export canceled');
+        const fh = session.tempWavFh;
+        session.tempWavFh = null;
+        try {
+          const header = buildWavHeader(session.audioBytesWritten, session.sampleRate, session.channels);
+          await fh.write(header, 0, 44, 0);
+        } finally {
+          await fh.close().catch(() => {});
+        }
+      }
+      if (session.canceled) throw new Error('Export canceled');
 
-    const args = buildFfmpegArgs({
-      ...session.options,
-      audioInput: session.tempWavPath,
-      availableEncoders: session.caps.encoders,
-      tenBitEncoders: session.caps.tenBitEncoders,
-      encoder: (session.options.kind === 'audio' || session.options.kind === 'gif') ? undefined : session.selected.encoder,
-    });
+      const args = buildFfmpegArgs({
+        ...session.options,
+        audioInput: session.tempWavPath,
+        availableEncoders: session.caps.encoders,
+        tenBitEncoders: session.caps.tenBitEncoders,
+        encoder: (session.options.kind === 'audio' || session.options.kind === 'gif') ? undefined : session.selected.encoder,
+      });
 
-    const child = spawnFn(session.caps.ffmpegPath, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+      const child = spawnFn(session.caps.ffmpegPath, args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
 
-    child.stderr?.on('data', (d) => {
-      if (session.stderr.length < 16_384) session.stderr += d.toString();
-    });
+      child.stderr?.on('data', (d) => {
+        if (session.stderr.length < 16_384) session.stderr += d.toString();
+      });
 
-    session.exitPromise = new Promise((resolve, reject) => {
-      child.once('error', reject);
-      child.once('exit', (code, signal) => resolve({ code, signal }));
+      session.exitPromise = new Promise((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      });
+      session.child = child;
+    })().finally(() => {
+      session.spawning = false;
     });
-    session.child = child;
+    return session.spawnPromise;
   }
 
-  function cleanupTempWav(session) {
-    if (session.tempWavFd !== null) {
-      try { fs.closeSync(session.tempWavFd); } catch {}
-      session.tempWavFd = null;
+  async function cleanupTempWav(session) {
+    await session.wavWriteQueue?.catch(() => {});
+    if (session.tempWavFh !== null) {
+      const fh = session.tempWavFh;
+      session.tempWavFh = null;
+      await fh.close().catch(() => {});
     }
     if (session.tempWavPath) {
-      try {
-        if (fs.existsSync(session.tempWavPath)) fs.unlinkSync(session.tempWavPath);
-      } catch {}
+      const wavPath = session.tempWavPath;
+      session.tempWavPath = null;
+      await fs.promises.unlink(wavPath).catch(() => {});
     }
   }
 
@@ -712,7 +833,7 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     if (!session) throw new Error(`Unknown export session ${sessionId}`);
     if (session.canceled) throw new Error('Export canceled');
     if (!session.child) {
-      spawnSessionProcess(session);
+      await spawnSessionProcess(session);
     }
     await writeWithBackpressure(session.child.stdin, chunk);
     if (typeof progress === 'number' && Number.isFinite(progress)) {
@@ -725,12 +846,22 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     if (!session) throw new Error(`Unknown export session ${sessionId}`);
     if (session.canceled) throw new Error('Export canceled');
     if (session.tempWavPath) {
-      if (session.child || session.tempWavFd === null) {
+      if (session.child || session.spawning || session.tempWavFh === null) {
         throw new Error('Audio must be written before video frames');
       }
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      fs.writeSync(session.tempWavFd, buf);
-      session.audioBytesWritten += buf.length;
+      const runWrite = async () => {
+        if (session.canceled || !session.tempWavFh) throw new Error('Export canceled');
+        let written = 0;
+        while (written < buf.length) {
+          const res = await session.tempWavFh.write(buf, written, buf.length - written, 44 + session.audioBytesWritten);
+          written += res.bytesWritten;
+          session.audioBytesWritten += res.bytesWritten;
+        }
+      };
+      const next = session.wavWriteQueue.then(runWrite);
+      session.wavWriteQueue = next.catch(() => {});
+      await next;
     } else {
       await writeWithBackpressure(session.child.stdin, chunk);
     }
@@ -744,7 +875,7 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     if (!session) throw new Error(`Unknown export session ${sessionId}`);
     try {
       if (!session.child) {
-        spawnSessionProcess(session);
+        await spawnSessionProcess(session);
       }
       await endStream(session.child.stdin);
       const { code, signal } = await session.exitPromise;
@@ -758,7 +889,7 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
       const stat = fs.statSync(session.outputPath);
       return { outputPath: session.outputPath, size: stat.size };
     } finally {
-      cleanupTempWav(session);
+      await cleanupTempWav(session);
       safeSetProgress(session.win, -1);
       sessions.delete(sessionId);
     }
@@ -768,12 +899,13 @@ function createExportManager({ app, dialog, BrowserWindow, spawnFn = spawn, exec
     const session = sessions.get(sessionId);
     if (!session) return;
     session.canceled = true;
+    await session.spawnPromise?.catch(() => {});
     if (session.child) {
       try { session.child.stdin?.destroy(); } catch {}
       try { session.child.kill('SIGKILL'); } catch {}
       await session.exitPromise?.catch(() => {});
     }
-    cleanupTempWav(session);
+    await cleanupTempWav(session);
     try {
       if (session.outputPath && fs.existsSync(session.outputPath)) {
         fs.unlinkSync(session.outputPath);

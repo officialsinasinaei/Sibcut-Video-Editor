@@ -9,10 +9,7 @@ import {
   canEncodeAudio, canEncodeVideo,
 } from 'mediabunny';
 import { US } from '../lib/time.js';
-import { abortable } from '../lib/abort.js';
 import { projectDuration } from '../model/timeline.js';
-import { ensureLuts } from './luts.js';
-import { ensureCutout } from './cutout.js';
 import { audibleClips } from './scene.js';
 import { mixChunks, wavHeader, pcm16 } from './audio-mix.js';
 import { getExportStreamBridge } from '../desktop/bridge.js';
@@ -21,15 +18,16 @@ export * from './export-spec.js';
 export * from './frame-renderer.js';
 
 import {
-  AUDIO_BITRATE, AUDIO_FORMATS, CONTAINERS, DEFAULT_SETTINGS, PEOPLE_TOOLS_FAILED,
+  AUDIO_BITRATE, AUDIO_FORMATS, CONTAINERS, DEFAULT_SETTINGS,
   VIDEO_CODECS, WAV_MAX_US, WAV_TOO_LONG,
-  estimateSize, frameCount, frameTime, outputSize, safeFileName, videoBitrate,
+  estimateSize, frameCount, outputSize, safeFileName, videoBitrate,
 } from './export-spec.js';
 import {
-  FrameRenderer, abortError, checkAbort, preloadFonts, thumbnail, yieldToEventLoop,
-} from './frame-renderer.js';
-
-const rejectSkippedAudio = (_clip, error) => { throw error; };
+  checkAbort,
+  pumpAudioMix,
+  rejectSkippedAudio,
+  runExportSession,
+} from './export-runner.js';
 
 /* Encoder delay --------------------------------------------------------------- */
 
@@ -332,121 +330,103 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
   const fileTarget = sink.kind === 'file';
   const format = s.format === 'webm' ? new WebMOutputFormat() : s.format === 'mov' ? new MovOutputFormat({ fastStart: fileTarget ? 'reserve' : 'in-memory' }) : new Mp4OutputFormat({ fastStart: fileTarget ? 'reserve' : 'in-memory' });
   const output = new Output({ format, target: sink.target });
-  let renderer = null;
+  let videoSource = null;
+  let audioSource = null;
   let audioGen = null;
+  let audioAt = 0;
+  let audioDone = true;
+  let pushAudio = null;
+  const pumpAudio = async (untilSec) => {
+    while (!audioDone && audioAt < untilSec) {
+      checkAbort(signal);
+      const r = await audioGen.next();
+      checkAbort(signal);
+      if (r.done) {
+        audioDone = true;
+        break;
+      }
+      audioAt = await pushAudio(r.value.channels, r.value.frames);
+    }
+  };
   const started = performance.now();
-  try {
-    checkAbort(signal);
-    renderer = new FrameRenderer(project, library, width, height, { signal });
-    const videoSource = new CanvasSource(renderer.canvas, {
-      codec: s.codec,
-      quality: new Quality({ bitrate, bitrateMode: 'variable' }),
-      keyFrameInterval: 2,
-      latencyMode: 'quality',
-      hardwareAcceleration: hw ? 'prefer-hardware' : 'no-preference',
-    });
-    output.addVideoTrack(videoSource, { frameRate: fps, maximumPacketCount: total + 2 });
-    let audioSource = null;
-    if (audioCodec) {
-      audioSource = new AudioSampleSource({ codec: audioCodec, quality: new Quality({ bitrate: AUDIO_BITRATE[audioCodec] }) });
-      output.addAudioTrack(audioSource, { maximumPacketCount: Math.ceil(totalSamples / 480) + 64 });
-    }
-    output.setMetadataTags({ title: s.name || project.name, date: new Date() });
-    await output.start();
-    await abortable(() => preloadFonts(project), signal);
-    await abortable(() => ensureLuts(project, library).catch(() => {}), signal);
-    if (!(await abortable(() => ensureCutout(project, { retry: true }), signal))) throw new Error(PEOPLE_TOOLS_FAILED);
-
-    let audioAt = 0;
-    let audioDone = !audioSource;
-    const pushAudio = audioSource ? createPlanarAudioPusher(audioSource, sampleRate, audioLead) : null;
-    if (audioSource) audioGen = mixChunks(project, library, { end: duration, sampleRate, channels: 2, signal, onSkip: rejectSkippedAudio });
-    const pumpAudio = async (untilSec) => {
-      while (!audioDone && audioAt < untilSec) {
-        checkAbort(signal);
-        const r = await audioGen.next();
-        checkAbort(signal);
-        if (r.done) {
-          audioDone = true;
-          break;
-        }
-        const { channels, frames } = r.value;
-        audioAt = await pushAudio(channels, frames);
+  const { result: blob, elapsed } = await runExportSession({
+    project,
+    library,
+    width,
+    height,
+    fps,
+    total,
+    phase: 'video',
+    started,
+    signal,
+    onProgress,
+    beforeAssets: async (renderer) => {
+      videoSource = new CanvasSource(renderer.canvas, {
+        codec: s.codec,
+        quality: new Quality({ bitrate, bitrateMode: 'variable' }),
+        keyFrameInterval: 2,
+        latencyMode: 'quality',
+        hardwareAcceleration: hw ? 'prefer-hardware' : 'no-preference',
+      });
+      output.addVideoTrack(videoSource, { frameRate: fps, maximumPacketCount: total + 2 });
+      if (audioCodec) {
+        audioSource = new AudioSampleSource({ codec: audioCodec, quality: new Quality({ bitrate: AUDIO_BITRATE[audioCodec] }) });
+        output.addAudioTrack(audioSource, { maximumPacketCount: Math.ceil(totalSamples / 480) + 64 });
       }
-    };
-
-    let lastPreview = 0;
-    let lastYield = performance.now();
-    let lastReport = 0;
-    for (let i = 0; i < total; i++) {
+      output.setMetadataTags({ title: s.name || project.name, date: new Date() });
+      await output.start();
+    },
+    beforeFrames: async () => {
+      audioDone = !audioSource;
+      pushAudio = audioSource ? createPlanarAudioPusher(audioSource, sampleRate, audioLead) : null;
+      if (audioSource) audioGen = mixChunks(project, library, { end: duration, sampleRate, channels: 2, signal, onSkip: rejectSkippedAudio });
+    },
+    beforeRender: (_i, t) => pumpAudio(t / US + 1),
+    writeFrame: (i) => videoSource.add(i / fps, 1 / fps),
+    beforeFinalize: async () => {
+      await pumpAudio(Infinity);
       checkAbort(signal);
-      const t = frameTime(i, fps);
-      await pumpAudio(t / US + 1);
+      videoSource.close();
+      audioSource?.close();
+    },
+    finalize: async () => {
+      await output.finalize();
       checkAbort(signal);
-      await renderer.render(t);
-      checkAbort(signal);
-      await videoSource.add(i / fps, 1 / fps);
-      const now = performance.now();
-      if (onProgress && (now - lastReport > 100 || i === total - 1)) {
-        lastReport = now;
-        const elapsed = (now - started) / 1000;
-        const done = i + 1;
-        const progress = { phase: 'video', done, total, fraction: done / total, elapsed, remaining: (elapsed / done) * (total - done), fps: done / Math.max(0.001, elapsed) };
-        if (now - lastPreview > 500 || i === 0) {
-          lastPreview = now;
-          progress.preview = await thumbnail(renderer.canvas);
-        }
-        onProgress(progress);
-      }
-      if (now - lastYield > 12) {
-        await yieldToEventLoop();
-        lastYield = performance.now();
-      }
-    }
-    await pumpAudio(Infinity);
-    checkAbort(signal);
-    videoSource.close();
-    audioSource?.close();
-    onProgress?.({ phase: 'finalizing', done: total, total, fraction: 1, elapsed: (performance.now() - started) / 1000, remaining: 0 });
-    checkAbort(signal);
-    await output.finalize();
-    checkAbort(signal);
-    const mimeType = container.mime;
-    const blob = await sink.result(mimeType);
-    checkAbort(signal);
-    const elapsed = (performance.now() - started) / 1000;
-    const stats = sink.stats?.();
-    const savedPath = stats?.outputPath || sink.outputPath;
-    return {
-      kind: 'video',
-      blob,
-      ...(savedPath ? {
-        filePath: savedPath,
-        outputPath: savedPath,
-        ...(stats?.size != null ? { size: stats.size } : {}),
-      } : {}),
-      release: () => sink.discard(),
-      fileName: `${base}.${container.ext}`,
-      mimeType,
-      width,
-      height,
-      frames: total,
-      duration,
-      elapsed,
-      fps: total / elapsed,
-      codec: s.codec,
-      audioCodec,
-      bitrate,
-      hardware: hw,
-    };
-  } catch (err) {
-    if (output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
-    await sink.discard();
-    throw err;
-  } finally {
-    await audioGen?.return?.().catch(() => {});
-    await renderer?.dispose().catch(() => {});
-  }
+      return sink.result(container.mime);
+    },
+    onError: async () => {
+      if (output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
+      await sink.discard();
+    },
+    onFinally: async () => {
+      await audioGen?.return?.().catch(() => {});
+    },
+  });
+  const mimeType = container.mime;
+  const stats = sink.stats?.();
+  const savedPath = stats?.outputPath || sink.outputPath;
+  return {
+    kind: 'video',
+    blob,
+    ...(savedPath ? {
+      filePath: savedPath,
+      outputPath: savedPath,
+      ...(stats?.size != null ? { size: stats.size } : {}),
+    } : {}),
+    release: () => sink.discard(),
+    fileName: `${base}.${container.ext}`,
+    mimeType,
+    width,
+    height,
+    frames: total,
+    duration,
+    elapsed,
+    fps: total / elapsed,
+    codec: s.codec,
+    audioCodec,
+    bitrate,
+    hardware: hw,
+  };
 }
 
 async function exportAudio(project, library, s, duration, base, { onProgress, signal, forceTarget, outputPath, writable }) {
@@ -455,10 +435,6 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
   const sampleRate = 48000;
   const channels = 2;
   const started = performance.now();
-  const report = ({ done, total }) => {
-    const elapsed = (performance.now() - started) / 1000;
-    onProgress?.({ phase: 'audio', done, total, fraction: total ? done / total : 1, elapsed, remaining: done ? (elapsed / done) * (total - done) : 0 });
-  };
   let sink = null;
   const result = (blob) => {
     checkAbort(signal);
@@ -488,11 +464,10 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
     try {
       checkAbort(signal);
       await sink.write(wavHeader(totalFrames, channels, sampleRate));
-      for await (const chunk of mixChunks(project, library, { end: duration, sampleRate, channels, signal, onProgress: report, onSkip: rejectSkippedAudio })) {
-        checkAbort(signal);
-        await sink.write(pcm16(chunk.channels));
-        await yieldToEventLoop();
-      }
+      await pumpAudioMix(project, library, {
+        duration, sampleRate, channels, signal, started, onProgress,
+        onChunk: (chunk) => sink.write(pcm16(chunk.channels)),
+      });
       checkAbort(signal);
       await sink.finish();
       checkAbort(signal);
@@ -518,11 +493,10 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
     await output.start();
     const lead = await encoderDelay(f.codec, { sampleRate, numberOfChannels: channels });
     const pushAudio = createPlanarAudioPusher(source, sampleRate, lead);
-    for await (const chunk of mixChunks(project, library, { end: duration, sampleRate, channels, signal, onProgress: report, onSkip: rejectSkippedAudio })) {
-      checkAbort(signal);
-      await pushAudio(chunk.channels, chunk.frames);
-      await yieldToEventLoop();
-    }
+    await pumpAudioMix(project, library, {
+      duration, sampleRate, channels, signal, started, onProgress,
+      onChunk: (chunk) => pushAudio(chunk.channels, chunk.frames),
+    });
     source.close();
     checkAbort(signal);
     await output.finalize();

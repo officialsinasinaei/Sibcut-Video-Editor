@@ -157,6 +157,65 @@ describe('probeEncoders', () => {
     expect(caps.codecs).toContain('prores_hq');
     expect(caps.tenBitCodecs).toEqual(['hevc', 'prores', 'prores_hq']);
   });
+
+  it('hits disk cache with 0 extra spawns, invalidates on mtimeMs/size change, and recovers from corrupt/unwritable cache', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-probe-cache-'));
+    const fakeBin = path.join(tmpDir, 'ffmpeg.exe');
+    const cacheFile = path.join(tmpDir, 'cache', 'ffmpeg-encoders.json');
+    fs.writeFileSync(fakeBin, Buffer.from('binary-v1'));
+
+    const execMock = vi.fn(async (_bin, args) => {
+      if (args.includes('-encoders')) {
+        return { ok: true, stdout: ' V..... libx264\n A..... aac\n', stderr: '' };
+      }
+      return { ok: false, stdout: '', stderr: '' };
+    });
+
+    // Cold probe writes cache
+    const first = await probeEncoders(fakeBin, execMock, { cacheFile });
+    const callsAfterCold = execMock.mock.calls.length;
+    expect(first.available).toBe(true);
+    expect(callsAfterCold).toBeGreaterThan(0);
+    expect(fs.existsSync(cacheFile)).toBe(true);
+
+    // Warm probe hits disk cache with 0 extra spawns
+    const second = await probeEncoders(fakeBin, execMock, { cacheFile });
+    expect(second).toEqual(first);
+    expect(execMock).toHaveBeenCalledTimes(callsAfterCold);
+
+    // Changing binary size invalidates cache
+    fs.writeFileSync(fakeBin, Buffer.from('binary-v2-larger'));
+    await probeEncoders(fakeBin, execMock, { cacheFile });
+    expect(execMock.mock.calls.length).toBeGreaterThan(callsAfterCold);
+
+    // Changing only mtimeMs invalidates cache
+    const callsBeforeMtime = execMock.mock.calls.length;
+    const future = new Date(Date.now() + 60_000);
+    fs.utimesSync(fakeBin, future, future);
+    await probeEncoders(fakeBin, execMock, { cacheFile });
+    expect(execMock.mock.calls.length).toBeGreaterThan(callsBeforeMtime);
+
+    // Corrupt cache warns, re-probes, and rewrites valid cache
+    const callsBeforeCorrupt = execMock.mock.calls.length;
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    fs.writeFileSync(cacheFile, '{not-valid-json', 'utf8');
+    const recovered = await probeEncoders(fakeBin, execMock, { cacheFile });
+    expect(recovered.available).toBe(true);
+    expect(execMock.mock.calls.length).toBeGreaterThan(callsBeforeCorrupt);
+    expect(warnSpy).toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).caps.available).toBe(true);
+
+    // Unwritable cache path (path points to an existing directory) warns and still returns probed caps
+    const callsBeforeUnwritable = execMock.mock.calls.length;
+    const dirAsFile = path.join(tmpDir, 'blocked-cache');
+    fs.mkdirSync(dirAsFile);
+    const fallbackCaps = await probeEncoders(fakeBin, execMock, { cacheFile: dirAsFile });
+    expect(fallbackCaps.available).toBe(true);
+    expect(execMock.mock.calls.length).toBeGreaterThan(callsBeforeUnwritable);
+
+    warnSpy.mockRestore();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });
 
 describe('buildFfmpegArgs', () => {
@@ -598,6 +657,58 @@ describe('createExportManager pipe lifecycle & cancellation', () => {
     expect(res).toEqual({ outputPath: outPath, size: 6 });
     expect(fs.existsSync(wavPath)).toBe(false);
 
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('serializes concurrent async writeAudio calls before patching WAV header and spawning', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-ff-wav-seq-'));
+    const outPath = path.join(tmpDir, 'seq.mp4');
+    let wavBytesAtSpawn = null;
+    let wavPath = null;
+
+    const spawnFn = vi.fn((_bin, args) => {
+      wavPath = args[args.lastIndexOf('-i') + 1];
+      wavBytesAtSpawn = fs.readFileSync(wavPath);
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = vi.fn();
+      child.stdin.on('finish', () => {
+        queueMicrotask(() => child.emit('exit', 0, null));
+      });
+      return child;
+    });
+
+    const win = { isDestroyed: () => false, setProgressBar: vi.fn() };
+    const manager = createExportManager({ spawnFn, execFn: okExec });
+    const { sessionId } = await manager.startSession(win, {
+      kind: 'video',
+      outputPath: outPath,
+      width: 16,
+      height: 16,
+      fps: 30,
+      hasAudio: true,
+      sampleRate: 16000,
+      channels: 1,
+    });
+
+    const w1 = manager.writeAudio(sessionId, new Uint8Array([1, 2, 3, 4]));
+    const w2 = manager.writeAudio(sessionId, new Uint8Array([5, 6, 7, 8]));
+    const w3 = manager.writeAudio(sessionId, new Uint8Array([9, 10]));
+    await Promise.all([w1, w2, w3]);
+
+    await manager.writeVideo(sessionId, new Uint8Array(16 * 16 * 4), 1);
+    expect(wavBytesAtSpawn.length).toBe(44 + 10);
+    expect(wavBytesAtSpawn.readUInt32LE(4)).toBe(36 + 10);
+    expect(wavBytesAtSpawn.readUInt32LE(40)).toBe(10);
+    expect(wavBytesAtSpawn.readUInt16LE(22)).toBe(1);
+    expect(wavBytesAtSpawn.readUInt32LE(24)).toBe(16000);
+    expect([...wavBytesAtSpawn.subarray(44)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    fs.writeFileSync(outPath, Buffer.from('ok'));
+    await manager.finishSession(sessionId);
+    expect(fs.existsSync(wavPath)).toBe(false);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
