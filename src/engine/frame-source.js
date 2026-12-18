@@ -31,13 +31,14 @@ function releaseSnap(snap) {
 }
 
 function takeSnap(snap, fallbackTs) {
-  if (!snap?.canvas) return null;
+  const c = snap?.canvas;
+  if (!c || !(c.width > 0 && c.height > 0)) return null;
   if (snap.handedOut) {
-    const copy = cloneCanvasSnapshot(snap.canvas);
+    const copy = cloneCanvasSnapshot(c);
     return copy ? { canvas: copy, ts: snap.ts ?? fallbackTs } : null;
   }
   snap.handedOut = true;
-  return { canvas: snap.canvas, ts: snap.ts ?? fallbackTs };
+  return { canvas: c, ts: snap.ts ?? fallbackTs };
 }
 
 export class FrameSource {
@@ -264,7 +265,10 @@ export class FrameSource {
         e.exactLastSec = targetSec;
         const hit = e.exactCur || e.exactNext;
         if (hit?.canvas) {
-          return takeSnap(hit, targetSec);
+          const out = takeSnap(hit, targetSec);
+          if (out) return out;
+          if (hit === e.exactCur) e.exactCur = null;
+          else e.exactNext = null;
         }
       }
 
@@ -349,12 +353,7 @@ export class FrameSource {
           }
           const hit = cur || next;
           if (!hit?.canvas) return null;
-          if (hit.handedOut) {
-            const copy = cloneCanvasSnapshot(hit.canvas);
-            return copy ? { canvas: copy, ts: hit.ts } : null;
-          }
-          hit.handedOut = true;
-          return { canvas: hit.canvas, ts: hit.ts };
+          return takeSnap(hit, sec) || { jump: true };
         },
         async close() {
           if (closed) return;

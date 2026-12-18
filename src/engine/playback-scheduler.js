@@ -7,6 +7,7 @@ import { US, FRAME_SLACK, frameStartAt } from '../lib/time.js';
 import { evaluate } from './scene.js';
 import { MatteCache, clipNeedsPersonMatte } from './cutout.js';
 import { segmenterState, ready as segmenterReady } from '../media/segmenter.js';
+import { releaseCanvasSurface } from './playhead-cache.js';
 
 export const PREFETCH_AHEAD_FRAMES = 10;
 export const BUFFER_LEAD_FRAMES = 3;
@@ -126,12 +127,7 @@ export function createStreamPool(frames, maxPerAsset = 4) {
   };
 }
 
-function releaseCanvas(canvas) {
-  if (canvas) {
-    canvas.width = 0;
-    canvas.height = 0;
-  }
-}
+const releaseCanvas = releaseCanvasSurface;
 
 export class PlaybackScheduler {
   constructor(host) {

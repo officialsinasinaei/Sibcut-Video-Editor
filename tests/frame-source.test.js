@@ -167,3 +167,50 @@ describe('closing the frame source', () => {
     fs.dispose();
   });
 });
+
+describe('decodeExact transfer ownership', () => {
+  it('re-decodes instead of returning a dead 0x0 canvas after FrameCache evicts a handed-out snapshot', async () => {
+    const fs = new FrameSource({ blobFor: async () => new Blob(['x']) });
+    const asset = { id: 'evict-test' };
+    // Prime entry via _entry/_ready path using a fake exactSink with canvases()
+    const e = fs._entry(asset, 0);
+    await fs._ready(asset, e);
+    let opens = 0;
+    e.exactSink = {
+      canvases(sec) {
+        opens++;
+        const canvas = { width: 4, height: 4 };
+        let yielded = false;
+        return {
+          async next() {
+            if (yielded) return { done: true };
+            yielded = true;
+            return { done: false, value: { canvas, timestamp: sec } };
+          },
+          async return() {
+            return { done: true };
+          },
+        };
+      },
+      async getCanvas(sec) {
+        return { canvas: { width: 4, height: 4 }, timestamp: sec };
+      },
+    };
+
+    const res1 = await fs.decodeExact(asset, 1);
+    expect(res1?.canvas.width).toBe(4);
+    expect(res1?.canvas.height).toBe(4);
+    expect(opens).toBe(1);
+
+    // Simulate FrameCache eviction zeroing the transferred canvas backing store.
+    res1.canvas.width = 0;
+    res1.canvas.height = 0;
+
+    const res2 = await fs.decodeExact(asset, 1);
+    expect(res2?.canvas.width).toBe(4);
+    expect(res2?.canvas.height).toBe(4);
+    expect(res2.canvas).not.toBe(res1.canvas);
+    expect(opens).toBe(2);
+    fs.dispose();
+  });
+});
