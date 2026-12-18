@@ -233,6 +233,10 @@ function buildFfmpegArgs(options) {
     hasAudio = false,
     audioInput = null,
     audioFormat = 'wav',
+    audioBitrate = null,
+    audioChannels = null,
+    audioSampleRate = null,
+    gopSeconds = 2,
     sampleRate = 48000,
     channels = 2,
     availableEncoders = null,
@@ -335,18 +339,25 @@ function buildFfmpegArgs(options) {
   });
 
   if (codec !== 'prores' && codec !== 'prores_hq') {
-    args.push('-g', String(Math.max(1, Math.round(fps * 2))));
+    const gopSec = Number(gopSeconds) > 0 ? Number(gopSeconds) : 2;
+    args.push('-g', String(Math.max(1, Math.round(fps * gopSec))));
   }
 
   if (hasAudio && audioInput) {
+    if (audioChannels !== null && audioChannels !== undefined && Number(audioChannels) > 0) {
+      args.push('-ac', String(Math.round(Number(audioChannels))));
+    }
+    if (audioSampleRate !== null && audioSampleRate !== undefined && Number(audioSampleRate) > 0) {
+      args.push('-ar', String(Math.round(Number(audioSampleRate))));
+    }
     if (codec === 'prores' || codec === 'prores_hq') {
       args.push('-c:a', 'pcm_s24le');
     } else if (format === 'webm') {
-      args.push('-c:a', 'libopus', '-b:a', '160k');
+      args.push('-c:a', 'libopus', '-b:a', audioBitrate || '160k');
     } else if (format === 'mkv' && qualityMode === 'lossless') {
       args.push('-c:a', 'flac');
     } else {
-      args.push('-c:a', 'aac', '-b:a', '192k');
+      args.push('-c:a', 'aac', '-b:a', audioBitrate || '192k');
     }
   } else {
     args.push('-an');

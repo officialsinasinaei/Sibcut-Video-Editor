@@ -330,7 +330,7 @@ describe('Generate captions in the Captions tab', () => {
     }
   });
 
-  it('renders Auto-generate without Puter sign-in, exports 360p 10fps MP4 proxy, and copies the Gemini prompt', async () => {
+  it('renders offline tinyasr card and Gemini Web card, exports normal-FPS 360p MP4 proxy, and copies the Gemini prompt', async () => {
     setPref('captionOpts', {});
     const p = fixture();
     onMain(p, clip('video', 0, 6));
@@ -341,6 +341,8 @@ describe('Generate captions in the Captions tab', () => {
     document.body.append(tab.el);
 
     expect(tab.el.textContent).not.toContain('Sign in to generate captions');
+    expect(tab.el.textContent).toContain('Generate offline captions (Farsi / English)');
+    expect(tab.el.textContent).toContain('Or transcribe with Gemini Web');
     const geminiLink = tab.el.querySelector('a[href="https://gemini.google.com/app"]');
     expect(geminiLink).toBeTruthy();
 
@@ -362,7 +364,7 @@ describe('Generate captions in the Captions tab', () => {
     expect(exportProject).toHaveBeenCalledWith(
       expect.any(Object),
       ctx.library,
-      expect.objectContaining({ format: 'mp4', codec: 'avc', resolution: 360, fps: 10, bitrate: 'small', includeAudio: true }),
+      expect.objectContaining({ format: 'mp4', codec: 'avc', resolution: 360, fps: 30, bitrate: 'small', includeAudio: true }),
       expect.objectContaining({ kind: 'video', target: 'memory' }),
     );
     const proxyBlob = createObjectURL.mock.calls[0][0];

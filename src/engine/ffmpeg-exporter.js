@@ -331,6 +331,45 @@ async function exportGifSessionWithFfmpeg(bridge, project, library, s, duration,
   };
 }
 
+export function geminiProxyFps(project) {
+  const src = Number(project?.settings?.fps) || 30;
+  return Math.max(1, Math.min(30, Math.round(src)));
+}
+
+export function geminiProxySettings(project) {
+  return {
+    format: 'mp4',
+    codec: 'avc',
+    resolution: 360,
+    fps: geminiProxyFps(project),
+    bitrate: 'small',
+    qualityMode: 'crf',
+    crf: 34,
+    speedPreset: 'fastest',
+    encoderBackend: 'ffmpeg_sw',
+    gopSeconds: 4,
+    includeAudio: true,
+    audioOptional: true,
+    audioBitrate: '32k',
+    audioChannels: 1,
+    audioSampleRate: 16000,
+    sampleRate: 16000,
+    channels: 1,
+  };
+}
+
+export async function exportProxyWithFfmpeg(project, library, { fileName = 'captions-proxy.mp4', onProgress, signal } = {}) {
+  const bridge = getFfmpegExportBridge();
+  if (!bridge?.proxyTempPath) throw new Error('Native FFmpeg proxy export is unavailable.');
+  const outputPath = await bridge.proxyTempPath(fileName);
+  return exportWithFfmpeg(project, library, geminiProxySettings(project), {
+    kind: 'video',
+    outputPath,
+    onProgress,
+    signal,
+  });
+}
+
 async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outputPath, { onProgress, signal }) {
   const container = CONTAINERS[s.format];
   if (!container) throw new Error(`Unknown format ${s.format}`);
@@ -340,8 +379,8 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
   const { width, height } = outputSize(project.settings.width, project.settings.height, s.resolution);
   const bitrate = videoBitrate({ width, height, fps, codec: s.codec, level: s.bitrate, customMbps: s.customMbps });
   const total = frameCount(duration, fps);
-  const sampleRate = 48000;
-  const channels = 2;
+  const sampleRate = Number(s.sampleRate) > 0 ? Math.round(Number(s.sampleRate)) : 48000;
+  const channels = Number(s.channels) > 0 ? Math.round(Number(s.channels)) : 2;
   const hasAudio = Boolean(s.includeAudio && audibleClips(project).length);
   const bitDepth = (s.codec === 'prores' || s.codec === 'prores_hq' || Number(s.bitDepth) === 10) ? 10 : 8;
 
@@ -368,9 +407,13 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
       speedPreset: s.speedPreset || 'balanced',
       bitDepth,
       encoderBackend: s.encoderBackend || 'auto',
+      gopSeconds: s.gopSeconds ?? 2,
       pixelFormat: 'rgba',
       flipY: true,
       hasAudio,
+      audioBitrate: s.audioBitrate ?? null,
+      audioChannels: s.audioChannels ?? null,
+      audioSampleRate: s.audioSampleRate ?? null,
       sampleRate,
       channels,
       title: s.name || project.name,
@@ -396,7 +439,7 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
           channels,
           signal,
           onProgress: reportAudio,
-          onSkip: rejectSkippedAudio,
+          onSkip: s.audioOptional ? () => {} : rejectSkippedAudio,
         })) {
           checkAbort(signal);
           const pcm = pcm16(chunk.channels);

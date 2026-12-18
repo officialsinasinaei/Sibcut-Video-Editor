@@ -17,6 +17,7 @@
     "build:desktop:nsis": "node tools/check-desktop-lock.mjs && npm run build && electron-builder --win nsis --x64 --publish never",
     "build:desktop:release": "npm run build && electron-builder --win nsis --x64 --publish always",
     "fetch:ffmpeg": "node tools/fetch-ffmpeg.mjs",
+    "fetch:tinyasr": "node tools/fetch-tinyasr.mjs",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -80,6 +81,14 @@
         "to": "models",
         "filter": [
           "ppmattingv2-human.onnx"
+        ]
+      },
+      {
+        "from": "build/tinyasr",
+        "to": "models/tinyasr",
+        "filter": [
+          "fa.tzf",
+          "silero_vad.onnx"
         ]
       }
     ],

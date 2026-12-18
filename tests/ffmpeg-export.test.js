@@ -1149,3 +1149,73 @@ describe('exportWithFfmpeg renderer pre-mix ordering', () => {
     vi.doUnmock('../src/engine/cutout.js');
   });
 });
+
+describe('Gemini Web normal-FPS tiny proxy args', () => {
+  it('supports optional audioBitrate, audioChannels, audioSampleRate, and gopSeconds while keeping defaults unchanged', () => {
+    const def = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\default.mp4',
+      fps: 30,
+      hasAudio: true,
+      audioInput: 'C:\\tmp\\a.wav',
+      availableEncoders: ['libx264'],
+    });
+    expect(def.slice(def.indexOf('-g'), def.indexOf('-g') + 2)).toEqual(['-g', '60']);
+    expect(def.slice(def.indexOf('-b:a'), def.indexOf('-b:a') + 2)).toEqual(['-b:a', '192k']);
+    expect(def).not.toContain('-ac');
+    expect(def).not.toContain('-ar');
+
+    const proxy = buildFfmpegArgs({
+      kind: 'video',
+      outputPath: 'C:\\out\\proxy.mp4',
+      width: 640,
+      height: 360,
+      fps: 30,
+      codec: 'avc',
+      format: 'mp4',
+      qualityMode: 'crf',
+      crf: 34,
+      speedPreset: 'fastest',
+      encoderBackend: 'ffmpeg_sw',
+      gopSeconds: 4,
+      hasAudio: true,
+      audioInput: 'C:\\tmp\\p.wav',
+      audioBitrate: '32k',
+      audioChannels: 1,
+      audioSampleRate: 16000,
+      availableEncoders: ['h264_nvenc', 'libx264'],
+    });
+    expect(proxy).toContain('libx264');
+    expect(proxy.slice(proxy.indexOf('-crf'), proxy.indexOf('-crf') + 2)).toEqual(['-crf', '34']);
+    expect(proxy.slice(proxy.indexOf('-preset'), proxy.indexOf('-preset') + 2)).toEqual(['-preset', 'veryfast']);
+    expect(proxy.slice(proxy.indexOf('-g'), proxy.indexOf('-g') + 2)).toEqual(['-g', '120']);
+    expect(proxy.slice(proxy.indexOf('-ac'), proxy.indexOf('-ac') + 2)).toEqual(['-ac', '1']);
+    expect(proxy.slice(proxy.indexOf('-ar'), proxy.indexOf('-ar') + 2)).toEqual(['-ar', '16000']);
+    expect(proxy.slice(proxy.indexOf('-b:a'), proxy.indexOf('-b:a') + 2)).toEqual(['-b:a', '32k']);
+    expect(proxy).toContain('+faststart');
+    expect(proxy).not.toContain('zerolatency');
+  });
+
+  it('caps geminiProxyFps at 30 and builds deterministic tiny proxy settings', async () => {
+    const { geminiProxyFps, geminiProxySettings } = await import('../src/engine/ffmpeg-exporter.js');
+    expect(geminiProxyFps({ settings: { fps: 24 } })).toBe(24);
+    expect(geminiProxyFps({ settings: { fps: 25 } })).toBe(25);
+    expect(geminiProxyFps({ settings: { fps: 29.97 } })).toBe(30);
+    expect(geminiProxyFps({ settings: { fps: 30 } })).toBe(30);
+    expect(geminiProxyFps({ settings: { fps: 60 } })).toBe(30);
+    expect(geminiProxySettings({ settings: { fps: 60 } })).toMatchObject({
+      format: 'mp4',
+      codec: 'avc',
+      resolution: 360,
+      fps: 30,
+      qualityMode: 'crf',
+      crf: 34,
+      speedPreset: 'fastest',
+      encoderBackend: 'ffmpeg_sw',
+      gopSeconds: 4,
+      audioBitrate: '32k',
+      audioChannels: 1,
+      audioSampleRate: 16000,
+    });
+  });
+});

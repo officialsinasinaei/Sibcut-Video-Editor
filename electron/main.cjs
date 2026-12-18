@@ -9,6 +9,7 @@ const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
 const { registerExportStreamIpc } = require('./export-stream.cjs');
 const { registerUpdaterIpc } = require('./updater.cjs');
 const { registerCutoutIpc } = require('./cutout-ipc.cjs');
+const { registerModelsIpc } = require('./models-ipc.cjs');
 const {
   parseLaunchArgs,
   createLaunchCoordinator,
@@ -317,14 +318,31 @@ function registerIpcHandlers() {
   }));
 
   ipcMain.handle('sibcut:clipboard-copy-file', async (_event, payload = {}) => {
-    const raw = payload?.bytes;
-    const bytes = raw instanceof Uint8Array ? raw : ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : raw instanceof ArrayBuffer ? new Uint8Array(raw) : null;
-    if (!bytes || !bytes.byteLength) throw new Error('Audio bytes are required.');
     const safeName = path.basename(String(payload?.fileName || 'audio.wav')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'audio.wav';
     const dir = path.join(app.getPath('temp'), 'sibcut-clipboard');
     await fs.promises.mkdir(dir, { recursive: true });
     const filePath = path.join(dir, safeName);
-    await fs.promises.writeFile(filePath, bytes);
+
+    if (typeof payload?.sourcePath === 'string' && payload.sourcePath) {
+      const proxyRoot = path.resolve(app.getPath('temp'), 'sibcut-proxy');
+      const resolvedSrc = path.resolve(payload.sourcePath);
+      if (!resolvedSrc.startsWith(proxyRoot + path.sep)) {
+        throw new Error('Clipboard source file must reside in the proxy temp directory.');
+      }
+      try {
+        await fs.promises.rename(resolvedSrc, filePath);
+      } catch (err) {
+        if (err?.code !== 'EXDEV' && err?.code !== 'EPERM') throw err;
+        await fs.promises.copyFile(resolvedSrc, filePath);
+        await fs.promises.unlink(resolvedSrc).catch(() => {});
+      }
+    } else {
+      const raw = payload?.bytes;
+      const bytes = raw instanceof Uint8Array ? raw : ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : raw instanceof ArrayBuffer ? new Uint8Array(raw) : null;
+      if (!bytes || !bytes.byteLength) throw new Error('Audio bytes are required.');
+      await fs.promises.writeFile(filePath, bytes);
+    }
+
     if (process.platform === 'win32') {
       await new Promise((resolve, reject) => {
         execFile(
@@ -339,6 +357,13 @@ function registerIpcHandlers() {
     return { ok: false, filePath };
   });
 
+  ipcMain.handle('sibcut:ffmpeg-proxy-temp-path', async (_event, fileName) => {
+    const safeName = path.basename(String(fileName || 'captions-proxy.mp4')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'captions-proxy.mp4';
+    const proxyDir = path.join(app.getPath('temp'), 'sibcut-proxy');
+    await fs.promises.mkdir(proxyDir, { recursive: true });
+    return path.join(proxyDir, `${Date.now()}-${safeName}`);
+  });
+
   mediaHandlers = registerMediaIpc(ipcMain);
   storageHandlers = registerStorageIpc(ipcMain, {
     onProjectRead: (content) => allowProjectMediaPaths(mediaHandlers, content),
@@ -347,6 +372,7 @@ function registerIpcHandlers() {
   exportStreamManager = registerExportStreamIpc({ ipcMain, BrowserWindow });
   registerUpdaterIpc({ ipcMain, app, dialog, getMainWindow: () => mainWindow });
   cutoutController = registerCutoutIpc({ ipcMain, app });
+  registerModelsIpc({ ipcMain, app });
 
   ipcMain.handle('sibcut:launch-consume-pending', () => {
     const pending = launchCoordinator.consumePending();

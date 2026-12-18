@@ -4,11 +4,13 @@ import * as T from '../../model/timeline.js';
 import { sliderField } from '../controls.js';
 import { toast } from '../dialog.js';
 import {
-  groupWords, lineCharsFor, parseSubtitles, segmentsToWords, subtitleText, errorMessage,
+  STT_RATE, groupWords, lineCharsFor, mixdown, parseSubtitles, segmentsToWords, subtitleText, errorMessage,
 } from '../../media/transcribe.js';
+import { transcribeWithTinyasr } from '../../media/tinyasr.js';
 import { downloadBlob } from '../../storage/bundle.js';
-import { getDesktopClipboard } from '../../desktop/bridge.js';
+import { getDesktopClipboard, getFfmpegExportBridge } from '../../desktop/bridge.js';
 import { exportProject } from '../../engine/exporter.js';
+import { exportProxyWithFfmpeg, geminiProxyFps, isNativeFfmpegAvailable } from '../../engine/ffmpeg-exporter.js';
 
 export const GEMINI_APP_URL = 'https://gemini.google.com/app';
 export const GEMINI_SRT_PROMPT = [
@@ -32,12 +34,24 @@ async function deliverMediaFile(blob, filename) {
   return 'download';
 }
 
-function formatRangeTime(sec) {
-  const total = Math.max(0, Math.round(sec));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
+function progressFraction(p) {
+  const val = typeof p === 'number' ? p : p?.fraction;
+  return Number.isFinite(val) ? Math.max(0, Math.min(1, val)) : 0;
+}
+
+function buildGroupedCues(cues, opts, width, { clampWords, resolvePreset }) {
+  const effectivePreset = resolvePreset(opts.preset, { font: opts.font, fontSize: opts.fontSize, fontWeight: opts.fontWeight });
+  const lineChars = lineCharsFor(effectivePreset, width);
+  const maxW = clampWords(opts.maxWords);
+  const maxChars = Math.min(lineChars * 2, 84);
+  const isWordByWord = cues.every((c) => String(c.text || '').trim().split(/\s+/).filter(Boolean).length <= 1);
+  if (isWordByWord) {
+    return groupWords(segmentsToWords(cues), { maxWords: maxW, maxChars, maxGap: 0.8 });
+  }
+  if (cues.some((c) => String(c.text || '').trim().split(/\s+/).filter(Boolean).length > maxW)) {
+    return cues.flatMap((c) => groupWords(segmentsToWords([c]), { maxWords: maxW, maxChars, maxGap: 0.8 }));
+  }
+  return cues;
 }
 
 export function createAutoPanel(ctx, opts, save, deps) {
@@ -56,15 +70,39 @@ export function createAutoPanel(ctx, opts, save, deps) {
       save();
     },
   });
-  const canCopyAudio = Boolean(getDesktopClipboard()?.copyFile);
-  const exportBtn = h('button.btn.primary.block', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 16), canCopyAudio ? 'Copy video proxy' : 'Export video proxy (.mp4)');
+
+  // Primary card: Offline tinyasr (Farsi + English code-switching)
+  const offlineBtn = h('button.btn.primary.block', { type: 'button' }, icon('captions', 16), 'Generate offline captions');
+  const OFFLINE_STEPS = ['Mixing audio', 'Transcribing offline', 'Adding captions'];
+  const PROXY_STEPS = ['Rendering proxy', 'Copying video'];
+  let activeProg = stepProgress(OFFLINE_STEPS, 'Generating offline captions');
+  let activeCancelFocus = offlineBtn;
+  let activeCancelMsg = 'Caption generation cancelled.';
+  const progSlotOffline = h('div.cap-prog-slot');
+  const progSlotProxy = h('div.cap-prog-slot');
+  progSlotOffline.append(activeProg.el);
+
+  function activateProgress(steps, label, slot, focusTarget, cancelMessage) {
+    const next = stepProgress(steps, label);
+    next.cancel.addEventListener('click', () => {
+      const hadFocus = next.el.contains(document.activeElement);
+      cancelJob(activeCancelMsg, hadFocus ? activeCancelFocus : null);
+    });
+    activeProg.el.remove();
+    activeProg = next;
+    activeCancelFocus = focusTarget;
+    activeCancelMsg = cancelMessage;
+    slot.replaceChildren(next.el);
+    next.el.hidden = false;
+    next.setStep(0, 0);
+    return next;
+  }
+
+  // Secondary card: Gemini Web proxy + SRT paste/drop
+  const canCopyProxy = Boolean(getDesktopClipboard()?.copyFile);
+  const exportBtn = h('button.btn.block', { type: 'button' }, icon(canCopyProxy ? 'copy' : 'download', 16), canCopyProxy ? 'Copy video proxy' : 'Export video proxy (.mp4)');
   const copyBtn = h('button.btn.block', { type: 'button' }, icon('copy', 16), 'Copy prompt');
   const openGemini = h('a.btn.block', { href: GEMINI_APP_URL, target: '_blank', rel: 'noopener noreferrer' }, icon('share', 16), 'Open Gemini');
-
-  const partsList = h('div.cap-parts', { hidden: true, role: 'list', 'aria-label': 'Audio parts' });
-  const partSelectId = `cap-part-${Math.random().toString(36).slice(2, 7)}`;
-  const partSelect = h('select.select.cap-part-select', { id: partSelectId });
-  const partField = h('div.field.select-field.cap-part-field', { hidden: true }, h('label.field-label', { for: partSelectId }, 'Audio part'), partSelect);
 
   const pasteInput = h('textarea.cap-paste', {
     rows: 4,
@@ -75,75 +113,13 @@ export function createAutoPanel(ctx, opts, save, deps) {
   const loadBtn = h('button.btn.small', { type: 'button' }, icon('import', 14), 'Load .srt / .vtt');
   const applyBtn = h('button.btn.primary.block', { type: 'button' }, icon('captions', 16), 'Apply captions');
 
-  const STEPS = ['Rendering proxy', 'Copying video'];
-  const { el: progress, cancel, setStep } = stepProgress(STEPS, 'Preparing video proxy');
   let job = null;
   let picker = null;
   let disposed = false;
-  let parts = [];
-  let partsSource = null;
-  let activePartIndex = 0;
   const current = (task) => !disposed && job === task && !task.controller.signal.aborted && editingContext(store) === task.source;
 
-  function syncActivePartRow() {
-    for (const row of partsList.querySelectorAll('.cap-part-row')) {
-      row.classList.toggle('active', Number(row.dataset.part) === activePartIndex);
-    }
-  }
-
-  function setParts(nextParts, source) {
-    parts = nextParts;
-    partsSource = source;
-    activePartIndex = 0;
-    const multi = parts.length > 1;
-    partsList.hidden = !multi;
-    partField.hidden = !multi;
-    if (!multi) {
-      partsList.replaceChildren();
-      partSelect.replaceChildren();
-      return;
-    }
-    const rows = [];
-    const options = [];
-    for (const p of parts) {
-      const range = `${formatRangeTime(p.offset)} – ${formatRangeTime(p.end)}`;
-      const partActionBtn = h('button.btn.small', { type: 'button' }, icon(canCopyAudio ? 'copy' : 'download', 14), canCopyAudio ? 'Copy' : 'Download');
-      partActionBtn.addEventListener('click', async () => {
-        try {
-          const via = await deliverMediaFile(p.wav, p.filename);
-          activePartIndex = p.index;
-          partSelect.value = String(p.index);
-          syncActivePartRow();
-          toast(via === 'clipboard' ? `Part ${p.index + 1} (${range}) copied. Paste it in Gemini.` : `Part ${p.index + 1} (${range}) downloaded.`, { kind: 'info' });
-        } catch (err) {
-          toast(errorMessage(err, "Couldn't copy media."), { kind: 'error' });
-        }
-      });
-      rows.push(h('div.cap-part-row', { role: 'listitem', 'data-part': String(p.index) },
-        h('div.cap-part-info',
-          h('span.cap-part-name', `Part ${p.index + 1}`),
-          h('span.cap-part-range', range),
-        ),
-        partActionBtn,
-      ));
-      options.push(h('option', { value: String(p.index) }, `Part ${p.index + 1} (${range})`));
-    }
-    partsList.replaceChildren(...rows);
-    partSelect.replaceChildren(...options);
-    partSelect.value = '0';
-    syncActivePartRow();
-  }
-
-  partSelect.addEventListener('change', () => {
-    activePartIndex = Number(partSelect.value) || 0;
-    syncActivePartRow();
-  });
-
-  const offPartsContext = store.on('change', () => {
-    if (parts.length && editingContext(store) !== partsSource) setParts([], null);
-  });
-
   function setBusy(busy) {
+    offlineBtn.disabled = busy;
     exportBtn.disabled = busy;
     applyBtn.disabled = busy;
     loadBtn.disabled = busy;
@@ -155,7 +131,7 @@ export function createAutoPanel(ctx, opts, save, deps) {
     if (job !== task) return;
     job = null;
     setBusy(false);
-    progress.hidden = true;
+    activeProg.el.hidden = true;
   }
 
   function cancelJob(message, focusTarget = null) {
@@ -176,9 +152,95 @@ export function createAutoPanel(ctx, opts, save, deps) {
     return task;
   }
 
-  cancel.addEventListener('click', () => {
-    const hadFocus = progress.contains(document.activeElement);
-    cancelJob('Audio export cancelled.', hadFocus ? exportBtn : null);
+  async function commitCues(cues, task, { focusTarget, hadFocus, successMessage, onApplied, label = 'Import captions', alreadyGrouped = false }) {
+    const mode = await askReplace(store, { signal: task.controller.signal });
+    if (!mode || !current(task)) {
+      finish(task);
+      if (!disposed && hadFocus && editingContext(store) === task.source) focusTarget.focus();
+      return 0;
+    }
+    const grouped = alreadyGrouped ? cues : buildGroupedCues(cues, opts, store.project.settings.width, { clampWords, resolvePreset });
+    const n = applyCaptions(ctx, grouped, {
+      mode,
+      preset: opts.preset,
+      position: opts.position,
+      font: opts.font,
+      fontWeight: opts.fontWeight,
+      fontSize: opts.fontSize,
+      wrap: true,
+      label,
+      captionStyle: opts.captionStyle,
+    });
+    if (!n) {
+      toast('No valid timed captions were found.', { kind: 'error' });
+      return 0;
+    }
+    onApplied?.();
+    toast(successMessage(n), { kind: 'success' });
+    return n;
+  }
+
+  offlineBtn.addEventListener('click', async () => {
+    if (job || disposed) return;
+    if (T.projectDuration(store.project) <= 0) {
+      toast('The timeline is empty. Add some media first.', { kind: 'info' });
+      return;
+    }
+    const task = beginJob(CONTEXT_CHANGED);
+    const { signal } = task.controller;
+    const hadFocus = document.activeElement === offlineBtn;
+    setBusy(true);
+    const prog = activateProgress(OFFLINE_STEPS, 'Generating offline captions', progSlotOffline, offlineBtn, 'Caption generation cancelled.');
+    announce(OFFLINE_STEPS[0]);
+    try {
+      const project = structuredClone(store.project);
+      const pcm = await mixdown(project, ctx.library, {
+        scope: 'all',
+        sampleRate: STT_RATE,
+        signal,
+        onProgress: (f) => { if (current(task)) prog.setStep(0, progressFraction(f)); },
+      });
+      if (!current(task)) return;
+
+      prog.setStep(1, 0);
+      announce(OFFLINE_STEPS[1]);
+      const { words: recognized } = await transcribeWithTinyasr(pcm, {
+        langs: 'fa',
+        signal,
+        onProgress: (f) => { if (current(task)) prog.setStep(1, progressFraction(f)); },
+      });
+      if (!current(task)) return;
+      if (!recognized.length) {
+        toast('No speech was detected in this timeline.', { kind: 'info' });
+        return;
+      }
+
+      prog.setStep(2, 0.5);
+      announce(OFFLINE_STEPS[2]);
+      const effectivePreset = resolvePreset(opts.preset, { font: opts.font, fontSize: opts.fontSize, fontWeight: opts.fontWeight });
+      const lineChars = lineCharsFor(effectivePreset, project.settings.width);
+      const grouped = groupWords(recognized, {
+        maxWords: clampWords(opts.maxWords),
+        maxChars: Math.min(lineChars * 2, 84),
+        maxGap: 0.8,
+      });
+      await commitCues(grouped, task, {
+        focusTarget: offlineBtn,
+        hadFocus,
+        label: 'Generate captions',
+        alreadyGrouped: true,
+        successMessage: (n) => `Generated ${n} offline caption${n === 1 ? '' : 's'}.`,
+      });
+    } catch (err) {
+      if (!current(task)) return;
+      if (err?.name === 'AbortError') toast(err.message || 'Captions cancelled.', { kind: 'info' });
+      else {
+        console.error(err);
+        toast(errorMessage(err, "Couldn't generate offline captions."), { kind: 'error' });
+      }
+    } finally {
+      finish(task);
+    }
   });
 
   exportBtn.addEventListener('click', async () => {
@@ -190,25 +252,43 @@ export function createAutoPanel(ctx, opts, save, deps) {
     const task = beginJob(CONTEXT_CHANGED);
     const { signal } = task.controller;
     setBusy(true);
-    progress.hidden = false;
-    setStep(0, 0);
-    announce(STEPS[0]);
+    const prog = activateProgress(PROXY_STEPS, 'Preparing video proxy', progSlotProxy, exportBtn, 'Video proxy export cancelled.');
+    announce(PROXY_STEPS[0]);
     try {
       const project = structuredClone(store.project);
-      const res = await exportProject(
-        project,
-        ctx.library,
-        { format: 'mp4', codec: 'avc', resolution: 360, fps: 10, bitrate: 'small', includeAudio: true, audioOptional: true },
-        { kind: 'video', target: 'memory', signal, onProgress: (f) => { if (current(task)) setStep(0, Math.min(1, f)); } },
-      );
-      if (!current(task)) return;
-      setParts([], null);
-      setStep(1, 0.5);
-      announce(STEPS[1]);
       const baseName = store.project.name || 'captions';
-      const via = await deliverMediaFile(res.blob, `${baseName}-proxy.mp4`);
+      const proxyName = `${baseName}-proxy.mp4`;
+      const clipBridge = getDesktopClipboard();
+      const ffBridge = getFfmpegExportBridge();
+      let via;
+
+      if (isNativeFfmpegAvailable() && ffBridge?.proxyTempPath && clipBridge?.copyFile) {
+        const res = await exportProxyWithFfmpeg(project, ctx.library, {
+          fileName: proxyName,
+          signal,
+          onProgress: (p) => { if (current(task)) prog.setStep(0, progressFraction(p)); },
+        });
+        if (!current(task)) return;
+        prog.setStep(1, 0.5);
+        announce(PROXY_STEPS[1]);
+        const copied = await clipBridge.copyFile({ sourcePath: res.filePath, fileName: proxyName });
+        if (!copied?.ok) throw new Error("Couldn't copy video proxy to the Windows clipboard.");
+        via = 'clipboard';
+      } else {
+        const res = await exportProject(
+          project,
+          ctx.library,
+          { format: 'mp4', codec: 'avc', resolution: 360, fps: geminiProxyFps(project), bitrate: 'small', includeAudio: true, audioOptional: true },
+          { kind: 'video', target: 'memory', signal, onProgress: (p) => { if (current(task)) prog.setStep(0, progressFraction(p)); } },
+        );
+        if (!current(task)) return;
+        prog.setStep(1, 0.5);
+        announce(PROXY_STEPS[1]);
+        via = await deliverMediaFile(res.blob, proxyName);
+      }
+
       if (!current(task)) return;
-      setStep(1, 1);
+      prog.setStep(1, 1);
       toast(via === 'clipboard' ? 'Video proxy copied. Press Ctrl+V in Gemini with the copied prompt.' : 'Video proxy exported. Upload it to Gemini with the copied prompt.', { kind: 'success' });
     } catch (err) {
       if (!current(task)) return;
@@ -226,54 +306,12 @@ export function createAutoPanel(ctx, opts, save, deps) {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(GEMINI_SRT_PROMPT);
-      toast('Prompt copied. Paste it with your audio in Gemini.', { kind: 'success' });
+      toast('Prompt copied. Paste it with your video in Gemini.', { kind: 'success' });
       announce('Prompt copied');
     } catch {
       toast("Couldn't copy the prompt. Check clipboard permissions.", { kind: 'error' });
     }
   });
-
-  async function commitCues(cues, task, { focusTarget, hadFocus, successMessage, onApplied, offset = 0 }) {
-    const mode = await askReplace(store, { signal: task.controller.signal });
-    if (!mode || !current(task)) {
-      finish(task);
-      if (!disposed && hadFocus && editingContext(store) === task.source) focusTarget.focus();
-      return;
-    }
-    const effectivePreset = resolvePreset(opts.preset, { font: opts.font, fontSize: opts.fontSize, fontWeight: opts.fontWeight });
-    const lineChars = lineCharsFor(effectivePreset, store.project.settings.width);
-    const maxW = clampWords(opts.maxWords);
-    const maxChars = Math.min(lineChars * 2, 84);
-    const isWordByWord = cues.every((c) => String(c.text || '').trim().split(/\s+/).filter(Boolean).length <= 1);
-    let grouped = cues;
-    if (isWordByWord) {
-      grouped = groupWords(segmentsToWords(cues), { maxWords: maxW, maxChars, maxGap: 0.8 });
-    } else if (cues.some((c) => String(c.text || '').trim().split(/\s+/).filter(Boolean).length > maxW)) {
-      grouped = cues.flatMap((c) => groupWords(segmentsToWords([c]), { maxWords: maxW, maxChars, maxGap: 0.8 }));
-    }
-    const n = applyCaptions(ctx, grouped, {
-      mode,
-      preset: opts.preset,
-      position: opts.position,
-      font: opts.font,
-      fontWeight: opts.fontWeight,
-      fontSize: opts.fontSize,
-      wrap: true,
-      label: 'Import captions',
-      captionStyle: opts.captionStyle,
-      offset,
-    });
-    if (!n) {
-      toast('No valid timed captions were found.', { kind: 'error' });
-      return;
-    }
-    onApplied?.();
-    toast(successMessage(n), { kind: 'success' });
-  }
-
-  function currentPartOffset() {
-    return parts.length > 1 && editingContext(store) === partsSource ? (parts[activePartIndex]?.offset ?? 0) : 0;
-  }
 
   async function runImportJob({
     existingTask = null,
@@ -287,7 +325,6 @@ export function createAutoPanel(ctx, opts, save, deps) {
     onApplied,
   }) {
     if (disposed || (!existingTask && job)) return;
-    const offset = currentPartOffset();
     const task = existingTask || beginJob(cancelMessage);
     if (reading) task.reading = true;
     const hadFocus = document.activeElement === focusTarget;
@@ -299,7 +336,7 @@ export function createAutoPanel(ctx, opts, save, deps) {
         toast(emptyMessage, { kind: 'error' });
         return;
       }
-      await commitCues(resolvedCues, task, { focusTarget, hadFocus, offset, successMessage, onApplied });
+      await commitCues(resolvedCues, task, { focusTarget, hadFocus, successMessage, onApplied });
     } finally {
       finish(task);
     }
@@ -381,25 +418,27 @@ export function createAutoPanel(ctx, opts, save, deps) {
   });
 
   const el = h('div.cap-form',
-    h('p.asset-hint', canCopyAudio
-      ? 'Copy a fast 360p video proxy of your timeline, paste it into Gemini with the prompt, then paste or drop the .srt output below.'
-      : 'Export a fast 360p video proxy of your timeline, transcribe it in Gemini, then paste or drop the .srt output below.'),
     styles.els,
     words.el,
     h('div.cap-step-card',
-      h('span.cap-step-title', canCopyAudio ? '1. Copy video proxy & open Gemini' : '1. Export video proxy & open Gemini'),
-      exportBtn,
-      h('div.cap-btn-row', copyBtn, openGemini),
-      progress,
-      partsList,
+      h('span.cap-step-title', 'Generate offline captions (Farsi / English)'),
+      h('p.asset-hint', '100% local speech recognition with word-level timestamps and Persian/English code-switching. No internet required.'),
+      offlineBtn,
+      progSlotOffline,
     ),
     h('div.cap-step-card',
-      h('span.cap-step-title', '2. Paste or drop .srt captions'),
-      partField,
+      h('span.cap-step-title', 'Or transcribe with Gemini Web'),
+      h('p.asset-hint', canCopyProxy
+        ? 'Copy a tiny normal-FPS 360p video proxy, paste it into Gemini with the prompt, then paste or drop the .srt output below.'
+        : 'Export a tiny normal-FPS 360p video proxy, transcribe it in Gemini, then paste or drop the .srt output below.'),
+      exportBtn,
+      h('div.cap-btn-row', copyBtn, openGemini),
+      progSlotProxy,
       pasteWrap,
       applyBtn,
     ),
   );
+
   return {
     el,
     sync() {
@@ -413,7 +452,6 @@ export function createAutoPanel(ctx, opts, save, deps) {
     dispose() {
       disposed = true;
       picker = null;
-      offPartsContext?.();
       cancelJob();
     },
   };

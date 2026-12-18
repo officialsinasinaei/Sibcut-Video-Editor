@@ -49,3 +49,7 @@ export function getDesktopUpdater() {
 export function getDesktopClipboard() {
   return getDesktopBridge()?.clipboard ?? null;
 }
+
+export function getDesktopModels() {
+  return getDesktopBridge()?.models ?? null;
+}

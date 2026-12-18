@@ -76,6 +76,7 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
   ffmpegExport: Object.freeze({
     getCapabilities: () => ipcRenderer.invoke('sibcut:ffmpeg-capabilities'),
     showSaveDialog: (options) => ipcRenderer.invoke('sibcut:ffmpeg-save-dialog', options),
+    proxyTempPath: (fileName) => ipcRenderer.invoke('sibcut:ffmpeg-proxy-temp-path', fileName),
     start: (options) => ipcRenderer.invoke('sibcut:ffmpeg-start', options),
     writeVideo: (sessionId, chunk, progress) => ipcRenderer.invoke('sibcut:ffmpeg-write-video', { sessionId, chunk, progress }),
     writeAudio: (sessionId, chunk, progress) => ipcRenderer.invoke('sibcut:ffmpeg-write-audio', { sessionId, chunk, progress }),
@@ -104,5 +105,9 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     warm: () => ipcRenderer.invoke('sibcut:cutout-warm'),
     reset: (sessionId) => ipcRenderer.invoke('sibcut:cutout-reset', sessionId),
     run: (payload) => ipcRenderer.invoke('sibcut:cutout-run', payload),
+  }),
+  models: Object.freeze({
+    status: () => ipcRenderer.invoke('sibcut:models-status'),
+    read: (name) => ipcRenderer.invoke('sibcut:models-read', name),
   }),
 }));
