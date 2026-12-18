@@ -62,7 +62,14 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/onnxruntime-node/bin/*/linux/**",
+      "!node_modules/onnxruntime-node/bin/*/darwin/**",
+      "!node_modules/onnxruntime-node/bin/*/win32/arm64/**",
+      "!node_modules/@mediapipe/tasks-vision/wasm/**",
+      "!node_modules/lucide/dist/umd/**",
+      "!node_modules/lucide/dist/cjs/**",
+      "!node_modules/**/*.map"
     ],
     "asarUnpack": [
       "node_modules/onnxruntime-node/**"
