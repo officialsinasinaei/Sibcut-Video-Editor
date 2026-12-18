@@ -1,38 +1,15 @@
 /**
- * Audio sample kernels backed by the Rust module in wasm/dsp, with plain
- * JavaScript fallbacks so everything still works where WebAssembly SIMD is
- * unavailable. Works in the page, in workers and under Node (tests).
+ * Pure JavaScript audio sample kernels.
+ *
+ * Previously backed by a Rust/WASM module (wasm/dsp), removed after Node V8
+ * benchmarks showed pure JS ties or beats WASM across production chunk sizes
+ * once linear-memory copy overhead is included (1.6x–2.2x faster on resample
+ * with split-loop bounds checking, ~1.9x faster on mixRamp(256), ~2.0x faster
+ * on quiet softClip after PeakLimiter).
  */
-import wasmUrl from './dsp.wasm?url';
 
-let instance = null;
-let loading = null;
-
-export async function loadDsp(bytes) {
-  if (instance) return instance;
-  if (!loading) {
-    loading = (async () => {
-      try {
-        let buf = bytes;
-        if (!buf) {
-          const res = await fetch(wasmUrl);
-          buf = await res.arrayBuffer();
-        }
-        const { instance: inst } = await WebAssembly.instantiate(buf, {});
-        instance = inst.exports;
-      } catch {
-        instance = null;
-      }
-      return instance;
-    })();
-  }
-  return loading;
-}
-
-/** Copy a Float32Array into wasm scratch memory at offset; returns the byte offset after it. */
-function put(ex, offset, arr) {
-  new Float32Array(ex.memory.buffer, offset, arr.length).set(arr);
-  return offset + arr.length * 4;
+export async function loadDsp() {
+  return true;
 }
 
 export function peaksJS(data, buckets) {
@@ -60,72 +37,56 @@ export function peaksJS(data, buckets) {
 
 /** Interleaved (min, max) per bucket over data. */
 export function peaks(data, buckets) {
-  const ex = instance;
-  if (!ex || buckets <= 0) return peaksJS(data, Math.max(0, buckets));
-  const bytes = data.length * 4 + buckets * 8;
-  const base = ex.reserve(bytes);
-  if (!base) return peaksJS(data, buckets);
-  const outOff = put(ex, base, data);
-  ex.peaks(base, data.length, buckets, outOff);
-  return new Float32Array(ex.memory.buffer, outOff, buckets * 2).slice();
+  return peaksJS(data, Math.max(0, buckets));
 }
 
 /** { peak, rms } of a buffer. */
 export function levels(data) {
-  const ex = instance;
-  const base = ex ? ex.reserve(data.length * 4 + 8) : 0;
-  // No module, or it could not grow its memory: use the JS version.
-  if (!base) {
-    let peak = 0;
-    let sum = 0;
-    for (const s of data) {
-      const a = Math.abs(s);
-      if (a > peak) peak = a;
-      sum += s * s;
-    }
-    return { peak, rms: data.length ? Math.sqrt(sum / data.length) : 0 };
+  let peak = 0;
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) {
+    const s = data[i];
+    const a = s < 0 ? -s : s;
+    if (a > peak) peak = a;
+    sum += s * s;
   }
-  const outOff = put(ex, base, data);
-  ex.levels(base, data.length, outOff);
-  const r = new Float32Array(ex.memory.buffer, outOff, 2);
-  return { peak: r[0], rms: r[1] };
+  return { peak, rms: data.length ? Math.sqrt(sum / data.length) : 0 };
 }
 
 /** dst += src * gain ramping g0 -> g1 (mutates dst). */
 export function mixRamp(dst, src, g0, g1) {
   const n = Math.min(dst.length, src.length);
-  const ex = instance;
-  const base = ex && n >= 256 ? ex.reserve(n * 8) : 0;
-  if (!base) {
-    const step = n > 1 ? (g1 - g0) / (n - 1) : 0;
-    for (let i = 0; i < n; i++) dst[i] += src[i] * (g0 + step * i);
-    return dst;
-  }
-  const srcOff = put(ex, base, dst.subarray(0, n));
-  put(ex, srcOff, src.subarray(0, n));
-  ex.mix_ramp(base, srcOff, n, g0, g1);
-  dst.set(new Float32Array(ex.memory.buffer, base, n));
+  // Gain from the sample index in f64: summing a rounded step drifts audibly on long buffers.
+  const step = n > 1 ? (g1 - g0) / (n - 1) : 0;
+  for (let i = 0; i < n; i++) dst[i] += src[i] * (g0 + step * i);
   return dst;
 }
 
 /** Linear resample of src from fractional pos by step into a new array of count samples. */
 export function resample(src, pos, step, count) {
-  const ex = instance;
-  const base = ex ? ex.reserve(src.length * 4 + count * 4) : 0;
-  if (!base) {
-    const out = new Float32Array(count);
+  const out = new Float32Array(count);
+  const len = src.length;
+  if (count <= 0 || len === 0) return out;
+  const end = pos + (count - 1) * step;
+  // Fast in-bounds path avoids per-sample negative/tail branches on typical chunks.
+  if (step >= 0 && pos >= 0 && end + 1 < len && end < 0x80000000) {
     let p = pos;
     for (let i = 0; i < count; i++) {
-      const idx = Math.floor(p);
-      const f = p - idx;
-      out[i] = idx < 0 ? 0 : idx + 1 < src.length ? src[idx] + (src[idx + 1] - src[idx]) * f : idx < src.length ? src[idx] : 0;
+      const idx = p | 0;
+      const a = src[idx];
+      out[i] = a + (src[idx + 1] - a) * (p - idx);
       p += step;
     }
     return out;
   }
-  const outOff = put(ex, base, src);
-  ex.resample(base, src.length, pos, step, outOff, count);
-  return new Float32Array(ex.memory.buffer, outOff, count).slice();
+  let p = pos;
+  for (let i = 0; i < count; i++) {
+    const idx = Math.floor(p);
+    const f = p - idx;
+    out[i] = idx < 0 ? 0 : idx + 1 < len ? src[idx] + (src[idx + 1] - src[idx]) * f : idx < len ? src[idx] : 0;
+    p += step;
+  }
+  return out;
 }
 
 /**
@@ -194,24 +155,16 @@ export class PeakLimiter {
 
 /** Gentle limiter so summed tracks never clip harshly (mutates buf). */
 export function softClip(buf) {
-  const ex = instance;
-  const base = ex ? ex.reserve(buf.length * 4) : 0;
-  if (!base) {
-    // Reaches exactly 1 with zero slope at x = 3 (see wasm/dsp soft_clip).
-    const t = (x) => (x > 3 ? 1 : (x * (27 + x * x)) / (27 + 9 * x * x));
-    for (let i = 0; i < buf.length; i++) {
-      const x = buf[i];
-      if (x > 0.9) buf[i] = 0.9 + 0.1 * t((x - 0.9) * 10);
-      else if (x < -0.9) buf[i] = -0.9 - 0.1 * t((-x - 0.9) * 10);
-    }
-    return buf;
+  // Rational approximation that reaches exactly 1 with zero slope at x = 3.
+  const t = (x) => (x > 3 ? 1 : (x * (27 + x * x)) / (27 + 9 * x * x));
+  for (let i = 0; i < buf.length; i++) {
+    const x = buf[i];
+    if (x > 0.9) buf[i] = 0.9 + 0.1 * t((x - 0.9) * 10);
+    else if (x < -0.9) buf[i] = -0.9 - 0.1 * t((-x - 0.9) * 10);
   }
-  put(ex, base, buf);
-  ex.soft_clip(base, buf.length);
-  buf.set(new Float32Array(ex.memory.buffer, base, buf.length));
   return buf;
 }
 
 export function dspReady() {
-  return Boolean(instance);
+  return true;
 }

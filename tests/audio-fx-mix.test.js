@@ -1,11 +1,8 @@
 // Clip sound settings in the model and in the offline mixdown.
-import { describe, it, expect, beforeAll } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { describe, it, expect } from 'vitest';
 import { US } from '../src/lib/time.js';
 import { createProject, makeTrack, makeClip, normalizeClip, normalizeProject } from '../src/model/project.js';
 import * as T from '../src/model/timeline.js';
-import { loadDsp } from '../src/media/dsp.js';
 import { renderAudio } from '../src/engine/audio-mix.js';
 import { gainAt } from '../src/engine/scene.js';
 import { defaultAudioFx, chainSettings, loudnessGain, needsStretch, beatTimes, normalizeAudioFx } from '../src/model/audio.js';
@@ -73,10 +70,6 @@ function withFx(fields, patch) {
   for (const [k, v] of Object.entries(patch)) fx[k] = v && typeof v === 'object' && !Array.isArray(v) && fx[k] ? { ...fx[k], ...v } : v;
   return makeClip('audio', { assetId: 'a', start: 0, ...fields, audioFx: fx });
 }
-
-beforeAll(async () => {
-  await loadDsp(readFileSync(resolve(__dirname, '../src/media/dsp.wasm')));
-});
 
 describe('mixdown with speed', () => {
   it('keeps pitch by default when the speed changes', async () => {

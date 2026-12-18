@@ -1,11 +1,8 @@
 // Offline mixdown of clips with a speed curve: length, time mapping, pitch.
-import { describe, it, expect, beforeAll } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { describe, it, expect } from 'vitest';
 import { US } from '../src/lib/time.js';
 import { createProject, makeTrack, makeClip } from '../src/model/project.js';
 import * as T from '../src/model/timeline.js';
-import { loadDsp } from '../src/media/dsp.js';
 import { renderAudio } from '../src/engine/audio-mix.js';
 import { defaultAudioFx } from '../src/model/audio.js';
 import { presetPoints, curveDuration, localAtSource } from '../src/model/speed-curve.js';
@@ -64,10 +61,6 @@ function freqOf(a, from, to) {
 
 // Source "ramp": each sample holds its own time (seconds / 100), so the mix shows where it read.
 const ramp = () => synth(SR, 20, (i) => i / SR / 100);
-
-beforeAll(async () => {
-  await loadDsp(readFileSync(resolve(__dirname, '../src/media/dsp.wasm')));
-});
 
 describe('mixdown with a speed curve', () => {
   it('is as long as the curved clip and reads the source where the curve says', async () => {

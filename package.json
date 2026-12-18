@@ -21,7 +21,6 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build:wasm": "node tools/build-wasm.mjs",
     "check:licenses": "node tools/check-licenses.mjs",
     "check:electron": "node tools/check-electron-api.mjs",
     "prebuild": "npm run check:licenses && npm run check:electron"

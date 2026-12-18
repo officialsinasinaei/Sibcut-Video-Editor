@@ -1,10 +1,7 @@
-import { describe, it, expect, beforeAll, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { describe, it, expect, vi } from 'vitest';
 import { createCompound } from '../src/model/compound.js';
 import { US } from '../src/lib/time.js';
 import { createProject, makeTrack, makeClip } from '../src/model/project.js';
-import { loadDsp, dspReady } from '../src/media/dsp.js';
 import { mixChunks, renderAudio, wavHeader, encodeWav, pcm16, mixClipInto } from '../src/engine/audio-mix.js';
 import { integratedLoudness, clipLoudness } from '../src/media/audio-analysis.js';
 
@@ -43,13 +40,6 @@ function project(clips, sources) {
 }
 
 const SR = 8000;
-
-beforeAll(async () => {
-  // Exercise the real WASM kernels when they load under Node; the JS fallbacks otherwise.
-  const bytes = readFileSync(resolve(__dirname, '../src/media/dsp.wasm'));
-  await loadDsp(bytes);
-  expect(dspReady()).toBe(true);
-});
 
 describe('audio mix', () => {
   it('places a clip at its timeline position with unity gain', async () => {
