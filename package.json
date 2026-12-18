@@ -94,6 +94,8 @@
         "to": "models/tinyasr",
         "filter": [
           "fa.tzf",
+          "en-ru-uk.tzf",
+          "tinylid.bin",
           "silero_vad.onnx"
         ]
       }

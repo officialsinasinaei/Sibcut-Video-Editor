@@ -5,11 +5,13 @@ import {
   mixdown,
 } from '../src/media/transcribe.js';
 import { captionsTab, GEMINI_SRT_PROMPT } from '../src/ui/panels/captions.js';
+import { geminiPromptFor } from '../src/ui/panels/captions-generate.js';
+import { transcribeWithTinyasr } from '../src/media/tinyasr.js';
 import { exportProject } from '../src/engine/exporter.js';
 import { multiView } from '../src/ui/inspector/multi.js';
 import { EditorStore } from '../src/model/store.js';
 import { createActions } from '../src/ui/actions.js';
-import { setPref } from '../src/ui/prefs.js';
+import { setPref, prefs } from '../src/ui/prefs.js';
 import { fixture, clip, onMain, s } from './helpers.js';
 import { createProject, makeClip } from '../src/model/project.js';
 import { TEXT_PRESETS } from '../src/model/catalog.js';
@@ -31,6 +33,18 @@ vi.mock('../src/engine/exporter.js', async (orig) => {
   return {
     ...mod,
     exportProject: vi.fn(async () => ({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) })),
+  };
+});
+
+vi.mock('../src/media/tinyasr.js', async (orig) => {
+  const mod = await orig();
+  return {
+    ...mod,
+    transcribeWithTinyasr: vi.fn(async () => ({
+      words: [{ start: 0.1, end: 0.5, text: 'Hello' }, { start: 0.6, end: 1.0, text: 'world' }],
+      lang: 'en',
+      rtf: 0.1,
+    })),
   };
 });
 
@@ -715,5 +729,60 @@ describe('Farsi / RTL captions', () => {
       if (prevDesktop === undefined) delete window.sibcutDesktop;
       else window.sibcutDesktop = prevDesktop;
     }
+  });
+
+  it('renders Language selector (Auto/EN/FA), persists choice, passes langs to transcribeWithTinyasr, and tailors Gemini prompt', async () => {
+    setPref('captionOpts', {});
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+    transcribeWithTinyasr.mockClear();
+
+    const p = fixture();
+    onMain(p, clip('video', 0, 6));
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: { backend: { kind: 'local' } }, account: {} };
+    ctx.actions = createActions(ctx);
+    const tab = captionsTab(ctx);
+    document.body.append(tab.el);
+
+    const langSelect = [...tab.el.querySelectorAll('label')]
+      .find((l) => l.textContent.trim() === 'Language')
+      ?.closest('.field')
+      ?.querySelector('select');
+    expect(langSelect).toBeTruthy();
+    expect([...langSelect.options].map((o) => o.value)).toEqual(['auto', 'en', 'fa']);
+    expect(langSelect.value).toBe('auto');
+
+    // Change to English and verify persistence + prompt + offline generation
+    langSelect.value = 'en';
+    langSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(prefs().captionOpts.language).toBe('en');
+
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const copyBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Copy prompt'));
+    copyBtn.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(writeText.mock.calls[0][0]).toBe(geminiPromptFor('en'));
+    expect(writeText.mock.calls[0][0]).toMatch(/in English without translating/i);
+    expect(geminiPromptFor('auto')).toBe(GEMINI_SRT_PROMPT);
+    expect(geminiPromptFor('fa')).toMatch(/Farsi\/Persian/i);
+
+    const genBtn = [...tab.el.querySelectorAll('button')].find((b) => b.textContent.includes('Generate offline captions'));
+    genBtn.click();
+    await vi.waitFor(() => expect(transcribeWithTinyasr).toHaveBeenCalledTimes(1));
+    expect(transcribeWithTinyasr.mock.calls[0][1].langs).toBe('en');
+    await vi.waitFor(() => expect(document.body.textContent).toContain('(English)'));
+
+    // Re-mounting restores persisted selection
+    tab.dispose?.();
+    tab.el.remove();
+    const tab2 = captionsTab(ctx);
+    document.body.append(tab2.el);
+    const langSelect2 = [...tab2.el.querySelectorAll('label')]
+      .find((l) => l.textContent.trim() === 'Language')
+      ?.closest('.field')
+      ?.querySelector('select');
+    expect(langSelect2.value).toBe('en');
+    tab2.dispose?.();
   });
 });

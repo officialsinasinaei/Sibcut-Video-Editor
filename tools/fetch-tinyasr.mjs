@@ -1,7 +1,7 @@
 /**
- * Download and decompress the offline tinyasr Persian/English (`fa.tzf`) and
- * Silero VAD (`silero_vad.onnx`) models into `build/tinyasr/` (gitignored) for
- * bundling via electron-builder `extraResources`.
+ * Download and decompress the offline tinyasr models (`fa.tzf`, `en-ru-uk.tzf`,
+ * `tinylid.bin`) and Silero VAD (`silero_vad.onnx`) into `build/tinyasr/`
+ * (gitignored) for bundling via electron-builder `extraResources`.
  *
  * Usage:
  *   node tools/fetch-tinyasr.mjs [--force] [--verify-only]
@@ -23,6 +23,20 @@ export const TINYASR_MODELS = Object.freeze([
     expectedMagic: 'TZF',
     minBytes: 10 * 1024 * 1024,
     sha256: 'a80a02ad9ebf8d07b44ab748f7117a76406dab060b4db24d919095e4aab18d8e',
+  },
+  {
+    name: 'en-ru-uk.tzf',
+    url: 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz',
+    expectedMagic: 'TZF',
+    minBytes: 10 * 1024 * 1024,
+    sha256: '78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69',
+  },
+  {
+    name: 'tinylid.bin',
+    url: 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/tinylid.bin.gz',
+    expectedMagic: 'TLID',
+    minBytes: 1024 * 1024,
+    sha256: 'fd4535843d26625a3267b5ca269e145007c62188da718672930bb409653e64bc',
   },
   {
     name: 'silero_vad.onnx',

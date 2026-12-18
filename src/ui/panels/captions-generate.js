@@ -1,7 +1,7 @@
 import { h, announce } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import * as T from '../../model/timeline.js';
-import { sliderField } from '../controls.js';
+import { selectField, sliderField } from '../controls.js';
 import { toast } from '../dialog.js';
 import {
   STT_RATE, groupWords, lineCharsFor, mixdown, parseSubtitles, segmentsToWords, subtitleText, errorMessage,
@@ -21,6 +21,46 @@ export const GEMINI_SRT_PROMPT = [
   'Attach trailing punctuation (such as commas, periods, or Persian ؟/،) to the word it follows, and keep numbers exact.',
   'Do not include any introduction, explanation, or extra text outside the ```srt code block.',
 ].join('\n');
+
+export const CAPTION_LANGUAGE_OPTIONS = Object.freeze([
+  { value: 'auto', label: 'Auto (EN / FA)' },
+  { value: 'en', label: 'English' },
+  { value: 'fa', label: 'Farsi (Persian)' },
+]);
+
+function normalizeCaptionLanguage(lang) {
+  return lang === 'en' || lang === 'fa' ? lang : 'auto';
+}
+
+function captionLanguageLabel(lang) {
+  if (lang === 'en') return 'English';
+  if (lang === 'fa') return 'Farsi';
+  return null;
+}
+
+export function geminiPromptFor(lang = 'auto') {
+  const mode = normalizeCaptionLanguage(lang);
+  if (mode === 'en') {
+    return [
+      'Transcribe the attached video verbatim word by word in English without translating.',
+      'Output ONLY a valid SubRip (.srt) subtitle file inside a fenced ```srt code block with ONE word per cue and accurate timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm).',
+      'After generating the subtitles, check each word against the video and the speaker so every word is accurately synced, and ensure no subtitle cue extends past the total duration of the video.',
+      'Attach trailing punctuation (such as commas, periods, or question marks) to the word it follows, and keep numbers exact.',
+      'Do not include any introduction, explanation, or extra text outside the ```srt code block.',
+    ].join('\n');
+  }
+  if (mode === 'fa') {
+    return [
+      'Transcribe the attached video verbatim word by word in Farsi/Persian (keeping any spoken English words in Latin letters) without translating.',
+      'Output ONLY a valid SubRip (.srt) subtitle file inside a fenced ```srt code block with ONE word per cue and accurate timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm).',
+      'Keep English words spoken inside Farsi sentences in English script (Latin letters) exactly as heard—do not transliterate them into Persian.',
+      'After generating the subtitles, check each word against the video and the speaker so every word is accurately synced, and ensure no subtitle cue extends past the total duration of the video.',
+      'Attach trailing punctuation (such as commas, periods, or Persian ؟/،) to the word it follows, and keep numbers exact.',
+      'Do not include any introduction, explanation, or extra text outside the ```srt code block.',
+    ].join('\n');
+  }
+  return GEMINI_SRT_PROMPT;
+}
 
 async function deliverMediaFile(blob, filename) {
   const clipBridge = getDesktopClipboard();
@@ -60,6 +100,15 @@ export function createAutoPanel(ctx, opts, save, deps) {
   } = deps;
   const { store } = ctx;
   const styles = styleControls(opts, save, store.project);
+  const language = selectField({
+    label: 'Language',
+    options: CAPTION_LANGUAGE_OPTIONS,
+    value: normalizeCaptionLanguage(opts.language),
+    onChange: (v) => {
+      opts.language = normalizeCaptionLanguage(v);
+      save();
+    },
+  });
   const words = sliderField({
     label: 'Words per caption',
     min: 1,
@@ -204,8 +253,9 @@ export function createAutoPanel(ctx, opts, save, deps) {
 
       prog.setStep(1, 0);
       announce(OFFLINE_STEPS[1]);
-      const { words: recognized } = await transcribeWithTinyasr(pcm, {
-        langs: 'fa',
+      const requestedLang = normalizeCaptionLanguage(opts.language);
+      const { words: recognized, lang: detectedLang } = await transcribeWithTinyasr(pcm, {
+        langs: requestedLang,
         signal,
         onProgress: (f) => { if (current(task)) prog.setStep(1, progressFraction(f)); },
       });
@@ -224,12 +274,13 @@ export function createAutoPanel(ctx, opts, save, deps) {
         maxChars: Math.min(lineChars * 2, 84),
         maxGap: 0.8,
       });
+      const langLabel = captionLanguageLabel(detectedLang) || captionLanguageLabel(requestedLang);
       await commitCues(grouped, task, {
         focusTarget: offlineBtn,
         hadFocus,
         label: 'Generate captions',
         alreadyGrouped: true,
-        successMessage: (n) => `Generated ${n} offline caption${n === 1 ? '' : 's'}.`,
+        successMessage: (n) => `Generated ${n} offline caption${n === 1 ? '' : 's'}${langLabel ? ` (${langLabel})` : ''}.`,
       });
     } catch (err) {
       if (!current(task)) return;
@@ -305,7 +356,7 @@ export function createAutoPanel(ctx, opts, save, deps) {
   copyBtn.addEventListener('click', async () => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
-      await navigator.clipboard.writeText(GEMINI_SRT_PROMPT);
+      await navigator.clipboard.writeText(geminiPromptFor(opts.language));
       toast('Prompt copied. Paste it with your video in Gemini.', { kind: 'success' });
       announce('Prompt copied');
     } catch {
@@ -419,10 +470,11 @@ export function createAutoPanel(ctx, opts, save, deps) {
 
   const el = h('div.cap-form',
     styles.els,
+    language.el,
     words.el,
     h('div.cap-step-card',
       h('span.cap-step-title', 'Generate offline captions (Farsi / English)'),
-      h('p.asset-hint', '100% local speech recognition with word-level timestamps and Persian/English code-switching. No internet required.'),
+      h('p.asset-hint', '100% local speech recognition with word-level timestamps. Auto-detects English or Farsi, or pick a language above. No internet required.'),
       offlineBtn,
       progSlotOffline,
     ),
@@ -443,6 +495,7 @@ export function createAutoPanel(ctx, opts, save, deps) {
     el,
     sync() {
       styles.sync();
+      language.set(normalizeCaptionLanguage(opts.language));
       words.set(clampWords(opts.maxWords));
     },
     onHide() {

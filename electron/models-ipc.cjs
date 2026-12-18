@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const TINYASR_FILES = Object.freeze(['fa.tzf', 'silero_vad.onnx']);
+const TINYASR_FILES = Object.freeze(['fa.tzf', 'en-ru-uk.tzf', 'tinylid.bin', 'silero_vad.onnx']);
 const ALLOWED_TINYASR_SET = new Set(TINYASR_FILES);
 
 function resolveTinyasrDir({ isPackaged = false, resourcesPath = process.resourcesPath } = {}) {
