@@ -149,3 +149,34 @@ describe('phone title bar', () => {
     expect(block).toMatch(/\.export-btn > span \{[^}]*clip: rect\(0 0 0 0\)/);
   });
 });
+
+describe('editor shell and orphaned layout CSS', () => {
+  it('defines .editor-body and .editor-body > .workspace flex shell rules', () => {
+    const src = css('editor.css');
+    const body = rule(src, '.editor-body');
+    const workspace = rule(src, '.editor-body > .workspace');
+
+    expect(body).toMatch(/\bflex:\s*1\b/);
+    expect(body).toMatch(/\bmin-height:\s*0\b/);
+    expect(body).toMatch(/\bdisplay:\s*flex\b/);
+
+    expect(workspace).toMatch(/\bflex:\s*1\b/);
+    expect(workspace).toMatch(/\bmin-width:\s*0\b/);
+  });
+
+  it('restores stylize choice grid and history header spacer rules', () => {
+    const inspector = css('inspector.css');
+    expect(rule(inspector, '.choice-grid.style-grid')).toMatch(/grid-template-columns/);
+    expect(rule(inspector, '.style-grid .choice-preview')).toMatch(/aspect-ratio:\s*16\s*\/\s*9/);
+    expect(rule(inspector, '.style-grid .tile-canvas')).toMatch(/object-fit:\s*cover/);
+    expect(rule(inspector, '.style-none')).toMatch(/font-size:\s*11px/);
+
+    const organize = css('organize.css');
+    expect(rule(organize, '.history-head .spacer')).toMatch(/\bflex:\s*1\b/);
+  });
+
+  it('allows horizontal scroll on inspector sub-tabs without clipping', () => {
+    const inspector = css('inspector.css');
+    expect(rule(inspector, '.insp-tabs.subtabs')).toMatch(/overflow-x:\s*auto/);
+  });
+});

@@ -127,14 +127,20 @@
   border-radius: var(--radius-sm);
   background: var(--bg-input);
   border: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.insp-tabs.subtabs::-webkit-scrollbar {
+  display: none;
 }
 
 .subtabs .insp-tab {
   flex: 1 1 auto;
-  padding: 0 6px;
+  padding: 0 4px;
   height: 26px;
   border-radius: var(--radius-xs);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--text-2);
   white-space: nowrap;
@@ -434,6 +440,25 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
   gap: 8px 6px;
+}
+
+.choice-grid.style-grid {
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+}
+
+.style-grid .choice-preview {
+  aspect-ratio: 16 / 9;
+}
+
+.style-grid .tile-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.style-none {
+  font-size: 11px;
+  color: var(--text-3);
 }
 
 .choice {

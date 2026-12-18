@@ -349,6 +349,16 @@ describe('EditorStore playhead', () => {
     store.seek(s(3));
     expect(store.time).toBe(0);
   });
+
+  it('resets playhead to 0 when the last clip is removed', () => {
+    const store = storeWith(clip('video', 0, 4));
+    store.seek(s(3));
+    const times = events(store, 'time');
+    store.update('Delete all', (p) => { mainTrack(p).clips = []; });
+    expect(store.duration).toBe(0);
+    expect(store.time).toBe(0);
+    expect(times).toEqual([{ time: 0 }]);
+  });
 });
 
 describe('EditorStore dirty state', () => {

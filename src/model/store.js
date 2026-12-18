@@ -265,7 +265,10 @@ export class EditorStore extends Emitter {
     bumpProjectRevision(this.project);
     // Drop selected ids that no longer exist.
     this._dropStaleSelection();
+    const clamped = opts.structural !== false && this.duration === 0 && this.time !== 0;
+    if (clamped) this.time = 0;
     this.emit('change', { label, structural: opts.structural !== false });
+    if (clamped) this.emit('time', { time: 0 });
     return result === undefined ? true : result;
   }
 
@@ -320,8 +323,11 @@ export class EditorStore extends Emitter {
     bumpProjectRevision(this.project);
     this.project.modified = Date.now();
     this._dropStaleSelection();
+    const clamped = this.duration === 0 && this.time !== 0;
+    if (clamped) this.time = 0;
     this.emit('change', { label, structural: true, restore: true });
     this.emit('select', { ids: [...this.selection] });
+    if (clamped) this.emit('time', { time: 0 });
   }
 
   /** Forget selected clips and the selected transition when they no longer exist. */

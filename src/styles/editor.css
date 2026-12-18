@@ -156,6 +156,17 @@
   color: var(--text);
 }
 
+.editor-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.editor-body > .workspace {
+  flex: 1;
+  min-width: 0;
+}
+
 .workspace {
   flex: 1;
   min-height: 0;
