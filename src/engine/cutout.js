@@ -24,23 +24,43 @@ import { makeCanvas } from '../lib/canvas.js';
 import { projectRevision } from '../model/revision.js';
 import { frameOf, drawUpright, faceModelsIn, ensureFaceModels, onFaceModelsReady, bindFaceLayer, rawTexture } from './face-render.js';
 import { bindBodyLayer } from './body-render.js';
+import { getDesktopMatteCache } from '../desktop/bridge.js';
 
 /** Texture unit of the matte (masks use 6). */
 export const MATTE_UNIT = 7;
 
-/** Byte budget for cached cutout alphas (keeps 4 GB GPUs safe on long HD/4K clips). */
-export const MAX_CACHE_BYTES = 256 * 1024 * 1024;
+/** Model & preprocess version tags used to key the compact disk-backed matte cache. */
+export const MATTE_MODEL_VERSION = 'ppmattingv2-1';
+export const MATTE_PREPROCESS_VERSION = 'lb-ef-cc-1';
+
+/** Compact sliding-window RAM byte budget (disk cache makes re-reads instant). */
+export const MAX_CACHE_BYTES = 160 * 1024 * 1024;
+
+const MAX_DISK_WRITE_QUEUE = 64;
 
 /**
- * Compute adaptive alpha cache budget from system memory and free RAM headroom.
- * Video pixel frames live exclusively in FrameCache (`maxFrameBytes: 0`).
+ * Derive a filesystem-safe disk cache key from `(assetFingerprint_or_id, modelVersion, preprocessVersion)`.
+ * Never keyed by clip ID or color/speed/trim edits so splits/trims/re-edits reuse cached mattes.
+ */
+export function matteCacheKeyForAsset(assetOrId, modelVersion = MATTE_MODEL_VERSION, preprocessVersion = MATTE_PREPROCESS_VERSION) {
+  const raw = typeof assetOrId === 'object' && assetOrId !== null
+    ? (assetOrId.fingerprint || assetOrId.id || 'default')
+    : (assetOrId || 'default');
+  const safeId = String(raw).replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/\.{2,}/g, '_').replace(/^[^a-zA-Z0-9]+/, 'a').slice(0, 64) || 'default';
+  const safeModel = String(modelVersion).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 28);
+  const safePre = String(preprocessVersion).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 28);
+  return `${safeId}__${safeModel}__${safePre}`;
+}
+
+/**
+ * Compute adaptive alpha cache sliding-window budget from system memory and free RAM headroom.
+ * Disk-backed matte caching lets RAM stay compact (128-192 MB) while keeping scrubbing instant.
  */
 export function computeDynamicBudget({ totalMemMB = 0, freeMemMB = 0 } = {}) {
   const { total: tot, free } = resolveHostMemoryMB({ totalMemMB, freeMemMB }, hostMemoryInfo);
-  let maxMB = 256;
-  if (tot >= 28000 && free >= 8000) maxMB = 384;
-  else if (tot >= 14000 && free >= 3500) maxMB = 320;
-  else if (tot < 8192 || free < 1800) maxMB = 160;
+  let maxMB = 160;
+  if (tot >= 14000 && free >= 3500) maxMB = 192;
+  else if (tot < 8192 || free < 1800) maxMB = 128;
   return {
     maxBytes: maxMB * 1024 * 1024,
     maxFrameBytes: 0,
@@ -80,6 +100,58 @@ const matteReadyListeners = new Set();
 const notifyMatteReady = () => {
   for (const fn of matteReadyListeners) fn();
 };
+
+const cutoutProgressListeners = new Set();
+const cutoutProgressByKey = new Map(); // cacheKey -> { status: 'pending'|'analyzing'|'ready', done, total, fraction }
+let progressEmitQueued = false;
+
+function scheduleProgressEmit() {
+  if (progressEmitQueued || !cutoutProgressListeners.size) return;
+  progressEmitQueued = true;
+  queueMicrotask(() => {
+    progressEmitQueued = false;
+    for (const fn of cutoutProgressListeners) fn(cutoutProgressByKey);
+  });
+}
+
+/** Update per-asset cutout matte analysis progress and notify timeline subscribers. */
+export function setCutoutProgress(assetOrKey, { done = 0, total = 0, status = null } = {}) {
+  const key = typeof assetOrKey === 'object' && assetOrKey !== null
+    ? matteCacheKeyForAsset(assetOrKey)
+    : String(assetOrKey || 'default');
+  const safeTotal = Math.max(0, Math.floor(total));
+  const safeDone = Math.max(0, safeTotal > 0 ? Math.min(safeTotal, Math.floor(done)) : Math.floor(done));
+  const fraction = safeTotal > 0 ? safeDone / safeTotal : 0;
+  const resolvedStatus = status || (safeTotal > 0 && safeDone >= safeTotal ? 'ready' : safeDone > 0 ? 'analyzing' : 'pending');
+  const prev = cutoutProgressByKey.get(key);
+  const next = { status: resolvedStatus, done: safeDone, total: safeTotal, fraction };
+  cutoutProgressByKey.set(key, next);
+  const pctChanged = !prev || Math.round(prev.fraction * 100) !== Math.round(next.fraction * 100);
+  if (!prev || prev.status !== next.status || pctChanged) {
+    scheduleProgressEmit();
+  }
+  return next;
+}
+
+/** Read current cutout matte progress for an asset (or cache key). */
+export function getCutoutProgress(assetOrKey) {
+  if (!assetOrKey) return { status: 'pending', done: 0, total: 0, fraction: 0 };
+  const direct = typeof assetOrKey === 'string' ? cutoutProgressByKey.get(assetOrKey) : null;
+  if (direct) return direct;
+  return cutoutProgressByKey.get(matteCacheKeyForAsset(assetOrKey)) || { status: 'pending', done: 0, total: 0, fraction: 0 };
+}
+
+/** Subscribe to per-asset cutout matte progress updates; returns an unsubscribe function. */
+export function onCutoutProgress(fn) {
+  cutoutProgressListeners.add(fn);
+  return () => cutoutProgressListeners.delete(fn);
+}
+
+/** Test/reset helper to clear global progress entries. */
+export function clearCutoutProgress() {
+  cutoutProgressByKey.clear();
+  scheduleProgressEmit();
+}
 
 export const clipNeedsPersonMatte = (clip) => Boolean(clip && (clip.cutout || retouchAmounts(clip.retouch) || clipUsesBodyEffect(clip) || clip.colorTarget));
 
@@ -132,10 +204,17 @@ export function onCutoutReady(fn) {
  * Video pixel canvases live solely in `FrameCache`.
  */
 export class MatteCache {
-  constructor({ maxBytes = MAX_CACHE_BYTES } = {}) {
+  constructor({ maxBytes = MAX_CACHE_BYTES, diskCache = undefined } = {}) {
     this.fixedBudget = arguments.length > 0 && maxBytes !== MAX_CACHE_BYTES;
     this.maxBytes = maxBytes;
     this.maxAlphaBytes = Math.max(1, this.maxBytes);
+    this._diskCacheOverride = diskCache;
+    this._diskWriteQueue = [];
+    this._diskWriting = false;
+    this._diskSyncedAssets = new Set(); // cacheKey already queried via hasFrames()
+    this._knownFramesByKey = new Map(); // cacheKey -> Set<frameIdx>
+    this._totalFramesByKey = new Map(); // cacheKey -> totalFrames
+    this._assetDiskKey = new Map(); // assetId -> cacheKey
     this.playheadAssetId = null;
     this.playheadFrameIdx = -1;
     this.protectedRadius = 60;
@@ -150,6 +229,125 @@ export class MatteCache {
     this.inputW = 0;
     this.inputH = 0;
     this.lastInferenceMs = 0;
+  }
+
+  _diskCache() {
+    if (this._diskCacheOverride !== undefined) return this._diskCacheOverride;
+    return getDesktopMatteCache();
+  }
+
+  _diskKeyFor(assetOrId, assetId = null) {
+    if (assetOrId && typeof assetOrId === 'object') {
+      const k = matteCacheKeyForAsset(assetOrId);
+      if (assetId) this._assetDiskKey.set(assetId, k);
+      if (assetOrId.id) this._assetDiskKey.set(assetOrId.id, k);
+      return k;
+    }
+    const id = assetId || assetOrId || 'default';
+    return this._assetDiskKey.get(id) || matteCacheKeyForAsset(id);
+  }
+
+  _recordCachedFrame(diskKey, frameIdx, totalFrames = 0) {
+    if (!diskKey || !Number.isInteger(frameIdx) || frameIdx < 0) return;
+    let set = this._knownFramesByKey.get(diskKey);
+    if (!set) {
+      set = new Set();
+      this._knownFramesByKey.set(diskKey, set);
+    }
+    set.add(frameIdx);
+    if (totalFrames > 0) this._totalFramesByKey.set(diskKey, totalFrames);
+    const total = this._totalFramesByKey.get(diskKey) || 0;
+    setCutoutProgress(diskKey, { done: set.size, total });
+  }
+
+  _enqueueDiskWrite(diskKey, frameIdx, bytes, width, height) {
+    const dc = this._diskCache();
+    if (!dc?.write || !diskKey || !bytes || width <= 0 || height <= 0) return;
+    if (this._diskWriteQueue.length >= MAX_DISK_WRITE_QUEUE) {
+      this._diskWriteQueue.shift();
+    }
+    this._diskWriteQueue.push({ diskKey, frameIdx, bytes, width, height });
+    if (this._diskWriting) return;
+    this._diskWriting = true;
+    const drain = async () => {
+      try {
+        while (this._diskWriteQueue.length) {
+          const job = this._diskWriteQueue.shift();
+          const curDc = this._diskCache();
+          if (!curDc?.write) break;
+          await curDc.write(job.diskKey, job.frameIdx, job.bytes, job.width, job.height).catch(() => {});
+        }
+      } finally {
+        this._diskWriting = false;
+        if (this._diskWriteQueue.length) void drain();
+      }
+    };
+    void drain();
+  }
+
+  /** Lazily query disk cache for an asset's already-cached frame indices and update progress. */
+  async syncDiskFrames(assetOrId, totalFrames = 0) {
+    const dc = this._diskCache();
+    const diskKey = this._diskKeyFor(assetOrId);
+    if (totalFrames > 0) this._totalFramesByKey.set(diskKey, totalFrames);
+    if (!dc?.hasFrames || this._diskSyncedAssets.has(diskKey)) {
+      const set = this._knownFramesByKey.get(diskKey);
+      return set ? set.size : 0;
+    }
+    this._diskSyncedAssets.add(diskKey);
+    try {
+      const info = await dc.hasFrames(diskKey);
+      if (Array.isArray(info?.frames)) {
+        let set = this._knownFramesByKey.get(diskKey);
+        if (!set) {
+          set = new Set();
+          this._knownFramesByKey.set(diskKey, set);
+        }
+        for (const idx of info.frames) {
+          if (Number.isInteger(idx) && idx >= 0) set.add(idx);
+        }
+        const total = this._totalFramesByKey.get(diskKey) || 0;
+        setCutoutProgress(diskKey, { done: set.size, total });
+        return set.size;
+      }
+    } catch {
+      // ignore disk query failures
+    }
+    return 0;
+  }
+
+  async _tryReadDiskAlpha(diskKey, assetId, frameIdx, frameKey, sec) {
+    const dc = this._diskCache();
+    if (!dc?.read || !diskKey) return null;
+    try {
+      const hit = await dc.read(diskKey, frameIdx);
+      if (!hit?.bytes || !hit.width || !hit.height) return null;
+      const expected = hit.width * hit.height;
+      const modelAlpha = new Uint8Array(expected);
+      const src = hit.bytes instanceof Uint8Array ? hit.bytes : new Uint8Array(hit.bytes);
+      if (src.byteLength < expected) return null;
+      modelAlpha.set(src.subarray(0, expected));
+      const al = {
+        key: this.assetFrameKey(assetId, frameIdx),
+        assetId,
+        frameIdx,
+        frameKey: frameKey || `${assetId}|${frameIdx}`,
+        sec,
+        w: hit.width,
+        h: hit.height,
+        modelAlpha,
+        thumb: null,
+        fromDisk: true,
+        version: ++nextPacketVersion,
+        inferenceMs: 0,
+        byteLength: 0,
+      };
+      this._storeAlpha(al);
+      this._recordCachedFrame(diskKey, frameIdx);
+      return al;
+    } catch {
+      return null;
+    }
   }
 
   /** Dynamically adjust cache limits for current host RAM. */
@@ -386,6 +584,13 @@ export class MatteCache {
   invalidateAsset(assetId) {
     if (!assetId) return;
     this._recentAlphaByAsset.delete(assetId);
+    const diskKey = this._assetDiskKey.get(assetId);
+    if (diskKey) {
+      this._diskSyncedAssets.delete(diskKey);
+      this._knownFramesByKey.delete(diskKey);
+      this._totalFramesByKey.delete(diskKey);
+      this._assetDiskKey.delete(assetId);
+    }
     const keys = this._alphaIndex.keysForSource(assetId);
     if (!keys) return;
     for (const k of Array.from(keys)) this._deleteAlphaKey(k);
@@ -450,7 +655,12 @@ export class MatteCache {
     }
     const prevKey = (!scrubPreview && al.frameIdx > 0) ? this.assetFrameKey(al.assetId, al.frameIdx - 1) : null;
     const prevAl = prevKey ? this.alphas.get(prevKey) : null;
-    const canSmooth = !scrubPreview && smooth > 0 && prevAl && prevAl.w === al.w && prevAl.h === al.h && !isShotCut(prevAl.thumb, al.thumb);
+    const canSmooth = !scrubPreview
+      && smooth > 0
+      && prevAl
+      && prevAl.w === al.w
+      && prevAl.h === al.h
+      && ((prevAl.fromDisk && al.fromDisk) || !isShotCut(prevAl.thumb, al.thumb));
     const prevView = canSmooth ? e.views.get(prevKey) : null;
     const prevBytes = canSmooth ? (prevView?.smoothed || prevAl.modelAlpha) : null;
 
@@ -660,6 +870,19 @@ export class MatteCache {
       releaseInput();
       return this._buildPacket(e, layer, existingAlpha, { width, height, sec });
     }
+    const diskKey = this._diskKeyFor(layer?.asset || assetId, assetId);
+    const totalFrames = layer?.asset?.duration && layer?.asset?.fps
+      ? Math.max(1, Math.round((layer.asset.duration / 1e6) * layer.asset.fps))
+      : 0;
+    if (totalFrames > 0) this._totalFramesByKey.set(diskKey, totalFrames);
+    if (!this._diskSyncedAssets.has(diskKey) && this._diskCache()?.hasFrames) {
+      void this.syncDiskFrames(layer?.asset || assetId, totalFrames);
+    }
+    const diskHit = await this._tryReadDiskAlpha(diskKey, assetId, frameIdx, frameKey || `${assetId}|${frameIdx}`, sec);
+    if (diskHit) {
+      releaseInput();
+      return this._buildPacket(e, layer, diskHit, { width, height, sec });
+    }
     const cap = this._captureRgba(sourceCanvas, { width, height });
     if (!cap || e.session.disposed) {
       releaseInput();
@@ -669,6 +892,8 @@ export class MatteCache {
       ...cap,
       clipId: layer.clip.id,
       assetId,
+      diskKey,
+      totalFrames,
       frameIdx,
       frameKey: frameKey || `${assetId}|${frameIdx}`,
       sec,
@@ -740,6 +965,9 @@ export class MatteCache {
       byteLength: 0,
     };
     this._storeAlpha(al);
+    const diskKey = job.diskKey || this._diskKeyFor(job.layer?.asset || assetId, assetId);
+    this._recordCachedFrame(diskKey, frameIdx, job.totalFrames || 0);
+    this._enqueueDiskWrite(diskKey, frameIdx, modelAlpha, al.w, al.h);
     return this._buildPacket(e, job.layer || null, al, job.info || { width: job.srcW, height: job.srcH });
   }
 
@@ -814,9 +1042,17 @@ export class MatteCache {
       this._touchAlpha(al);
       return this._buildPacket(e, layer, al, info);
     }
+    const diskKey = this._diskKeyFor(layer?.asset || assetId, assetId);
+    const totalFrames = layer?.asset?.duration && layer?.asset?.fps
+      ? Math.max(1, Math.round((layer.asset.duration / 1e6) * layer.asset.fps))
+      : 0;
+    const diskHit = await this._tryReadDiskAlpha(diskKey, assetId, frameIdx, frameKey, sec);
+    if (diskHit) {
+      return this._buildPacket(e, layer, diskHit, info);
+    }
     const cap = this._captureRgba(info.source, info);
     if (!cap) return null;
-    return this._runEntry(e, { ...cap, clipId, assetId, info, frameKey, frameIdx, sec, layer });
+    return this._runEntry(e, { ...cap, clipId, assetId, diskKey, totalFrames, info, frameKey, frameIdx, sec, layer });
   }
 
   dispose() {
@@ -824,6 +1060,11 @@ export class MatteCache {
     for (const key of Array.from(this.alphas.keys())) this._deleteAlphaKey(key);
     this._alphaIndex.clear();
     this._recentAlphaByAsset.clear();
+    this._diskWriteQueue.length = 0;
+    this._diskSyncedAssets.clear();
+    this._knownFramesByKey.clear();
+    this._totalFramesByKey.clear();
+    this._assetDiskKey.clear();
     this.alphaBytes = 0;
     this.viewBytes = 0;
   }

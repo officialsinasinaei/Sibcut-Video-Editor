@@ -21,6 +21,7 @@ import { computeRows, createHeadersRenderer } from './timeline-headers.js';
 import { createClipsRenderer } from './timeline-clips.js';
 import { createTimelineDrag } from './timeline-drag.js';
 import { bindTimelineInput } from './timeline-ruler-input.js';
+import { onCutoutProgress } from '../../engine/cutout.js';
 
 const BASE_PAD = 16; // px before time 0 (half the view on phones, see setCentered)
 const MIN_PPS = 0.5;
@@ -320,6 +321,7 @@ export function createTimeline(ctx) {
         if (!seekingFromScroll) centerOn(store.time);
       } else if (player.playing) followPlayhead();
     }),
+    onCutoutProgress(() => clipsView.refreshCutoutBars()),
   ];
 
   function followPlayhead() {

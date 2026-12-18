@@ -106,6 +106,13 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     reset: (sessionId) => ipcRenderer.invoke('sibcut:cutout-reset', sessionId),
     run: (payload) => ipcRenderer.invoke('sibcut:cutout-run', payload),
   }),
+  matteCache: Object.freeze({
+    read: (key, frameIdx) => ipcRenderer.invoke('sibcut:matte-cache-read', key, frameIdx),
+    write: (key, frameIdx, bytes, width, height) => ipcRenderer.invoke('sibcut:matte-cache-write', key, frameIdx, bytes, width, height),
+    hasFrames: (key) => ipcRenderer.invoke('sibcut:matte-cache-has-frames', key),
+    clear: (key) => ipcRenderer.invoke('sibcut:matte-cache-clear', key),
+    stats: () => ipcRenderer.invoke('sibcut:matte-cache-stats'),
+  }),
   models: Object.freeze({
     status: () => ipcRenderer.invoke('sibcut:models-status'),
     read: (name) => ipcRenderer.invoke('sibcut:models-read', name),

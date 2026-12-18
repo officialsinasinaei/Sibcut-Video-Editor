@@ -11,6 +11,7 @@ import { keyTimes } from '../../model/keyframes.js';
 import { TRANSITIONS } from '../../model/catalog.js';
 import { LABEL_COLORS, easeLabel } from '../organize-actions.js';
 import { angleAt, angleName, visibleCuts } from '../../model/multicam.js';
+import { getCutoutProgress } from '../../engine/cutout.js';
 import { trackNames } from './timeline-headers.js';
 
 const TYPE_LABEL = { video: 'Video', image: 'Photo', audio: 'Audio', text: 'Text', sticker: 'Graphic', avatar: 'Avatar', effect: 'Effect', filter: 'Filter', adjust: 'Color layer', compound: 'Compound clip' };
@@ -50,19 +51,59 @@ export function createClipsRenderer(ctx, env) {
       const cv = h('canvas.clip-canvas', { 'aria-hidden': 'true' });
       const kf = h('div.clip-kf', { 'aria-hidden': 'true' });
       const cuts = h('div.clip-cuts', { 'aria-hidden': 'true' });
+      const cutoutFill = h('div.clip-cutout-fill');
+      const cutoutBar = h('div.clip-cutout-bar', { hidden: true, 'data-state': 'pending' }, cutoutFill);
       const node = h('div.tl-clip', { role: 'option', tabindex: '-1', 'data-id': clip.id },
         cv,
         cuts,
         // The spaces are not laid out (flex) but keep the words apart in the clip's text.
         h('div.clip-head', h('span.clip-type', icon(iconForClip(clip), 12)), name, ' ', dur, ' ', badges),
         kf,
+        cutoutBar,
         h('div.clip-trim.l', { 'data-edge': 'start', 'aria-hidden': 'true' }),
         h('div.clip-trim.r', { 'data-edge': 'end', 'aria-hidden': 'true' }),
       );
-      e = { node, name, dur, badges, cv, kf, cuts, sig: '', cutSig: '' };
+      e = { node, name, dur, badges, cv, kf, cuts, cutoutBar, cutoutFill, sig: '', cutSig: '', cutoutSig: '' };
       clipEls.set(clip.id, e);
     }
     return e;
+  }
+
+  function updateCutoutBar(e, clip) {
+    if (!e?.cutoutBar) return;
+    if (!clip?.cutout) {
+      if (!e.cutoutBar.hidden) {
+        e.cutoutBar.hidden = true;
+        e.cutoutSig = '';
+      }
+      return;
+    }
+    const asset = clip.assetId ? store.project.assets?.[clip.assetId] : null;
+    const prog = getCutoutProgress(asset || clip.assetId || clip.id);
+    const status = prog.status || 'pending';
+    const pct = status === 'ready' ? 100 : Math.max(0, Math.min(100, Math.round((prog.fraction || 0) * 100)));
+    const sig = `${status}|${pct}`;
+    if (e.cutoutSig === sig && !e.cutoutBar.hidden) return;
+    e.cutoutSig = sig;
+    e.cutoutBar.hidden = false;
+    e.cutoutBar.dataset.state = status;
+    e.cutoutFill.style.width = `${status === 'pending' ? 100 : pct}%`;
+    if (status === 'ready') {
+      e.cutoutBar.title = 'Cutout cached & ready';
+    } else if (status === 'analyzing') {
+      e.cutoutBar.title = `Removing background… ${pct}%`;
+    } else {
+      e.cutoutBar.title = 'Cutout pending analysis';
+    }
+  }
+
+  /** Update cutout progress bars in place without rebuilding any timeline clip DOM. */
+  function refreshCutoutBars() {
+    for (const [id, e] of clipEls) {
+      if (!e.node.isConnected) continue;
+      const found = T.findClip(store.project, id);
+      if (found?.clip) updateCutoutBar(e, found.clip);
+    }
   }
 
   /** Clip name, plus the angle showing at the playhead on a multi-camera clip. */
@@ -250,6 +291,7 @@ export function createClipsRenderer(ctx, env) {
           e.node.setAttribute('aria-label', clipAria(clip, row.track, e));
         }
         if (clip.multicam || e.cutSig) renderCuts(e, clip, pps);
+        updateCutoutBar(e, clip);
         // Keyframe diamonds for the selected clip.
         if (store.selection.has(clip.id) && clip.keyframes && Object.keys(clip.keyframes).length) {
           const local = store.time - clip.start;
@@ -271,6 +313,7 @@ export function createClipsRenderer(ctx, env) {
     renderClips,
     renderTransitions,
     refreshAngleLabels,
+    refreshCutoutBars,
     keepFocus,
     hasMulticams: () => multicams.length > 0,
   };

@@ -43,7 +43,7 @@ import * as cutoutModel from '../src/model/cutout.js';
 import { computeMatteDims } from '../src/media/segmenter.js';
 import { rgbaToNchw } from '../electron/cutout-ipc.cjs';
 import { LAYER_FS } from '../src/engine/shaders.js';
-import { MatteCache, prepareCutoutFrames, computeDynamicBudget } from '../src/engine/cutout.js';
+import { MatteCache, prepareCutoutFrames, computeDynamicBudget, matteCacheKeyForAsset, getCutoutProgress, clearCutoutProgress } from '../src/engine/cutout.js';
 import { CacheRegistry } from '../src/engine/compositor.js';
 
 function makeFakeCache() {
@@ -333,7 +333,7 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
 
     // Verify dynamic budget adjusts scaling for low/high memory without mutating explicit fixedBudget caches.
     const lowBudget = computeDynamicBudget({ totalMemMB: 4096, freeMemMB: 1024, width: 1920, height: 1080 });
-    expect(lowBudget.maxBytes).toBe(160 * 1024 * 1024);
+    expect(lowBudget.maxBytes).toBe(128 * 1024 * 1024);
     expect(lowBudget.maxFrameBytes).toBe(0);
 
     // Canceled urgent call returning null does not crash or corrupt cache.
@@ -397,5 +397,61 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
 
     cache.dispose();
     expect(cache.viewBytes).toBe(0);
+  });
+
+  it('hydrates RAM misses from disk cache without calling ONNX inference and writes new frames asynchronously', async () => {
+    clearCutoutProgress();
+    const { w, h } = makeFakeCache();
+    const stored = new Map();
+    const diskCache = {
+      read: vi.fn(async (key, idx) => stored.get(`${key}|${idx}`) || null),
+      write: vi.fn(async (key, idx, bytes, width, height) => {
+        stored.set(`${key}|${idx}`, { bytes: new Uint8Array(bytes), width, height });
+        return { ok: true };
+      }),
+      hasFrames: vi.fn(async (key) => {
+        const frames = [];
+        for (const k of stored.keys()) {
+          if (k.startsWith(`${key}|`)) frames.push(Number(k.split('|')[1]));
+        }
+        return { count: frames.length, frames };
+      }),
+    };
+
+    const asset = { id: 'vid-1', fingerprint: 'sha-abc123', duration: 2 * 1e6 / 30, fps: 30, width: 512, height: 512 };
+    const k1 = matteCacheKeyForAsset(asset);
+    const k2 = matteCacheKeyForAsset({ ...asset, id: 'vid-copy' });
+    expect(k1).toBe(k2); // keyed by fingerprint + model + preprocess version, never clip/copy id!
+
+    // Pre-populate frame 0 on disk.
+    const diskBytes = new Uint8Array(w * h).fill(222);
+    stored.set(`${k1}|0`, { bytes: diskBytes, width: w, height: h });
+
+    const cache = new MatteCache({ maxBytes: 10 * 1024 * 1024, diskCache });
+    cache.input = { width: w, height: h };
+    cache.inputCtx = { getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4) }) };
+    cache.inputW = w;
+    cache.inputH = h;
+
+    segMocks.segmentFrame.mockResolvedValueOnce({ bytes: new Uint8Array(w * h).fill(180), width: w, height: h, inferenceMs: 9 });
+    const layer = { kind: 'media', asset, clip: { id: 'clip-1', cutout: { feather: 12, shrink: 0, smooth: 0 } } };
+
+    // Frame 0 hits disk cache -> 0 ONNX calls!
+    const pkt0 = await cache.inferFromCanvas(layer, { assetId: asset.id, sourceCanvas: { width: w, height: h }, ownsSourceCanvas: false, sec: 0, frameIdx: 0, width: w, height: h });
+    expect(pkt0).toBeTruthy();
+    expect(pkt0.bytes[0]).toBe(222);
+    expect(segMocks.segmentFrame).toHaveBeenCalledTimes(0);
+    expect(getCutoutProgress(asset).status).toBe('analyzing');
+
+    // Frame 1 misses disk cache -> runs ONNX and writes to disk asynchronously.
+    const pkt1 = await cache.inferFromCanvas(layer, { assetId: asset.id, sourceCanvas: { width: w, height: h }, ownsSourceCanvas: false, sec: 1 / 30, frameIdx: 1, width: w, height: h });
+    expect(pkt1).toBeTruthy();
+    expect(segMocks.segmentFrame).toHaveBeenCalledTimes(1);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(diskCache.write).toHaveBeenCalledWith(k1, 1, expect.any(Uint8Array), w, h);
+    expect(getCutoutProgress(asset).status).toBe('ready');
+
+    cache.dispose();
+    clearCutoutProgress();
   });
 });

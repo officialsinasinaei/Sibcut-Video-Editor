@@ -53,3 +53,7 @@ export function getDesktopClipboard() {
 export function getDesktopModels() {
   return getDesktopBridge()?.models ?? null;
 }
+
+export function getDesktopMatteCache() {
+  return getDesktopBridge()?.matteCache ?? null;
+}

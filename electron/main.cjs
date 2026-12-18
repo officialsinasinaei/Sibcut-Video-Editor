@@ -9,6 +9,7 @@ const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
 const { registerExportStreamIpc } = require('./export-stream.cjs');
 const { registerUpdaterIpc } = require('./updater.cjs');
 const { registerCutoutIpc } = require('./cutout-ipc.cjs');
+const { registerMatteCacheIpc } = require('./matte-cache-ipc.cjs');
 const { registerModelsIpc } = require('./models-ipc.cjs');
 const {
   parseLaunchArgs,
@@ -372,6 +373,7 @@ function registerIpcHandlers() {
   exportStreamManager = registerExportStreamIpc({ ipcMain, BrowserWindow });
   registerUpdaterIpc({ ipcMain, app, dialog, getMainWindow: () => mainWindow });
   cutoutController = registerCutoutIpc({ ipcMain, app });
+  registerMatteCacheIpc({ ipcMain, app });
   registerModelsIpc({ ipcMain, app });
 
   ipcMain.handle('sibcut:launch-consume-pending', () => {

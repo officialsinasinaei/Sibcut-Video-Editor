@@ -264,6 +264,10 @@ export class PlaybackScheduler {
       const asset = h.previewAsset(item.asset);
       const sec = (item.sourceTime || 0) / US;
       const idx = sourceFrameIdx(asset, sec, fps);
+      const totalFrames = asset?.duration && (asset?.fps || fps)
+        ? Math.max(1, Math.round((asset.duration / US) * (asset.fps || fps)))
+        : 1;
+      void mc.syncDiskFrames?.(asset, totalFrames);
       mc.setPlayhead?.(asset.id, idx);
       const readyNow = h.frameCache.has(asset.id, idx) && mc.hasAlpha(asset.id, idx);
       if (!readyNow) {

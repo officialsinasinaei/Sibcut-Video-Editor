@@ -355,6 +355,53 @@
   z-index: 2;
 }
 
+.clip-cutout-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(148, 163, 184, 0.35);
+  z-index: 2;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.clip-cutout-bar[hidden] {
+  display: none;
+}
+
+.clip-cutout-fill {
+  height: 100%;
+  width: 0%;
+  transition: width 120ms linear;
+}
+
+.clip-cutout-bar[data-state='pending'] .clip-cutout-fill {
+  width: 100%;
+  background: rgba(148, 163, 184, 0.45);
+}
+
+.clip-cutout-bar[data-state='analyzing'] {
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.clip-cutout-bar[data-state='analyzing'] .clip-cutout-fill {
+  background: linear-gradient(90deg, #2563eb 0%, #60a5fa 50%, #2563eb 100%);
+  background-size: 200% 100%;
+  animation: cutout-bar-shimmer 1.1s linear infinite;
+}
+
+.clip-cutout-bar[data-state='ready'] .clip-cutout-fill {
+  width: 100%;
+  background: #10b981;
+}
+
+@keyframes cutout-bar-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
 .kf-dot {
   position: absolute;
   width: 8px;

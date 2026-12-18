@@ -7,6 +7,7 @@ import { createTimeline } from '../src/ui/timeline/timeline.js';
 import * as T from '../src/model/timeline.js';
 import { drawRuler } from '../src/ui/timeline/ruler.js';
 import { createCompound } from '../src/model/compound.js';
+import { setCutoutProgress, clearCutoutProgress } from '../src/engine/cutout.js';
 import { fixture, clip, onMain, s } from './helpers.js';
 
 function mountTimeline(p) {
@@ -582,6 +583,50 @@ describe('touch drags', () => {
     const start = (id) => T.findClip(store.project, id).clip.start;
     expect(start(a.id)).toBe(s(2));
     expect(start(b.id)).toBe(s(3));
+    tl.dispose();
+  });
+});
+
+describe('cutout clip status bar', () => {
+  it('renders pending, analyzing %, and ready states in place without rebuilding the clip node', async () => {
+    clearCutoutProgress();
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 2));
+    a.assetId = 'asset-cut';
+    p.assets['asset-cut'] = { id: 'asset-cut', fingerprint: 'fp-cut', kind: 'video', name: 'talk.mp4', duration: s(2), width: 1080, height: 1920, fps: 30, hasVideo: true };
+    const { store, tl, node } = mountTimeline(p);
+
+    const clipNodeBefore = node(a.id);
+    const bar = () => clipNodeBefore.querySelector('.clip-cutout-bar');
+    expect(bar().hidden).toBe(true);
+
+    // Enable cutout -> neutral pending bar.
+    store.update('Enable cutout', (proj) => {
+      T.findClip(proj, a.id).clip.cutout = { feather: 12, shrink: 0, smooth: 30 };
+    });
+    tl.render();
+    expect(node(a.id)).toBe(clipNodeBefore);
+    expect(bar().hidden).toBe(false);
+    expect(bar().dataset.state).toBe('pending');
+    expect(bar().title).toMatch(/pending/i);
+
+    // Analyzing 42% -> blue fill updated in place.
+    setCutoutProgress(p.assets['asset-cut'], { done: 25, total: 60 });
+    await Promise.resolve();
+    expect(node(a.id)).toBe(clipNodeBefore);
+    expect(bar().dataset.state).toBe('analyzing');
+    expect(bar().querySelector('.clip-cutout-fill').style.width).toBe('42%');
+    expect(bar().title).toContain('42%');
+
+    // Ready -> solid green bar updated in place.
+    setCutoutProgress(p.assets['asset-cut'], { done: 60, total: 60 });
+    await Promise.resolve();
+    expect(node(a.id)).toBe(clipNodeBefore);
+    expect(bar().dataset.state).toBe('ready');
+    expect(bar().querySelector('.clip-cutout-fill').style.width).toBe('100%');
+    expect(bar().title).toMatch(/ready/i);
+
+    clearCutoutProgress();
     tl.dispose();
   });
 });
