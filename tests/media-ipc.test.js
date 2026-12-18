@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { desktopBackend } from '../src/storage/backends.js';
 
 const require = createRequire(import.meta.url);
-const { createMediaHandlers, allowProjectMediaPaths } = require('../electron/media-ipc.cjs');
+const { createMediaHandlers, registerMediaIpc, allowProjectMediaPaths } = require('../electron/media-ipc.cjs');
 const { createStorageHandlers } = require('../electron/storage-ipc.cjs');
 
 describe('electron/media-ipc allowlist & FD-LRU cache', () => {
@@ -86,6 +86,41 @@ describe('electron/media-ipc allowlist & FD-LRU cache', () => {
     await storage.readText(null, 'library', 'projects/p1.json');
     expect(handlers.isPathAllowed(mediaFile)).toBe(true);
     expect((await handlers.statPaths(null, [mediaFile]))[0].exists).toBe(true);
+  });
+
+  it('authorizes dropped native files via allowDropped and rejects directories, missing, or relative paths', async () => {
+    const file = path.join(tmpDir, 'dropped.mp4');
+    const dir = path.join(tmpDir, 'subdir');
+    const missing = path.join(tmpDir, 'ghost.mp4');
+    fs.writeFileSync(file, 'video-bytes');
+    fs.mkdirSync(dir);
+
+    const listeners = new Map();
+    const ipcMain = {
+      handle: vi.fn(),
+      on: vi.fn((channel, fn) => listeners.set(channel, fn)),
+    };
+    handlers = registerMediaIpc(ipcMain, { getWindow: () => ({}) });
+
+    expect(listeners.has('sibcut:media-allow-dropped')).toBe(true);
+    const callSync = (p) => {
+      const event = { returnValue: undefined };
+      listeners.get('sibcut:media-allow-dropped')(event, p);
+      return event.returnValue;
+    };
+
+    expect(callSync(dir)).toBe(false);
+    expect(handlers.isPathAllowed(dir)).toBe(false);
+    expect(callSync(missing)).toBe(false);
+    expect(handlers.isPathAllowed(missing)).toBe(false);
+    expect(callSync('relative/file.mp4')).toBe(false);
+    expect(callSync(null)).toBe(false);
+    expect(callSync('')).toBe(false);
+
+    expect(callSync(file)).toBe(true);
+    expect(handlers.isPathAllowed(file)).toBe(true);
+    expect((await handlers.statPaths(null, [file]))[0].exists).toBe(true);
+    expect((await handlers.readFile(null, file, { start: 0, end: 5 })).byteLength).toBe(5);
   });
 
   it('reuses FileHandles for repeated range reads, evicts LRU beyond capacity, and closes on shutdown', async () => {

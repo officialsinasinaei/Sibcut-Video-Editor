@@ -248,8 +248,22 @@ function createMediaHandlers(deps = {}) {
     }
   }
 
+  function allowDropped(filePath) {
+    if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) return false;
+    const resolved = path.resolve(filePath);
+    try {
+      const st = fs.statSync(resolved);
+      if (!st.isFile()) return false;
+      allowedPaths.add(resolved);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   return {
     allowPath,
+    allowDropped,
     isPathAllowed,
     closeAllHandles,
     handleCacheSize: () => handleCache.size,
@@ -342,6 +356,11 @@ function registerMediaIpc(ipcMain, deps = {}) {
   ipcMain.handle('sibcut:media-read', h.readFile);
   ipcMain.handle('sibcut:media-fingerprint', h.fingerprintPath);
   ipcMain.handle('sibcut:media-url', h.urlForPath);
+  if (typeof ipcMain.on === 'function') {
+    ipcMain.on('sibcut:media-allow-dropped', (event, filePath) => {
+      event.returnValue = h.allowDropped(filePath);
+    });
+  }
   return h;
 }
 

@@ -65,7 +65,9 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     urlForPath: (filePath) => ipcRenderer.invoke('sibcut:media-url', filePath),
     getPathForFile: (file) => {
       try {
-        return webUtils?.getPathForFile?.(file) || null;
+        const filePath = webUtils?.getPathForFile?.(file) || '';
+        if (!filePath) return null;
+        return ipcRenderer.sendSync('sibcut:media-allow-dropped', filePath) ? filePath : null;
       } catch {
         return null;
       }
