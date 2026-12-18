@@ -40,7 +40,8 @@ vi.mock('../src/engine/face-render.js', async (importOriginal) => {
 });
 
 import * as cutoutModel from '../src/model/cutout.js';
-import { computeMatteDims, rgbaToNchw } from '../src/media/segmenter.js';
+import { computeMatteDims } from '../src/media/segmenter.js';
+import { rgbaToNchw } from '../electron/cutout-ipc.cjs';
 import { LAYER_FS } from '../src/engine/shaders.js';
 import { MatteCache, prepareCutoutFrames } from '../src/engine/cutout.js';
 
@@ -56,9 +57,10 @@ function makeFakeCache() {
   return { cache, getImageData, w, h };
 }
 
-describe('RVM cutout architecture invariants', () => {
-  it('has completely removed legacy fillMatteHoles, shader band-aids, and dead uniforms', () => {
+describe('cutout architecture invariants', () => {
+  it('has completely removed legacy fillMatteHoles, stabilizeMatte, shader band-aids, and dead uniforms', () => {
     expect('fillMatteHoles' in cutoutModel).toBe(false);
+    expect('stabilizeMatte' in cutoutModel).toBe(false);
     expect(LAYER_FS).not.toMatch(/isWallLike/);
     expect(LAYER_FS).not.toMatch(/refineAndDecontaminate/);
     expect(LAYER_FS).not.toMatch(/u_matteTexel/);

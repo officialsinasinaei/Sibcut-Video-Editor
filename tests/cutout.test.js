@@ -29,7 +29,7 @@ vi.mock('../src/media/segmenter.js', () => {
   };
 });
 
-import { CUTOUT_DEFAULT, normalizeCutout, normalizeStrokes, strokeOverride, applyOverride, matteWindow, stabilizeMatte, stabilizeBytes, quantizeMatte } from '../src/model/cutout.js';
+import { CUTOUT_DEFAULT, normalizeCutout, normalizeStrokes, strokeOverride, applyOverride, matteWindow, stabilizeBytes, quantizeMatte } from '../src/model/cutout.js';
 import { normalizeClip, makeClip, createProject } from '../src/model/project.js';
 import { captureAttributes, applyAttributes, attributeGroupsFor } from '../src/ui/organize-actions.js';
 import { usesCutout } from '../src/engine/cutout.js';
@@ -72,19 +72,18 @@ describe('cutout model', () => {
   });
 
   it('steadies small flicker continuously but lets real motion through', () => {
-    const prev = new Float32Array([0.4, 0.0, 1.0]);
-    const next = stabilizeMatte(new Float32Array([0.44, 1.0, 0.98]), prev, 80);
-    expect(next[0]).toBeGreaterThan(0.4);
-    expect(next[0]).toBeLessThan(0.41); // small jitter heavily damped
-    expect(next[1]).toBeGreaterThan(0.94); // jump from 0 to 1 is real motion, passes through
-    expect(stabilizeMatte(new Float32Array([0.44]), new Float32Array([0.4]), 0)[0]).toBeCloseTo(0.44, 5);
-    expect(stabilizeMatte(new Float32Array([0.44]), null, 80)[0]).toBeCloseTo(0.44, 5);
-
     const bPrev = new Uint8ClampedArray([100, 0, 255]);
     const bNext = stabilizeBytes(new Uint8ClampedArray([110, 255, 250]), bPrev, 80);
     expect(bNext[0]).toBeGreaterThanOrEqual(100);
-    expect(bNext[0]).toBeLessThan(104);
-    expect(bNext[1]).toBeGreaterThan(240);
+    expect(bNext[0]).toBeLessThan(104); // small jitter heavily damped
+    expect(bNext[1]).toBeGreaterThan(240); // jump from 0 to 255 is real motion, passes through
+    expect(stabilizeBytes(new Uint8ClampedArray([110]), new Uint8ClampedArray([100]), 0)[0]).toBe(110);
+    expect(stabilizeBytes(new Uint8ClampedArray([110]), null, 80)[0]).toBe(110);
+
+    // Same buffer reference and identical distinct buffer both exit cleanly with no change.
+    const same = new Uint8Array(64).fill(128);
+    expect(stabilizeBytes(same, same, 80, 8, 8)).toBe(same);
+    expect(stabilizeBytes(new Uint8Array(same), same, 80, 8, 8)).toEqual(same);
 
     const bytes = new Uint8Array(3);
     quantizeMatte(new Float32Array([0.5, 0.0, 1.0]), bytes, new Float32Array([1.0, 0.0, -1.0]));

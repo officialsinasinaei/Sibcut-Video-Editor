@@ -98,9 +98,9 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     },
   }),
   cutout: Object.freeze({
-    ready: () => ipcRenderer.invoke('sibcut:rvm-ready'),
-    warm: () => ipcRenderer.invoke('sibcut:rvm-warm'),
-    reset: (sessionId) => ipcRenderer.invoke('sibcut:rvm-reset', sessionId),
-    run: (payload) => ipcRenderer.invoke('sibcut:rvm-run', payload),
+    ready: () => ipcRenderer.invoke('sibcut:cutout-ready'),
+    warm: () => ipcRenderer.invoke('sibcut:cutout-warm'),
+    reset: (sessionId) => ipcRenderer.invoke('sibcut:cutout-reset', sessionId),
+    run: (payload) => ipcRenderer.invoke('sibcut:cutout-run', payload),
   }),
 }));

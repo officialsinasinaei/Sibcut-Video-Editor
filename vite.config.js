@@ -2,10 +2,6 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   base: './',
-  assetsInclude: ['**/*.onnx'],
-  optimizeDeps: {
-    exclude: ['onnxruntime-web'],
-  },
   build: {
     target: 'es2022',
     cssTarget: 'safari16',

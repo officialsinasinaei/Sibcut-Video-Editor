@@ -124,28 +124,26 @@ function localMotionAlpha(motionEnergy, minAlpha, sigma2) {
 }
 
 // Reusable separable 5x5 box-filter scratch buffers (avoids per-frame typed-array churn).
-let _boxCap = 0;
-let _hSignedF = null;
-let _hAbsF = null;
-let _hSignedI = null;
-let _hAbsI = null;
-let _srcCopyB = null;
-let _srcCopyF = null;
+const _scratch = {
+  boxCap: 0,
+  rowCap: 0,
+  hSigned: null,
+  hAbs: null,
+  rowMin: null,
+  rowMax: null,
+};
 
-function ensureFloatBox(n) {
-  if (_boxCap >= n && _hSignedF) return;
-  _boxCap = Math.max(_boxCap, n);
-  _hSignedF = new Float32Array(_boxCap);
-  _hAbsF = new Float32Array(_boxCap);
-  _srcCopyF = new Float32Array(_boxCap);
-}
-
-function ensureIntBox(n) {
-  if (_boxCap >= n && _hSignedI) return;
-  _boxCap = Math.max(_boxCap, n);
-  _hSignedI = new Int32Array(_boxCap);
-  _hAbsI = new Int32Array(_boxCap);
-  _srcCopyB = new Uint8Array(_boxCap);
+function ensureBoxScratch(n, h) {
+  if (_scratch.boxCap < n || !_scratch.hSigned) {
+    _scratch.boxCap = Math.max(_scratch.boxCap, n);
+    _scratch.hSigned = new Int32Array(_scratch.boxCap);
+    _scratch.hAbs = new Int32Array(_scratch.boxCap);
+  }
+  if (_scratch.rowCap < h || !_scratch.rowMin) {
+    _scratch.rowCap = Math.max(_scratch.rowCap, h);
+    _scratch.rowMin = new Int32Array(_scratch.rowCap);
+    _scratch.rowMax = new Int32Array(_scratch.rowCap);
+  }
 }
 
 function horizontalBox5(src, prev, w, h, hSigned, hAbs, rowMin, rowMax) {
@@ -216,113 +214,22 @@ function horizontalBox5(src, prev, w, h, hSigned, hAbs, rowMin, rowMax) {
   return true;
 }
 
-let _rowCap = 0;
-let _rowMin = null;
-let _rowMax = null;
-function ensureRowBounds(h) {
-  if (_rowCap >= h && _rowMin) return;
-  _rowCap = Math.max(_rowCap, h);
-  _rowMin = new Int32Array(_rowCap);
-  _rowMax = new Int32Array(_rowCap);
-}
-
-/**
- * Continuous motion-adaptive dual-rate EMA in float [0, 1] space:
- * uses O(1)-per-pixel separable 5x5 spatial-neighborhood motion energy when `w`
- * and `h` are provided so isolated boundary noise locks tightly while coherent
- * local motion passes through immediately with zero motion lag.
- */
-export function stabilizeMatte(next, prev, smooth, out = null, w = 0, h = 0) {
-  const n = next.length;
-  const dst = out && out.length === n ? out : new Float32Array(n);
-  if (!prev || prev.length !== n || smooth <= 0) {
-    dst.set(next);
-    return dst;
-  }
-  const [minAlpha, sigma2] = emaParams(smooth);
-  if (w > 4 && h > 4 && n === w * h) {
-    let src = next;
-    ensureFloatBox(n);
-    ensureRowBounds(h);
-    if (dst === next) {
-      src = _srcCopyF.subarray(0, n);
-      src.set(next);
-    }
-    const hSigned = _hSignedF;
-    const hAbs = _hAbsF;
-    if (!horizontalBox5(src, prev, w, h, hSigned, hAbs, _rowMin, _rowMax)) {
-      if (dst !== next) dst.set(prev);
-      return dst;
-    }
-    for (let y = 0; y < h; y++) {
-      const y0 = y > 1 ? y - 2 : 0;
-      const y1 = y < h - 2 ? y + 2 : h - 1;
-      const yh = y1 - y0 + 1;
-      const row = y * w;
-      const rMin = _rowMin[y];
-      const rMax = _rowMax[y];
-      if (dst !== next && rMin > 0) dst.set(prev.subarray(row, row + rMin), row);
-      for (let x = rMin; x <= rMax; x++) {
-        const i = row + x;
-        const p = prev[i];
-        const d = src[i] - p;
-        if (d === 0) {
-          dst[i] = p;
-          continue;
-        }
-        const x0 = x > 1 ? x - 2 : 0;
-        const x1 = x < w - 2 ? x + 2 : w - 1;
-        const invN = 1 / (yh * (x1 - x0 + 1));
-        let sumS = 0;
-        let sumA = 0;
-        for (let ny = y0; ny <= y1; ny++) {
-          const j = ny * w + x;
-          sumS += hSigned[j];
-          sumA += hAbs[j];
-        }
-        const energy = 0.65 * Math.abs(sumS * invN) + 0.35 * (sumA * invN);
-        const alpha = localMotionAlpha(energy, minAlpha, sigma2);
-        dst[i] = p + d * alpha;
-      }
-      if (dst !== next) {
-        const tailStart = rMax >= rMin ? rMax + 1 : 0;
-        if (tailStart < w) dst.set(prev.subarray(row + tailStart, row + w), row + tailStart);
-      }
-    }
-    return dst;
-  }
-  for (let i = 0; i < n; i++) {
-    const d = next[i] - prev[i];
-    if (Math.abs(d) > 0.2) {
-      dst[i] = next[i];
-      continue;
-    }
-    const d2 = d * d;
-    dst[i] = prev[i] + d * (minAlpha + (1 - minAlpha) * (d2 / (d2 + sigma2)));
-  }
-  return dst;
-}
-
 /**
  * Byte-buffer variant (0..255) of the O(1) separable 5x5 spatial motion-adaptive EMA
  * for Alpha Matte and auxiliary segmentation buffers.
  */
 export function stabilizeBytes(next, prev, smooth, w = 0, h = 0) {
   const n = next.length;
-  if (!prev || prev.length !== n || smooth <= 0) return next;
+  if (!prev || prev.length !== n || smooth <= 0 || next === prev) return next;
   const [minAlpha, sigma2] = emaParams(smooth);
   const inv255 = 1 / 255;
   if (w > 4 && h > 4 && n === w * h) {
-    ensureIntBox(n);
-    ensureRowBounds(h);
-    const src = _srcCopyB.subarray(0, n);
-    src.set(next);
-    const hSigned = _hSignedI;
-    const hAbs = _hAbsI;
-    if (!horizontalBox5(src, prev, w, h, hSigned, hAbs, _rowMin, _rowMax)) return next;
+    ensureBoxScratch(n, h);
+    const { hSigned, hAbs, rowMin, rowMax } = _scratch;
+    if (!horizontalBox5(next, prev, w, h, hSigned, hAbs, rowMin, rowMax)) return next;
     for (let y = 0; y < h; y++) {
-      const rMin = _rowMin[y];
-      const rMax = _rowMax[y];
+      const rMin = rowMin[y];
+      const rMax = rowMax[y];
       if (rMax < rMin) continue;
       const y0 = y > 1 ? y - 2 : 0;
       const y1 = y < h - 2 ? y + 2 : h - 1;
@@ -331,7 +238,7 @@ export function stabilizeBytes(next, prev, smooth, w = 0, h = 0) {
       for (let x = rMin; x <= rMax; x++) {
         const i = row + x;
         const pByte = prev[i];
-        const nByte = src[i];
+        const nByte = next[i];
         if (nByte === pByte) continue;
         const x0 = x > 1 ? x - 2 : 0;
         const x1 = x < w - 2 ? x + 2 : w - 1;

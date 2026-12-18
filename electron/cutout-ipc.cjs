@@ -3,14 +3,18 @@ const os = require('node:os');
 const path = require('node:path');
 
 function resolveModelPath() {
-  if (process.env.RVM_MODEL_PATH && fs.existsSync(process.env.RVM_MODEL_PATH)) {
-    return process.env.RVM_MODEL_PATH;
+  if (process.env.SIBCUT_CUTOUT_MODEL_PATH && fs.existsSync(process.env.SIBCUT_CUTOUT_MODEL_PATH)) {
+    return process.env.SIBCUT_CUTOUT_MODEL_PATH;
   }
   const candidates = [
     path.join(__dirname, '..', 'src', 'media', 'models', 'ppmattingv2-human.onnx'),
     path.join(process.resourcesPath || '', 'models', 'ppmattingv2-human.onnx'),
   ];
   return candidates.find((p) => p && fs.existsSync(p)) || null;
+}
+
+function formatEp(ep) {
+  return typeof ep === 'string' ? ep : `${ep.name}(deviceId=${ep.deviceId})`;
 }
 
 const NORM_LUT = new Float32Array(256);
@@ -29,9 +33,15 @@ function rgbaToNchw(rgba, width, height, out = null) {
   return dst;
 }
 
-function registerRvmIpc({ ipcMain, app: appArg } = {}) {
+function registerCutoutIpc({
+  ipcMain,
+  app: appArg,
+  ort: ortOverride = null,
+  modelPath: modelPathOverride = null,
+  logger = console,
+} = {}) {
   let activeProvider = 'ort-node-cpu';
-  let ort = null;
+  let ort = ortOverride;
   let inferenceSession = null;
   let initPromise = null;
   const clipStates = new Map();
@@ -48,8 +58,8 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
     if (inferenceSession) return inferenceSession;
     if (!initPromise) {
       initPromise = (async () => {
-        ort = require('onnxruntime-node');
-        const modelPath = resolveModelPath();
+        if (!ort) ort = require('onnxruntime-node');
+        const modelPath = modelPathOverride || resolveModelPath();
         if (!modelPath) throw new Error('PP-MattingV2 model file not found.');
         const pref = String(process.env.SIBCUT_ORT_EP || '').toLowerCase();
         const eps = pref === 'cpu'
@@ -60,6 +70,7 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
               'cpu',
             ];
         const cpuThreads = Math.max(2, Math.min(8, os.cpus()?.length || 4));
+        const failures = [];
         for (const ep of eps) {
           try {
             inferenceSession = await ort.InferenceSession.create(modelPath, {
@@ -71,10 +82,16 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
               ...(ep === 'cpu' ? { intraOpNumThreads: cpuThreads, interOpNumThreads: 1 } : {}),
             });
             activeProvider = typeof ep === 'string' ? `ort-node-${ep}` : `ort-node-dml-${ep.deviceId}`;
+            const fallbackNote = failures.length ? ` after fallback from ${failures.join('; ')}` : '';
+            logger?.info?.(`[cutout-ipc] initialized ${activeProvider} (${formatEp(ep)})${fallbackNote}`);
             return inferenceSession;
-          } catch {}
+          } catch (err) {
+            const reason = err?.message || String(err);
+            failures.push(`${formatEp(ep)}: ${reason}`);
+            logger?.warn?.(`[cutout-ipc] execution provider ${formatEp(ep)} failed: ${reason}`);
+          }
         }
-        throw new Error('No ONNX Runtime execution provider available.');
+        throw new Error(`No ONNX Runtime execution provider available (${failures.join('; ')}).`);
       })().catch((err) => {
         initPromise = null;
         throw err;
@@ -100,8 +117,8 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
         src.dispose?.();
         for (const x of Object.values(out || {})) x?.dispose?.();
       }
-    } catch {
-      /* warmup is opportunistic */
+    } catch (err) {
+      logger?.warn?.(`[cutout-ipc] warmup skipped: ${err?.message || String(err)}`);
     }
   }
 
@@ -180,11 +197,13 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
     urgentQueue.length = 0;
     bgQueue.length = 0;
     clipStates.clear();
-    void inferenceSession?.release?.().catch(() => {});
+    void inferenceSession?.release?.().catch((err) => {
+      logger?.warn?.(`[cutout-ipc] session release failed: ${err?.message || String(err)}`);
+    });
     inferenceSession = null;
   });
 
-  ipcMain.handle('sibcut:rvm-ready', async () => {
+  ipcMain.handle('sibcut:cutout-ready', async () => {
     await ensureSession();
     return {
       provider: activeProvider,
@@ -193,12 +212,12 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
     };
   });
 
-  ipcMain.handle('sibcut:rvm-warm', () => {
+  ipcMain.handle('sibcut:cutout-warm', () => {
     void enqueue(() => warmUpSession(), { priority: 'background' });
     return true;
   });
 
-  ipcMain.handle('sibcut:rvm-reset', (event, sessionId) => {
+  ipcMain.handle('sibcut:cutout-reset', (event, sessionId) => {
     if (!sessionId) return true;
     const senderId = event?.sender?.id ?? 0;
     const key = `${senderId}:${String(sessionId)}`;
@@ -208,7 +227,7 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
     }, { priority: 'urgent' });
   });
 
-  ipcMain.handle('sibcut:rvm-run', (event, payload = {}) => {
+  ipcMain.handle('sibcut:cutout-run', (event, payload = {}) => {
     const { sessionId = 'default', rgba, width, height, flipY = true, priority = 'normal', seq = 0 } = payload;
     if (!rgba || !Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) return null;
     const bytes = rgba instanceof Uint8Array
@@ -228,7 +247,6 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
 
     const shouldSkip = () => {
       if (sender?.isDestroyed?.()) return true;
-      if (priority === 'background' && urgentQueue.length > 0) return false; // urgent queue runs first anyway via pump
       if (priority === 'urgent' && seq > 0 && (latestUrgentSeq.get(key) || 0) > seq) return true;
       return false;
     };
@@ -274,7 +292,13 @@ function registerRvmIpc({ ipcMain, app: appArg } = {}) {
 
   return {
     warmUp: () => enqueue(() => warmUpSession(), { priority: 'background' }),
+    getStateStats: () => ({
+      clipStateCount: clipStates.size,
+      urgentQueueLength: urgentQueue.length,
+      bgQueueLength: bgQueue.length,
+      activeProvider,
+    }),
   };
 }
 
-module.exports = { registerRvmIpc };
+module.exports = { registerCutoutIpc, rgbaToNchw, resolveModelPath };

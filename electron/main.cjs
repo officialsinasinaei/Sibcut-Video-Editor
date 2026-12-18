@@ -8,7 +8,7 @@ const { registerMediaIpc } = require('./media-ipc.cjs');
 const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
 const { registerExportStreamIpc } = require('./export-stream.cjs');
 const { registerUpdaterIpc } = require('./updater.cjs');
-const { registerRvmIpc } = require('./rvm-ipc.cjs');
+const { registerCutoutIpc } = require('./cutout-ipc.cjs');
 const {
   parseLaunchArgs,
   createLaunchCoordinator,
@@ -89,7 +89,7 @@ function isAllowedNavigation(targetUrl) {
 let mainWindow = null;
 let ffmpegExportManager = null;
 let exportStreamManager = null;
-let rvmController = null;
+let cutoutController = null;
 let storageHandlers = null;
 let mediaHandlers = null;
 const launchCoordinator = createLaunchCoordinator();
@@ -202,7 +202,7 @@ function createMainWindow() {
       win.show();
       // Compile DirectML cutout graph in idle background right after first paint so
       // clicking "Remove background" later has 0ms session compilation delay.
-      if (rvmController?.warmUp) setTimeout(() => { void rvmController.warmUp(); }, 150);
+      if (cutoutController?.warmUp) setTimeout(() => { void cutoutController.warmUp(); }, 150);
     }
   });
 
@@ -368,7 +368,7 @@ function registerIpcHandlers() {
   ffmpegExportManager = registerFfmpegExportIpc({ ipcMain, app, dialog, BrowserWindow });
   exportStreamManager = registerExportStreamIpc({ ipcMain, BrowserWindow });
   registerUpdaterIpc({ ipcMain, app, dialog, getMainWindow: () => mainWindow });
-  rvmController = registerRvmIpc({ ipcMain, app });
+  cutoutController = registerCutoutIpc({ ipcMain, app });
 
   ipcMain.handle('sibcut:launch-consume-pending', () => launchCoordinator.consumePending());
 
