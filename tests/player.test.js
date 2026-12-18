@@ -1,15 +1,14 @@
-// The live preview's playback of media elements (jsdom: elements are stand-ins).
+// Live preview playback on the unified WebCodecs/FrameCache + AudioSyncController pipeline.
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { EditorStore } from '../src/model/store.js';
-import { Player } from '../src/engine/player.js';
+import { Player, projectStructSig } from '../src/engine/player.js';
 import { TimelineClock } from '../src/engine/timeline-clock.js';
 import { FrameCache, MAX_VIDEO_CACHE_BYTES } from '../src/engine/frame-cache.js';
-import { Compositor } from '../src/engine/compositor.js';
+import { PlayheadIndex } from '../src/engine/playhead-cache.js';
+import { Compositor, CacheRegistry } from '../src/engine/compositor.js';
 import { sweepClipFx } from '../src/engine/fx-render.js';
-import { MediaPool } from '../src/engine/media-pool.js';
-import { evaluate } from '../src/engine/scene.js';
-import { addClip, setTransition, setSpeed } from '../src/model/timeline.js';
-import { createCompound, breakApart } from '../src/model/compound.js';
+import { continuesInto } from '../src/engine/audio-sync.js';
+import { addClip } from '../src/model/timeline.js';
 import { fixture, clip, onMain, s } from './helpers.js';
 
 const players = [];
@@ -17,14 +16,26 @@ afterEach(() => {
   for (const p of players.splice(0)) p.dispose();
 });
 
-/** A player whose pool hands out fake elements: { el, gain } per clip id. */
+function makeMockComp(matteCache = null) {
+  const caches = new CacheRegistry();
+  if (matteCache) caches.set('matte', matteCache);
+  return {
+    caches,
+    warmProjectPrograms: vi.fn(),
+    resize: vi.fn(),
+    render: () => true,
+    dispose: () => caches.dispose(),
+  };
+}
+
+/** A player whose pool hands out fake audio/media elements: { el, gain } per clip id. */
 function setup(project) {
   const store = new EditorStore(project);
-  const player = new Player({ store, library: { mediaURL: () => 'blob:x' }, canvas: document.createElement('canvas') });
+  const player = new Player({ store, library: { mediaURL: () => 'blob:x', mediaBlob: async () => new Blob() }, canvas: document.createElement('canvas') });
   players.push(player);
   const entries = new Map();
   const pool = player.pool;
-  pool.audioCtx = { currentTime: 0, close: () => Promise.resolve() };
+  pool.audioCtx = { state: 'running', currentTime: 0, resume: () => Promise.resolve(), close: () => Promise.resolve() };
   pool.claim = (c) => {
     let e = entries.get(c.id);
     if (!e) {
@@ -43,89 +54,22 @@ function setup(project) {
   pool.seek = (e, sec) => (e.el.currentTime = sec);
   pool.endFrame = () => {};
   player.playing = true;
-  const frame = (t) => player._syncMedia(t, evaluate(store.project, t));
+  const frame = (t) => player.audioSync.syncMedia(t);
   return { player, entries, frame };
 }
 
-describe('preview playback through transitions', () => {
-  it('drives a retained partner at the retimed source rate and keeps its sound silent', () => {
-    const p = fixture();
-    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 2, 2, { in: s(3) }));
-    setTransition(p, a.id, 'mix', s(1));
-    const c = createCompound(p, [a.id, b.id], { ripple: false });
-    c.in = s(1.6); c.duration = s(0.3);
-    const [child] = breakApart(p, c.id);
-    setSpeed(p, child.id, 2, { ripple: false });
-    const { player, entries, frame } = setup(p);
-    player._startWait = { ref: null };
-    frame(s(0.1));
-    const partner = entries.get(`${child.id}~transition:0`);
-    expect(partner.el.currentTime).toBeCloseTo(2.8);
-    expect(partner.el.playbackRate).toBeCloseTo(2);
-    expect(partner.gain.gain.value).toBe(0);
-    expect(player._startWait.ref.entry).toBe(entries.get(child.id));
-  });
+describe('audio sync through cuts and media boundaries', () => {
   it('silences the outgoing clip once its cut has passed, as the export does', () => {
     const p = fixture();
     const [a, b] = onMain(p, clip('video', 0, 5, { transition: { id: 'mix', duration: s(2) } }), clip('video', 5, 5, { in: s(2) }));
     const { entries, frame } = setup(p);
     frame(s(4.5));
     expect(entries.get(a.id).gain.gain.value).toBe(1);
-    expect(entries.get(b.id).gain.gain.value).toBe(0);
-    frame(s(5.5));
-    // A is still drawn (fading out) but no longer heard.
-    expect(entries.get(a.id).el.paused).toBe(false);
-    expect(entries.get(a.id).gain.gain.value).toBe(0);
+    expect(entries.has(b.id)).toBe(false);
+    const mapAfter = frame(s(5.5));
+    // A is no longer claimed/heard past its cut; B is active and audible.
+    expect(mapAfter.has(a.id)).toBe(false);
     expect(entries.get(b.id).gain.gain.value).toBe(1);
-  });
-
-  it('holds the first frame of an incoming clip without a head handle instead of looping it', () => {
-    const p = fixture();
-    const [, b] = onMain(p, clip('video', 0, 5, { transition: { id: 'mix', duration: s(2) } }), clip('video', 5, 5));
-    const { entries, frame } = setup(p);
-    for (const t of [4.1, 4.3, 4.5, 4.7, 4.9]) frame(s(t));
-    const el = entries.get(b.id).el;
-    expect(el.paused).toBe(true);
-    expect(el.plays).toBe(0);
-    expect(el.currentTime).toBe(0);
-    frame(s(5.05));
-    expect(el.paused).toBe(false);
-  });
-
-  it('plays the head handle of an incoming clip that has one', () => {
-    const p = fixture();
-    const [, b] = onMain(p, clip('video', 0, 5, { transition: { id: 'mix', duration: s(2) } }), clip('video', 5, 5, { in: s(3) }));
-    const { entries, frame } = setup(p);
-    frame(s(4.2));
-    const el = entries.get(b.id).el;
-    expect(el.paused).toBe(false);
-    expect(el.currentTime).toBeCloseTo(2.2, 5);
-  });
-
-  it('holds the last frame of an outgoing clip that ends with its media', () => {
-    const p = fixture(); // 'vid' is 10 s long
-    const [a] = onMain(p, clip('video', 0, 5, { in: s(5), transition: { id: 'wipe-left', duration: s(2) } }), clip('video', 5, 5));
-    const { entries, frame } = setup(p);
-    frame(s(4.9));
-    for (const t of [5.1, 5.3, 5.5, 5.7, 5.9]) frame(s(t));
-    const e = entries.get(a.id);
-    expect(e.el.paused).toBe(true);
-    expect(e.el.currentTime).toBeCloseTo(9.999, 3);
-    expect(e.gain.gain.value).toBe(0);
-  });
-
-  it('holds the last frame of a clip that runs past the end of its media instead of replaying it', () => {
-    const p = fixture(); // 'vid' is 10 s long; the clip asks for 12 s of it (a shorter file replaced it)
-    const [a] = onMain(p, clip('video', 0, 12));
-    const { entries, frame } = setup(p);
-    frame(s(9.9));
-    expect(entries.get(a.id).el.paused).toBe(false);
-    for (const t of [10.1, 10.5, 11, 11.5]) frame(s(t));
-    const e = entries.get(a.id);
-    // Playing on at the media's end would start the element over from its first frame.
-    expect(e.el.paused).toBe(true);
-    expect(e.el.plays).toBe(1);
-    expect(e.el.currentTime).toBeCloseTo(9.999, 3);
   });
 
   it('keeps the sound of a clip that runs past the end of its file quiet instead of replaying it', () => {
@@ -143,8 +87,15 @@ describe('preview playback through transitions', () => {
     expect(e.el.paused).toBe(true);
     expect(e.el.plays).toBe(1);
     expect(e.el.currentTime).toBeCloseTo(29.999, 3);
-    // Held there, not sought again every frame.
     expect(e.el.seeks).toBe(seeks);
+  });
+
+  it('detects contiguous split cuts via continuesInto', () => {
+    const a = clip('video', 0, 5, { in: s(0), assetId: 'vid' });
+    const b = clip('video', 5, 5, { in: s(5), assetId: 'vid' });
+    const c = clip('video', 5, 5, { in: s(7), assetId: 'vid' });
+    expect(continuesInto(a, b)).toBe(true);
+    expect(continuesInto(a, c)).toBe(false);
   });
 });
 
@@ -196,49 +147,6 @@ describe('preview quality', () => {
   });
 });
 
-describe('starting playback', () => {
-  it('holds the clock until the video on screen has started, then runs with it', () => {
-    const p = fixture();
-    onMain(p, clip('video', 0, 5));
-    const { player, entries, frame } = setup(p);
-    player.playing = false;
-    player.invalidate = () => {};
-    let now = 1000;
-    vi.spyOn(performance, 'now').mockImplementation(() => now);
-    try {
-      player.play();
-      frame(0);
-      const el = [...entries.values()][0].el;
-      expect(el.paused).toBe(false);
-      now = 1100; // 100 ms in, the video has not moved yet
-      expect(player._heldTime(now)).toBe(0);
-      now = 1150;
-      el.currentTime = 0.05; // now it plays
-      expect(player._heldTime(now)).toBe(50_000);
-      now = 1200;
-      el.currentTime = 0.1;
-      expect(player._heldTime(now)).toBe(100_000);
-      // After the start-up window the clock runs on its own.
-      now = 2000;
-      expect(player._heldTime(now)).toBe(null);
-      expect(player.timeStart + (now - player.clockStart) * 1000).toBe(900_000);
-    } finally {
-      vi.restoreAllMocks();
-    }
-  });
-
-  it('runs at once when no video is on screen', () => {
-    const p = fixture();
-    onMain(p, clip('image', 0, 5));
-    const { player, frame } = setup(p);
-    player.playing = false;
-    player.invalidate = () => {};
-    player.play();
-    frame(0);
-    expect(player._heldTime(performance.now())).toBe(null);
-  });
-});
-
 describe('losing the GPU context', () => {
   it('draws the frame again once the context is restored', () => {
     const p = fixture();
@@ -260,6 +168,7 @@ describe('jumping while playing', () => {
     onMain(p, clip('image', 0, 10));
     const { player } = setup(p);
     player.playing = false;
+    player.pool.audioCtx.state = 'suspended';
     vi.spyOn(player, 'invalidate').mockImplementation(() => {});
     vi.spyOn(player, 'renderFrame').mockImplementation(() => {});
     vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 0);
@@ -289,36 +198,12 @@ describe('jumping while playing', () => {
   });
 });
 
-describe('warming up the next clip', () => {
-  it('lets the element playing a split clip play on into its second half', () => {
-    const p = fixture();
-    const [, b] = onMain(p, clip('video', 0, 5), clip('video', 5, 5, { in: s(5) }));
-    const { entries, frame } = setup(p);
-    for (const t of [3.6, 4.2, 4.9]) frame(s(t));
-    // No second element sought to the second half and left waiting.
-    expect(entries.has(b.id)).toBe(false);
-  });
-
-  it('readies the next clip at the first frame its transition shows', () => {
-    const p = fixture();
-    const [a, b] = onMain(p, clip('video', 0, 5, { transition: { id: 'mix', duration: s(2) } }), clip('video', 5, 5, { in: s(3) }));
-    const { entries, frame } = setup(p);
-    frame(s(3));
-    // The transition starts drawing b at 4 s, one second before its start: 2 s into the file.
-    expect(entries.get(b.id).el.currentTime).toBeCloseTo(2, 5);
-    expect(entries.get(b.id).el.paused).toBe(true);
-    for (const t of [4.2, 5.5, 6.5]) frame(s(t));
-    // Once a has left the screen it is not sought back to its start to be readied again.
-    expect(entries.get(a.id).el.currentTime).toBeCloseTo(5.5, 5);
-  });
-});
-
 describe('a player that was disposed', () => {
   it('stays stopped when something it was waiting for finishes later', () => {
     const p = fixture();
     onMain(p, clip('video', 0, 4));
     const store = new EditorStore(p);
-    const player = new Player({ store, library: { mediaURL: () => 'blob:x' }, canvas: document.createElement('canvas') });
+    const player = new Player({ store, library: { mediaURL: () => 'blob:x', mediaBlob: async () => new Blob() }, canvas: document.createElement('canvas') });
     player.playing = true;
     player.dispose();
     const raf = vi.spyOn(globalThis, 'requestAnimationFrame');
@@ -333,63 +218,12 @@ describe('a player that was disposed', () => {
   });
 });
 
-describe('a jump during playback on a file that seeks slowly', () => {
-  /** Drive the real clock, element drive and seek bookkeeping against an element whose seeks take `latency` ms. */
-  function simulate(latency, seconds = 6) {
-    let now = 1000;
-    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
-    const el = {
-      paused: false, seeking: false, duration: 600, playbackRate: 1, readyState: 4, pos: 2, target: 0, done: 0, seeks: 0,
-      play() { this.paused = false; return Promise.resolve(); },
-      pause() { this.paused = true; },
-    };
-    Object.defineProperty(el, 'currentTime', {
-      get() { return this.seeking ? this.target : this.pos; },
-      set(v) { this.target = v; this.seeking = true; this.done = now + latency; this.seeks++; },
-    });
-    const entry = { el, pendingSeek: null, gain: null };
-    const pool = { seek: MediaPool.prototype.seek, seekLead: MediaPool.prototype.seekLead, _seeked: MediaPool.prototype._seeked };
-    const p = Object.assign(Object.create(Player.prototype), { playing: true, store: { fps: 30 }, pool, audioGraph: { reset() {} }, invalidate() {} });
-    const c = { id: 'c', start: 0, in: 0, duration: 600e6, speed: 1 };
-    // The user clicks the timeline at 10 s while it plays.
-    p.timeStart = 10e6;
-    p.clockStart = now;
-    p._holdClock();
-    const dt = 1000 / 60;
-    let lag = 0;
-    for (let i = 0; i < seconds * 60; i++) {
-      now += dt;
-      if (el.seeking && now >= el.done) {
-        el.seeking = false;
-        el.pos = el.target;
-        pool._seeked(entry);
-      } else if (!el.paused && !el.seeking) el.pos += dt / 1000;
-      const t = p._heldTime(now) ?? p.timeStart + (now - p.clockStart) * 1000;
-      const w = p._startWait;
-      if (w && !w.ref && !el.paused) w.ref = { entry, sec: t / 1e6, t, speed: 1 };
-      p._drive(entry, c, t / 1e6, 30, true, t, false);
-      if (p._startWait) p._startWait.synced = true;
-      if (i > 4 * 60) lag = Math.max(lag, Math.abs(t / 1e6 - el.currentTime));
-    }
-    clock.mockRestore();
-    return { seeks: el.seeks, seeking: el.seeking, lag };
-  }
-
-  it.each([60, 190, 230, 300, 600, 1200])('settles when a seek takes %i ms', (latency) => {
-    const r = simulate(latency);
-    expect(r.seeking).toBe(false);
-    expect(r.seeks).toBeLessThanOrEqual(4);
-    // Within what playback tolerates without seeking again.
-    expect(r.lag).toBeLessThan(0.2);
-  });
-});
-
-describe('deterministic cutout transport state machine', () => {
+describe('deterministic unified transport state machine', () => {
   it('increments _epoch, cancels raf, pauses pool, and halts cleanly on pause()', () => {
     const p = fixture();
     onMain(p, clip('video', 0, 5));
     const { player } = setup(p);
-    player.compositor = { _matteCache: null, resize() {}, render() { return true; }, dispose() {} };
+    player.compositor = makeMockComp();
     player.state = 'playing';
     player.raf = 42;
     const cancelSpy = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
@@ -410,13 +244,12 @@ describe('deterministic cutout transport state machine', () => {
     onMain(p, c);
     const { player, entries } = setup(p);
     player.playing = false;
-    player.compositor = { _matteCache: { hasFrame: () => false, totalBytes: 0, maxBytes: 1e9, dispose() {} }, resize() {}, render() { return true; }, dispose() {} };
-    player._startVideoProducer = vi.fn();
+    player.compositor = makeMockComp({ hasAlpha: () => false, totalBytes: 0, maxBytes: 1e9, dispose() {} });
+    player.scheduler.startVideoProducer = vi.fn();
 
     player.play();
     expect(player.state).toBe('buffering');
     expect(player.playing).toBe(true);
-    // Audio elements remain strictly paused while buffering.
     expect([...entries.values()].every((e) => e.el.paused)).toBe(true);
 
     const epoch = player._epoch;
@@ -439,8 +272,8 @@ describe('deterministic cutout transport state machine', () => {
     c.cutout = { feather: 25, shrink: 0, smooth: 40 };
     onMain(p, c);
     const { player } = setup(p);
-    player.compositor = { _matteCache: { hasFrame: () => false, reconcile() {}, totalBytes: 0, maxBytes: 1e9, dispose() {} }, resize() {}, render() { return true; }, dispose() {} };
-    player._startVideoProducer = vi.fn();
+    player.compositor = makeMockComp({ hasAlpha: () => false, reconcile() {}, totalBytes: 0, maxBytes: 1e9, dispose() {} });
+    player.scheduler.startVideoProducer = vi.fn();
 
     const playEvents = [];
     player.on('play', (ev) => playEvents.push(ev.playing));
@@ -448,19 +281,18 @@ describe('deterministic cutout transport state machine', () => {
     let now = 1000;
     vi.spyOn(performance, 'now').mockImplementation(() => now);
     try {
+      player.pool.audioCtx.state = 'suspended';
       player.state = 'playing';
       player.clockStart = 1000;
       player.timeStart = 3_400_000;
-      player._startWait = null;
+      player.clock.start(3_400_000, 1000, player.pool.audioCtx);
 
-      // Cross end-of-clip (3_440_000us) even though boundary matte is uncached: must pause cleanly, never enter buffering.
       now = 1060;
       player._tick();
       expect(player.state).toBe('paused');
       expect(player.playing).toBe(false);
       expect(playEvents).toEqual([false]);
 
-      // Stopping slightly inside final frame still rewinds cleanly to 0 on play().
       player.store.seek(3_433_333);
       player.play();
       expect(player.store.time).toBe(0);
@@ -468,69 +300,19 @@ describe('deterministic cutout transport state machine', () => {
       vi.restoreAllMocks();
     }
   });
-
-  it('snapshots already-decoded video element immediately without blocking on FrameSource._open', async () => {
-    const p = fixture();
-    const c = clip('video', 0, 10);
-    c.cutout = { feather: 25, shrink: 0, smooth: 0 };
-    onMain(p, c);
-    const { player, entries } = setup(p);
-    await Promise.resolve(); // flush constructor microtask before attaching mock compositor
-    player.playing = false;
-    player.state = 'paused';
-    const inferCalls = [];
-    const decodeExactSpy = vi.spyOn(player.frames, 'decodeExact').mockResolvedValue(null);
-    vi.spyOn(player.frames, 'isReady').mockReturnValue(false);
-    vi.spyOn(player.frames, 'request').mockImplementation(() => {});
-
-    player.compositor = {
-      _matteCache: {
-        setPlayhead: vi.fn(),
-        hasFrame: () => false,
-        hasAlpha: () => false,
-        pairCanvas: vi.fn(),
-        inferFromCanvas: async (_l, opts) => { inferCalls.push(opts); return { key: 'a|0', sourceCanvas: opts.sourceCanvas }; },
-        reconcile() {},
-        dispose() {},
-      },
-      resize() {},
-      render() { return true; },
-      dispose() {},
-    };
-
-    const fakeEl = { currentTime: 0, seeking: false, readyState: 4, videoWidth: 1920, videoHeight: 1080 };
-    const origCreate = document.createElement.bind(document);
-    const createSpy = vi.spyOn(document, 'createElement').mockImplementation((tag) => {
-      if (tag === 'canvas') return { width: 0, height: 0, getContext: () => ({ drawImage: vi.fn() }) };
-      return origCreate(tag);
-    });
-    player._frameElements = new Map([[c.id, { el: fakeEl }]]);
-    try {
-      player._requestCutoutFrame({ clip: c, cutout: c.cutout }, { id: 'a1', width: 1920, height: 1080 }, 0, 0);
-      await player._cutoutJobs.get(c.id).inFlight;
-      expect(inferCalls).toHaveLength(1);
-      expect(inferCalls[0].priority).toBe('urgent');
-      expect(decodeExactSpy).not.toHaveBeenCalled();
-    } finally {
-      createSpy.mockRestore();
-      void entries;
-    }
-  });
 });
 
-describe('v1 TimelineClock and FrameCache Four Laws', () => {
+describe('v1 TimelineClock, FrameCache, and PlayheadIndex', () => {
   it('locks TimelineClock to running AudioContext.currentTime, falls back monotonically, and quantizes frames', () => {
     const clock = new TimelineClock();
     const audioCtx = { state: 'running', currentTime: 10.0 };
     clock.start(1_000_000, 500, audioCtx);
     audioCtx.currentTime = 10.5;
-    // Ignores jittery performance.now when live AudioContext clock is running
     expect(clock.currentUs(900, audioCtx)).toBeCloseTo(1_500_000, -1);
     const q = clock.quantize(1_512_000, 30);
     expect(q.frameIdx).toBe(45);
     expect(q.timeUs).toBe(1_500_000);
 
-    // Suspended audio context cleanly falls back to monotonic performance.now
     audioCtx.state = 'suspended';
     clock.start(0, 1000, audioCtx);
     expect(clock.currentUs(1250, audioCtx)).toBe(250_000);
@@ -538,7 +320,6 @@ describe('v1 TimelineClock and FrameCache Four Laws', () => {
 
   it('keys FrameCache strictly by (sourceId, frameIdx), separates meta, caps <= 256MB, and evicts farthest with canvas release', () => {
     expect(MAX_VIDEO_CACHE_BYTES).toBe(256 * 1024 * 1024);
-    // 100x100 RGBA canvas = 40,000 B -> maxBytes 100,000 B holds 2 pixel canvases while retaining lightweight meta
     const fc = new FrameCache({ maxBytes: 100_000 });
     fc.protectedRadius = 20;
     const c10 = { width: 100, height: 100 };
@@ -550,18 +331,46 @@ describe('v1 TimelineClock and FrameCache Four Laws', () => {
     fc.set('assetA', 2000, { canvas: c2000, sec: 66.667, ts: 66.667 });
     fc.set('assetA', 11, { canvas: c11, sec: 0.367, ts: 0.367 });
 
-    // Distant frame 2000 must be evicted & zeroed, protecting near-playhead 10 & 11
     expect(fc.has('assetA', 2000)).toBe(false);
     expect(c2000.width).toBe(0);
     expect(c2000.height).toBe(0);
     expect(fc.has('assetA', 10)).toBe(true);
     expect(fc.has('assetA', 11)).toBe(true);
-    // Law 1: compact metadata survives pixel eviction
     expect(fc.getMeta('assetA', 2000)?.frameIdx).toBe(2000);
-    // Law 3: any clip ID sharing assetA reuses exact (assetA, 10)
     expect(fc.getExact('assetA', 10)?.canvas).toBe(c10);
     expect(fc.frameBytes).toBeLessThanOrEqual(100_000);
+
+    // Deleting lastCoherent falls back in O(1) via PlayheadIndex tailKey
+    fc.deleteKey('assetA|10');
+    expect(fc.getLastCoherent('assetA')?.canvas).toBe(c11);
     fc.dispose();
+  });
+
+  it('PlayheadIndex prefers other-source eviction when playhead is protected, and distant same-source beyond penalty', () => {
+    const idx = new PlayheadIndex();
+    idx.add('a|10', 'a', 10);
+    idx.add('a|12', 'a', 12);
+    idx.add('b|5', 'b', 5);
+    expect(idx.pickEvictKey({ keepKey: 'a|12', playheadId: 'a', playheadFrameIdx: 12, protectedRadius: 48 })).toBe('b|5');
+
+    idx.add('a|5000', 'a', 5000);
+    expect(idx.pickEvictKey({ keepKey: 'a|12', playheadId: 'a', playheadFrameIdx: 12, protectedRadius: 48, otherSourcePenalty: 2000 })).toBe('a|5000');
+  });
+
+  it('projectStructSig is order-independent over assets and ignores shader-only slider edits', () => {
+    const p1 = fixture();
+    const p2 = fixture();
+    p1.assets = { z: { id: 'z', hash: 'hz', duration: 10 }, a: { id: 'a', hash: 'ha', duration: 5 } };
+    p2.assets = { a: { id: 'a', hash: 'ha', duration: 5 }, z: { id: 'z', hash: 'hz', duration: 10 } };
+    expect(projectStructSig(p1)).toBe(projectStructSig(p2));
+
+    const c = clip('video', 0, 5, { cutout: { feather: 10, shrink: 0, smooth: 0 } });
+    onMain(p1, c);
+    const sig1 = projectStructSig(p1);
+    c.cutout.feather = 80;
+    expect(projectStructSig(p1)).toBe(sig1);
+    c.start = s(1);
+    expect(projectStructSig(p1)).not.toBe(sig1);
   });
 });
 
@@ -573,7 +382,6 @@ describe('v2 Multi-Track and FX Optimization', () => {
     onMain(p, cMain);
     p.tracks.unshift({ id: 'tOverlay', kind: 'video', locked: false, hidden: false, muted: false, clips: [cPip] });
     const { player } = setup(p);
-    player._useUnifiedVideoDecoder = () => true;
 
     const canvasA = { width: 640, height: 360 };
     const canvasB = { width: 640, height: 360 };
@@ -639,14 +447,12 @@ describe('v3 Heavy AI Cutout Unification & Zero-Reinference Sliders', () => {
     const c = clip('video', 0, 10, { id: 'cCut', assetId: 'vid', cutout: { feather: 25, shrink: 0, smooth: 40 } });
     onMain(p, c);
     const { player } = setup(p);
-    player._useUnifiedVideoDecoder = () => true;
 
     const sharedCanvas = { width: 1280, height: 720 };
     player.frameCache.set('vid', 30, { canvas: sharedCanvas, sec: 1.0, ts: 1.0 });
 
     const mc = {
       alphas: new Map([['vid|30', { key: 'vid|30', assetId: 'vid', frameIdx: 30, w: 512, h: 512, modelAlpha: new Uint8Array(512 * 512), version: 7 }]]),
-      frameBytes: 0,
       setPlayhead: vi.fn(),
       getAlphaPacket(clipId, assetId, idx, layer, info) {
         const al = this.alphas.get(`${assetId}|${idx}`);
@@ -655,21 +461,26 @@ describe('v3 Heavy AI Cutout Unification & Zero-Reinference Sliders', () => {
       reconcile: vi.fn(),
       dispose: vi.fn(),
     };
-    player.compositor = { _matteCache: mc, warmProjectPrograms: vi.fn(), resize: vi.fn(), render: () => true, dispose: vi.fn() };
+    player.compositor = makeMockComp(mc);
 
     const res = player._resolve({ kind: 'media', clip: c, asset: p.assets.vid, sourceTime: 1e6, trackIndex: 0 });
     expect(res).toBeTruthy();
     expect(res.key).toBe('vid:cCut');
     expect(res.source).toBe(sharedCanvas);
-    expect(mc.frameBytes).toBe(0);
 
-    // Slider-only edits (Edge softness / Edge position / opacity) must NOT abort background wave (_bgGen) or re-reconcile
-    const genBefore = player._bgGen;
+    // Slider-only edits must NOT abort background wave (bgGen) or re-reconcile.
+    const genBefore = player.scheduler.bgGen;
     mc.reconcile.mockClear();
     player.store.update('Edit Cutout Slider', (proj) => {
       proj.tracks[0].clips[0].cutout = { feather: 70, shrink: 12, smooth: 40 };
     });
-    expect(player._bgGen).toBe(genBefore);
+    expect(player.scheduler.bgGen).toBe(genBefore);
+    expect(mc.reconcile).not.toHaveBeenCalled();
+
+    // Non-structural change events skip hashing completely.
+    player.store.update('Non-structural tweak', (proj) => {
+      proj.tracks[0].clips[0].opacity = 0.5;
+    }, { structural: false });
     expect(mc.reconcile).not.toHaveBeenCalled();
   });
 });
@@ -681,8 +492,7 @@ describe('Audio continuity & scrub-resume (unified WebCodecs mode)', () => {
     const store = new EditorStore(p);
     const player = new Player({ store, library: { mediaURL: () => 'blob:x', mediaBlob: async () => new Blob() }, canvas: document.createElement('canvas') });
     players.push(player);
-    player._useUnifiedVideoDecoder = () => true;
-    player.compositor = { _matteCache: { setPlayhead: () => {}, hasAlpha: () => true, reconcile: () => {}, dispose: () => {} }, warmProjectPrograms: () => {}, resize: () => {}, render: () => true, dispose: () => {} };
+    player.compositor = makeMockComp({ setPlayhead: () => {}, hasAlpha: () => true, reconcile: () => {}, dispose: () => {} });
 
     let now = 1000;
     const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
@@ -708,14 +518,11 @@ describe('Audio continuity & scrub-resume (unified WebCodecs mode)', () => {
     player.pool.seek = (e, sec) => { e.el.currentTime = sec; };
     player.pool.endFrame = () => {};
 
-    // Seed initial frames so play() enters 'playing' immediately
     for (let i = 0; i < 4; i++) player.frameCache.set('vid', i, { canvas: { width: 1280, height: 720 }, sec: i / 30, ts: i / 30 });
 
     player.play();
     expect(player.state).toBe('playing');
 
-    // Simulate 30 frames (1s) where el.play() takes 120ms to start advancing audio (elTime lags by 120ms),
-    // and quantized visual frames step in 33.3ms chunks while audio clock advances continuously.
     let seeksAfterStart = 0;
     for (let step = 1; step <= 30; step++) {
       now += 33.333;
@@ -742,17 +549,15 @@ describe('Audio continuity & scrub-resume (unified WebCodecs mode)', () => {
     const store = new EditorStore(p);
     const player = new Player({ store, library: { mediaURL: () => 'blob:x', mediaBlob: async () => new Blob() }, canvas: document.createElement('canvas') });
     players.push(player);
-    player._useUnifiedVideoDecoder = () => true;
 
     let elTime = 0;
-    let seeks = 0;
     let pauses = 0;
     const el = {
       paused: true, readyState: 4, seeking: false, duration: 10, playbackRate: 1,
       play() { this.paused = false; return Promise.resolve(); },
       pause() { this.paused = true; pauses++; },
     };
-    Object.defineProperty(el, 'currentTime', { get: () => elTime, set: (v) => { elTime = v; seeks++; } });
+    Object.defineProperty(el, 'currentTime', { get: () => elTime, set: (v) => { elTime = v; } });
     const entry = { id: 1, el, clipId: 'cCutAud', gain: { gain: { value: 0, setTargetAtTime(v) { this.value = v; } } } };
     player.pool.audioCtx = { state: 'running', currentTime: 0, close: () => Promise.resolve() };
     player.pool.claim = () => entry;
@@ -768,20 +573,18 @@ describe('Audio continuity & scrub-resume (unified WebCodecs mode)', () => {
       reconcile: () => {},
       dispose: () => {},
     };
-    player.compositor = { _matteCache: mc, warmProjectPrograms: () => {}, resize: () => {}, render: () => true, dispose: () => {} };
+    player.compositor = makeMockComp(mc);
 
-    // Scrub to 2.15s while elTime was at 2.00s (150ms gap < old 250ms tol)
     elTime = 2.0;
     player.beginScrub();
     store.seek(2_150_000);
     player.renderFrame(player.time);
-    expect(elTime).toBe(2.0); // still unseeked during active scrub
+    expect(elTime).toBe(2.0);
 
     player.endScrub();
     player.renderFrame(player.time);
-    expect(elTime).toBeCloseTo(2.15, 2); // tightly aligned <= 20ms on endScrub!
+    expect(elTime).toBeCloseTo(2.15, 2);
 
-    // During playing, a transient matte miss at frame 5 must NOT pause audio or enter buffering
     player.state = 'playing';
     player.timeStart = 0;
     player.clockStart = performance.now();
@@ -793,10 +596,7 @@ describe('Audio continuity & scrub-resume (unified WebCodecs mode)', () => {
     player._tick();
     expect(player.state).toBe('playing');
     expect(pauses).toBe(pausesBefore);
-    // Coherent frame fallback still resolves during playing
     const res = player._resolve({ kind: 'media', clip: c, asset: p.assets.vid, sourceTime: 170_000, trackIndex: 0 });
     expect(res?.source).toBe(coherentCanvas);
   });
 });
-
-

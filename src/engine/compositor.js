@@ -86,6 +86,39 @@ export function gradeParams(adjust, filter, grade = null) {
 
 const NEUTRAL = gradeParams(null, null);
 
+export class CacheRegistry {
+  constructor() {
+    this._map = new Map();
+  }
+
+  get(name, create) {
+    let entry = this._map.get(name);
+    if (entry === undefined && create) {
+      entry = create();
+      this._map.set(name, entry);
+    }
+    return entry;
+  }
+
+  peek(name) {
+    return this._map.get(name);
+  }
+
+  set(name, value) {
+    this._map.set(name, value);
+    return value;
+  }
+
+  sweep(maxAgeMs) {
+    for (const v of this._map.values()) v?.sweep?.(maxAgeMs);
+  }
+
+  dispose() {
+    for (const v of this._map.values()) v?.dispose?.();
+    this._map.clear();
+  }
+}
+
 export class Compositor {
   /**
    * @param canvas HTMLCanvasElement or OffscreenCanvas
@@ -99,6 +132,7 @@ export class Compositor {
     this.gl = gl;
     this.programs = new Map();
     this.textures = new Map();
+    this.caches = new CacheRegistry();
     this.frame = 0;
     this.lost = false;
     this.width = 0;
@@ -577,7 +611,7 @@ export class Compositor {
       }
     }
     sweepClipFx(this, 120);
-    this._matteCache?.sweep?.();
+    this.caches.sweep();
   }
 
   releaseTexture(key) {
@@ -978,12 +1012,7 @@ export class Compositor {
     const gl = this.gl;
     this._freeTargets();
     freeClipFx(this);
-    this._matteCache?.dispose();
-    this._removalRaster?.dispose();
-    this.srcFxCache = null;
-    this._faceCache?.dispose();
-    this._hairCache?.dispose();
-    this._poseCache?.dispose();
+    this.caches.dispose();
     for (const e of [...this.curveTextures.values(), ...this.lutTextures.values()]) gl.deleteTexture(e.tex);
     this.curveTextures.clear();
     this.lutTextures.clear();

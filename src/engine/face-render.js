@@ -309,8 +309,7 @@ export function bindFaceLayer(comp, p, layer, info) {
   let makeupOn = 0;
   let hairOn = 0;
   if (shape || fixes || paint || hair) {
-    comp._faceCache ||= new FaceCache();
-    const cache = comp._faceCache;
+    const cache = comp.caches.get('face', () => new FaceCache());
     const e = cache.get(layer, info);
     if (e?.faces.length) {
       const id = layer.clip.id;
@@ -332,8 +331,7 @@ export function bindFaceLayer(comp, p, layer, info) {
         }
       }
       if (hair) {
-        comp._hairCache ||= new HairCache();
-        const he = comp._hairCache.get(layer, info, e.faces, e.H);
+        const he = comp.caches.get('hair', () => new HairCache()).get(layer, info, e.faces, e.H);
         if (he) {
           rawTexture(comp, HAIR_UNIT, `hair:${id}`, he.version, he.w, he.h, gl.R8, gl.RED, gl.UNSIGNED_BYTE, he.raw, gl.LINEAR);
           comp._set(p, 'u_hairRect', he.rect);

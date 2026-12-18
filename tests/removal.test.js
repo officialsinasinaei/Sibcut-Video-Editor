@@ -303,7 +303,7 @@ describe('compositor wiring', () => {
     const canvas = { width: 0, height: 0, getContext: () => gl };
     comp = new Compositor(canvas, { resolve: () => ({ key: 'img:a', source: {}, width: 320, height: 180, version: 1 }) });
     comp.resize(1280, 720, 1920, 1080);
-    comp._removalRaster = { get: vi.fn(() => ({ canvas: {}, key: 'cover1', width: 128, height: 72 })), dispose() {} };
+    comp.caches.set('removalRaster', { get: vi.fn(() => ({ canvas: {}, key: 'cover1', width: 128, height: 72 })), dispose() {} });
     keys = [];
     const program = comp._program.bind(comp);
     comp._program = (key, vs, fs) => {
@@ -342,7 +342,7 @@ describe('compositor wiring', () => {
     const out = [...comp.clipFxPool.entries()].find(([k]) => k.startsWith('srcfx-rm:c1'))[1];
     expect(out.w).toBe(320);
     expect(binds.filter(([unit, , k]) => unit === 0 && k === 'layer').at(-1)[1]).toBe(out.tex);
-    expect(comp._removalRaster.get).toHaveBeenCalledWith('rm:c1', removal.masks, 320, 180, 320);
+    expect(comp.caches.peek('removalRaster').get).toHaveBeenCalledWith('rm:c1', removal.masks, 320, 180, 320);
   });
 
   it('reuses the result for the same frame and redraws when the regions change', () => {
@@ -350,7 +350,7 @@ describe('compositor wiring', () => {
     keys.length = 0;
     comp.render([{ ...base, removal }], { settings, time: 0 });
     expect(keys).not.toContain('srcfx-prep');
-    comp._removalRaster.get.mockReturnValue({ canvas: {}, key: 'cover2', width: 128, height: 72 });
+    comp.caches.peek('removalRaster').get.mockReturnValue({ canvas: {}, key: 'cover2', width: 128, height: 72 });
     comp.render([{ ...base, removal }], { settings, time: 0 });
     expect(keys).toContain('srcfx-prep');
   });

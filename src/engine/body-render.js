@@ -100,8 +100,7 @@ export function bindBodyLayer(comp, p, layer, info) {
   const amounts = media ? bodyShapeAmounts(layer.bodyShape) : null;
   let on = 0;
   if (amounts) {
-    comp._poseCache ||= new PoseCache();
-    const cache = comp._poseCache;
+    const cache = comp.caches.get('pose', () => new PoseCache());
     const e = cache.get(layer, info);
     const grid = e?.poses.length ? cache.grid(e, amounts, layer.bodyShape.people) : null;
     if (grid) {

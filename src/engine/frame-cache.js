@@ -11,7 +11,7 @@
  */
 import { hostMemoryInfo } from '../media/segmenter.js';
 import { allClipsDeep } from '../model/compound.js';
-import { resolveHostMemoryMB, releaseCanvasSurface, pickPlayheadEvictKey } from './playhead-cache.js';
+import { resolveHostMemoryMB, releaseCanvasSurface, PlayheadIndex } from './playhead-cache.js';
 
 export const MAX_VIDEO_CACHE_BYTES = 256 * 1024 * 1024;
 const MAX_META_ENTRIES = 8000;
@@ -34,6 +34,7 @@ export class FrameCache {
     this.frames = new Map(); // `${sourceId}|${frameIdx}` -> { key, sourceId, frameIdx, sec, ts, canvas, byteLength, version }
     this.meta = new Map();   // `${sourceId}|${frameIdx}` -> { key, sourceId, frameIdx, sec, ts, width, height, version }
     this.lastCoherentBySource = new Map(); // sourceId -> `${sourceId}|${frameIdx}`
+    this._index = new PlayheadIndex();
     this.playheadSourceId = null;
     this.playheadFrameIdx = -1;
     this.protectedRadius = 48;
@@ -66,6 +67,7 @@ export class FrameCache {
     if (!entry || !this.frames.has(entry.key)) return;
     this.frames.delete(entry.key);
     this.frames.set(entry.key, entry);
+    this._index.touch(entry.key, entry.sourceId);
   }
 
   getExact(sourceId, frameIdx) {
@@ -79,14 +81,12 @@ export class FrameCache {
 
   getLastCoherent(sourceId) {
     const sid = sourceId || 'default';
-    let key = this.lastCoherentBySource.get(sid);
+    const key = this.lastCoherentBySource.get(sid);
     let entry = key ? this.frames.get(key) : null;
     if (!entry?.canvas) {
-      entry = null;
-      for (const e of this.frames.values()) {
-        if (e.sourceId === sid && e.canvas) entry = e;
-      }
-      if (!entry) return null;
+      const tail = this._index.tailKey(sid);
+      entry = tail ? this.frames.get(tail) : null;
+      if (!entry?.canvas) return null;
       this.lastCoherentBySource.set(sid, entry.key);
     }
     return entry;
@@ -116,6 +116,7 @@ export class FrameCache {
     }
     const entry = { key, sourceId: sid, frameIdx, sec, ts, canvas, byteLength, version };
     this.frames.set(key, entry);
+    this._index.add(key, sid, frameIdx);
     this.frameBytes += byteLength;
     this.lastCoherentBySource.set(sid, key);
     this._evictIfNeeded(key);
@@ -126,6 +127,7 @@ export class FrameCache {
     const entry = this.frames.get(key);
     if (!entry) return;
     this.frames.delete(key);
+    this._index.delete(key, entry.sourceId);
     this.frameBytes = Math.max(0, this.frameBytes - (entry.byteLength || 0));
     if (this.lastCoherentBySource.get(entry.sourceId) === key) {
       this.lastCoherentBySource.delete(entry.sourceId);
@@ -136,7 +138,7 @@ export class FrameCache {
   }
 
   _pickEvictKey(keepKey = null) {
-    return pickPlayheadEvictKey(this.frames, {
+    return this._index.pickEvictKey({
       keepKey,
       playheadId: this.playheadSourceId,
       playheadFrameIdx: this.playheadFrameIdx,
@@ -188,6 +190,7 @@ export class FrameCache {
     for (const k of Array.from(this.frames.keys())) this.deleteKey(k);
     this.meta.clear();
     this.lastCoherentBySource.clear();
+    this._index.clear();
     this.frameBytes = 0;
   }
 }

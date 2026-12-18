@@ -12,7 +12,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { stabilizeBytes } from '../src/model/cutout.js';
-import { pickPlayheadEvictKey } from '../src/engine/playhead-cache.js';
+import { pickPlayheadEvictKey, PlayheadIndex } from '../src/engine/playhead-cache.js';
 
 const JSON_OUT = process.argv.includes('--json');
 
@@ -79,6 +79,84 @@ function benchPlayheadCacheEvict() {
   };
 }
 
+function benchPlayheadIndexEvict() {
+  const index = new PlayheadIndex();
+  for (let i = 0; i < 2000; i++) {
+    index.add(`assetA|${i}`, 'assetA', i);
+  }
+  const t0 = performance.now();
+  for (let i = 0; i < 500; i++) {
+    index.pickEvictKey({
+      keepKey: 'assetA|500',
+      playheadId: 'assetA',
+      playheadFrameIdx: 500,
+      protectedRadius: 48,
+    });
+  }
+  const t1 = performance.now();
+  return {
+    entries: index.size,
+    pickPerCallMs: Number(((t1 - t0) / 500).toFixed(4)),
+  };
+}
+
+function benchStructSigFnv() {
+  const assets = {};
+  for (let i = 0; i < 40; i++) {
+    assets[`asset_${i}`] = { id: `asset_${i}`, hash: `h_${i}_abcdef123456`, sourcePath: `/media/clip_${i}.mp4`, duration: 10e6 + i };
+  }
+  const clips = [];
+  for (let i = 0; i < 80; i++) {
+    clips.push({ id: `c_${i}`, type: 'video', assetId: `asset_${i % 40}`, start: i * 1e6, duration: 1e6, in: 0, speed: 1 });
+  }
+  const oldSig = () => {
+    let sig = '1920x1080@30;';
+    for (const id of Object.keys(assets).sort()) {
+      const a = assets[id];
+      sig += `A:${id}:${a.hash}:${a.sourcePath}:${a.duration};`;
+    }
+    for (const c of clips) sig += `${c.id},${c.type},0,${c.assetId},${c.start},${c.duration},0,1,0,0,,,,;`;
+    return sig;
+  };
+  const fnvMix = (h, v) => Math.imul((h ^ v) | 0, 0x01000193) >>> 0;
+  const fnvStr = (h, s) => {
+    h = fnvMix(h, s.length);
+    for (let i = 0; i < s.length; i++) h = fnvMix(h, s.charCodeAt(i));
+    return h;
+  };
+  const newSig = () => {
+    let h1 = 0x811c9dc5;
+    let xorA = 0;
+    let sumA = 0;
+    for (const id in assets) {
+      const a = assets[id];
+      let ah = fnvStr(0x811c9dc5, id);
+      ah = fnvStr(ah, a.hash);
+      ah = fnvStr(ah, a.sourcePath);
+      ah = fnvMix(ah, a.duration | 0);
+      xorA ^= ah;
+      sumA = (sumA + ah) | 0;
+    }
+    h1 = fnvMix(fnvMix(h1, xorA), sumA);
+    for (let i = 0; i < clips.length; i++) {
+      const c = clips[i];
+      h1 = fnvMix(fnvMix(fnvStr(fnvStr(h1, c.id), c.assetId), c.start | 0), c.duration | 0);
+    }
+    return h1 >>> 0;
+  };
+  const iters = 2000;
+  const t0 = performance.now();
+  for (let i = 0; i < iters; i++) oldSig();
+  const t1 = performance.now();
+  const t2 = performance.now();
+  for (let i = 0; i < iters; i++) newSig();
+  const t3 = performance.now();
+  return {
+    legacyStringSortMs: Number(((t1 - t0) / iters).toFixed(4)),
+    fnvRollingMs: Number(((t3 - t2) / iters).toFixed(4)),
+  };
+}
+
 function benchStreamingMedia() {
   const tmp = path.join(os.tmpdir(), `sibcut-bench-${process.pid}.bin`);
   const payload = Buffer.alloc(16 * 1024 * 1024, 0xab); // 16 MB representative video segment
@@ -139,6 +217,8 @@ function benchStreamingMedia() {
 const report = {
   stabilize512: benchStabilize(),
   playheadCacheEvict: benchPlayheadCacheEvict(),
+  playheadIndexEvict: benchPlayheadIndexEvict(),
+  structSigHash: benchStructSigFnv(),
   desktopMediaStreaming16MB: benchStreamingMedia(),
 };
 

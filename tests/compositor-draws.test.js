@@ -1,7 +1,7 @@
 // What the compositor draws for a frame, watched through a stand-in WebGL context:
 // where each quad is placed, which programs run, and how often a source is uploaded.
 import { describe, it, expect } from 'vitest';
-import { Compositor } from '../src/engine/compositor.js';
+import { Compositor, CacheRegistry } from '../src/engine/compositor.js';
 import { boxPoint } from '../src/lib/geometry.js';
 import { evaluate } from '../src/engine/scene.js';
 import { createCompound } from '../src/model/compound.js';
@@ -25,7 +25,7 @@ function fakeGl(counts) {
 /** A compositor with no real context: records programs used and quads placed. */
 function fakeComp(resolve, W = 1920, H = 1080) {
   const counts = {};
-  const c = Object.assign(Object.create(Compositor.prototype), { gl: fakeGl(counts), width: W, height: H, projW: W, projH: H, programs: new Map(), textures: new Map(), frame: 0, lost: false, resolve, curveTextures: new Map(), lutTextures: new Map() });
+  const c = Object.assign(Object.create(Compositor.prototype), { gl: fakeGl(counts), width: W, height: H, projW: W, projH: H, programs: new Map(), textures: new Map(), caches: new CacheRegistry(), frame: 0, lost: false, resolve, curveTextures: new Map(), lutTextures: new Map() });
   c.programsUsed = [];
   c.targets = [];
   c._program = (key) => {

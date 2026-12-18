@@ -1,56 +1,48 @@
 /**
  * Compositor side of automatic background removal (model/cutout.js) and
  * skin retouch (model/retouch.js): runs PP-MattingV2 via media/segmenter.js
- * and binds atomic (sourceCanvas, matte) pairs for LAYER_FS.
+ * and binds alpha mattes paired with FrameCache canvases for LAYER_FS.
  *
- * Two-tier byte-budgeted cache architecture (<= 256 MB total):
- *  - Tier 1 (`alphas`, <= 192 MB): immutable single-channel uint8 neural alpha
- *    mattes keyed by `(assetId, frameIdx)` (~262 KB/frame at 512x512). Survives
- *    clip splits, trims, speed changes, copies, and undo/redo with 0 re-inference.
- *  - Tier 2 (`frames`, <= 64 MB): transient decoded `sourceCanvas` snapshots
- *    around the active playhead, explicitly zeroed (`width = height = 0`) on eviction.
+ * Alpha-only byte-budgeted cache architecture (<= 256 MB total):
+ *  - `alphas`: immutable single-channel uint8 neural alpha mattes keyed by
+ *    `(assetId, frameIdx)` (~262 KB/frame at 512x512). Survives clip splits,
+ *    trims, speed changes, copies, and undo/redo with 0 re-inference.
+ *  - Video pixel frames live solely in `FrameCache` (no duplicate canvas tier).
  *
  * Per-clip temporal stabilization (`smooth`) and brush overrides (`strokes`)
  * are applied lazily per clip view so live slider edits update immediately and
  * Player preview + Export produce 1:1 identical mattes.
- *
- * Invariant: `getExactPacket` only returns a packet when BOTH the exact decoded
- * `sourceCanvas` and exact `modelAlpha` for `(assetId, frameIdx)` exist.
  */
 import { FRAME_SLACK } from '../lib/time.js';
 import { computeMatteDims, createMatteSession, segmentFrame, ready, segmenterState, onSegmenterChange, hostMemoryInfo } from '../media/segmenter.js';
-import { resolveHostMemoryMB, pickPlayheadEvictKey } from './playhead-cache.js';
+import { resolveHostMemoryMB, PlayheadIndex } from './playhead-cache.js';
 import { matteWindow, stabilizeBytes, strokeOverride, quantizeMatte, CUTOUT_DEFAULT } from '../model/cutout.js';
 import { retouchAmounts } from '../model/retouch.js';
 import { clipUsesBodyEffect } from '../model/body-effects.js';
 import { allClipsDeep } from '../model/compound.js';
+import { projectRevision } from '../model/revision.js';
 import { frameOf, drawUpright, faceModelsIn, ensureFaceModels, onFaceModelsReady, bindFaceLayer, rawTexture } from './face-render.js';
 import { bindBodyLayer } from './body-render.js';
 
 /** Texture unit of the matte (masks use 6). */
 export const MATTE_UNIT = 7;
 
-/** Byte budget for cached cutout data (keeps 4 GB GPUs safe on long HD/4K clips). */
+/** Byte budget for cached cutout alphas (keeps 4 GB GPUs safe on long HD/4K clips). */
 export const MAX_CACHE_BYTES = 256 * 1024 * 1024;
-const DEFAULT_FRAME_WINDOW_BYTES = 64 * 1024 * 1024;
 
 /**
- * Compute adaptive cache budgets from system memory, free RAM headroom, and
- * active project pixel dimensions so 4GB GPUs stay safe while 1080p/4K clips
- * keep an active playhead window warm.
+ * Compute adaptive alpha cache budget from system memory and free RAM headroom.
+ * Video pixel frames live exclusively in FrameCache (`maxFrameBytes: 0`).
  */
-export function computeDynamicBudget({ width = 1920, height = 1080, totalMemMB = 0, freeMemMB = 0 } = {}) {
+export function computeDynamicBudget({ totalMemMB = 0, freeMemMB = 0 } = {}) {
   const { total: tot, free } = resolveHostMemoryMB({ totalMemMB, freeMemMB }, hostMemoryInfo);
   let maxMB = 256;
   if (tot >= 28000 && free >= 8000) maxMB = 384;
   else if (tot >= 14000 && free >= 3500) maxMB = 320;
   else if (tot < 8192 || free < 1800) maxMB = 160;
-  const pixels = Math.max(1, (width || 1920) * (height || 1080));
-  const frameCanvasMB = (pixels * 4) / (1024 * 1024);
-  const maxFrameMB = Math.max(32, Math.min(96, Math.floor(maxMB * 0.30), Math.round(frameCanvasMB * 8)));
   return {
     maxBytes: maxMB * 1024 * 1024,
-    maxFrameBytes: maxFrameMB * 1024 * 1024,
+    maxFrameBytes: 0,
   };
 }
 
@@ -82,10 +74,6 @@ function isShotCut(prevThumb, nextThumb) {
   return diff / (prevThumb.length * 255) > SHOT_CUT_THRESHOLD;
 }
 
-function canvasByteSize(canvas) {
-  return (canvas?.width && canvas?.height) ? canvas.width * canvas.height * 4 : 0;
-}
-
 const makeCanvas = (w, h) => (typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h }));
 const matteReadyListeners = new Set();
 const notifyMatteReady = () => {
@@ -94,8 +82,19 @@ const notifyMatteReady = () => {
 
 export const clipNeedsPersonMatte = (clip) => Boolean(clip && (clip.cutout || retouchAmounts(clip.retouch) || clipUsesBodyEffect(clip) || clip.colorTarget));
 
+const personMatteMemo = new WeakMap(); // project -> { rev, value }
+
 /** Whether a project has any clip that needs the person matte (background removal, retouch, body effects, person or background color). */
 export function usesPersonMatte(project) {
+  if (!project || typeof project !== 'object') return false;
+  const rev = projectRevision(project);
+  if (rev > 0) {
+    const cached = personMatteMemo.get(project);
+    if (cached && cached.rev === rev) return cached.value;
+    const value = allClipsDeep({ tracks: project?.tracks || [] }, { includeDisabled: false }).some(clipNeedsPersonMatte);
+    personMatteMemo.set(project, { rev, value });
+    return value;
+  }
   return allClipsDeep({ tracks: project?.tracks || [] }, { includeDisabled: false }).some(clipNeedsPersonMatte);
 }
 
@@ -127,25 +126,22 @@ export function onCutoutReady(fn) {
 }
 
 /**
- * Two-tier byte-budgeted LRU cache separating compact neural alpha mattes
- * (keyed by assetId + frameIdx) from transient decoded video canvases.
+ * Alpha-only byte-budgeted LRU cache storing compact neural alpha mattes
+ * (keyed by assetId + frameIdx) and lazy per-clip stabilized/stroked views.
+ * Video pixel canvases live solely in `FrameCache`.
  */
 export class MatteCache {
-  constructor({ maxBytes = MAX_CACHE_BYTES, maxFrameBytes = null } = {}) {
-    this.fixedBudget = arguments.length > 0 && (maxBytes !== MAX_CACHE_BYTES || maxFrameBytes != null);
+  constructor({ maxBytes = MAX_CACHE_BYTES } = {}) {
+    this.fixedBudget = arguments.length > 0 && maxBytes !== MAX_CACHE_BYTES;
     this.maxBytes = maxBytes;
-    this.maxFrameBytes = maxFrameBytes != null
-      ? Math.min(maxBytes, maxFrameBytes)
-      : (maxBytes >= MAX_CACHE_BYTES ? DEFAULT_FRAME_WINDOW_BYTES : Math.max(0, Math.floor(maxBytes * 0.25)));
-    this.maxAlphaBytes = Math.max(1, this.maxBytes - this.maxFrameBytes);
+    this.maxAlphaBytes = Math.max(1, this.maxBytes);
     this.playheadAssetId = null;
     this.playheadFrameIdx = -1;
     this.protectedRadius = 60;
     this.alphaBytes = 0;
-    this.frameBytes = 0;
     this.viewBytes = 0;
     this.alphas = new Map(); // assetFrameKey -> { key, assetId, frameIdx, frameKey, sec, w, h, modelAlpha, thumb, inferenceMs, byteLength }
-    this.frames = new Map(); // assetFrameKey -> { key, assetId, frameIdx, sec, sourceCanvas, ownsSourceCanvas, byteLength }
+    this._alphaIndex = new PlayheadIndex();
     this.entries = new Map(); // clipId -> per-clip state & lazy stabilized/stroked view cache
     this.input = null;
     this.inputCtx = null;
@@ -154,13 +150,12 @@ export class MatteCache {
     this.lastInferenceMs = 0;
   }
 
-  /** Dynamically adjust cache limits for current host RAM & project resolution. */
+  /** Dynamically adjust cache limits for current host RAM. */
   configureBudget(opts = {}) {
     if (this.fixedBudget) return;
-    const { maxBytes, maxFrameBytes } = computeDynamicBudget(opts);
+    const { maxBytes } = computeDynamicBudget(opts);
     this.maxBytes = maxBytes;
-    this.maxFrameBytes = maxFrameBytes;
-    this.maxAlphaBytes = Math.max(1, this.maxBytes - this.maxFrameBytes);
+    this.maxAlphaBytes = Math.max(1, this.maxBytes);
     this._enforceBudget();
   }
 
@@ -171,7 +166,7 @@ export class MatteCache {
   }
 
   get totalBytes() {
-    return this.alphaBytes + this.frameBytes + this.viewBytes;
+    return this.alphaBytes + this.viewBytes;
   }
 
   assetFrameKey(assetId, frameIdx) {
@@ -224,33 +219,7 @@ export class MatteCache {
     if (!entry || !this.alphas.has(entry.key)) return;
     this.alphas.delete(entry.key);
     this.alphas.set(entry.key, entry);
-  }
-
-  _touchFrame(entry) {
-    if (!entry || !this.frames.has(entry.key)) return;
-    this.frames.delete(entry.key);
-    this.frames.set(entry.key, entry);
-  }
-
-  _releaseFrameEntry(fr) {
-    if (!fr) return;
-    this.frameBytes = Math.max(0, this.frameBytes - (fr.byteLength || 0));
-    if (fr.ownsSourceCanvas && fr.sourceCanvas) {
-      fr.sourceCanvas.width = 0;
-      fr.sourceCanvas.height = 0;
-    }
-    fr.sourceCanvas = null;
-    fr.byteLength = 0;
-  }
-
-  _deleteFrameKey(key) {
-    const fr = this.frames.get(key);
-    if (!fr) return;
-    this.frames.delete(key);
-    for (const e of this.entries.values()) {
-      if (e.lastCoherentByAsset.get(fr.assetId) === key) e.lastCoherentByAsset.delete(fr.assetId);
-    }
-    this._releaseFrameEntry(fr);
+    this._alphaIndex.touch(entry.key, entry.assetId);
   }
 
   _deleteView(e, key) {
@@ -268,6 +237,7 @@ export class MatteCache {
     const al = this.alphas.get(key);
     if (!al) return;
     this.alphas.delete(key);
+    this._alphaIndex.delete(key, al.assetId);
     this.alphaBytes = Math.max(0, this.alphaBytes - (al.byteLength || 0));
     for (const e of this.entries.values()) {
       this._deleteView(e, key);
@@ -276,12 +246,10 @@ export class MatteCache {
     al.modelAlpha = null;
     al.thumb = null;
     al.byteLength = 0;
-    // Also drop any orphan canvas if total budget is tight.
-    if (this.totalBytes > this.maxBytes) this._deleteFrameKey(key);
   }
 
   _pickEvictAlphaKey(keepKey = null) {
-    return pickPlayheadEvictKey(this.alphas, {
+    return this._alphaIndex.pickEvictKey({
       keepKey,
       playheadId: this.playheadAssetId,
       playheadFrameIdx: this.playheadFrameIdx,
@@ -290,26 +258,11 @@ export class MatteCache {
   }
 
   _enforceBudget(keepKey = null) {
-    // Bound decoded canvas window first.
-    while ((this.frameBytes > this.maxFrameBytes || this.totalBytes > this.maxBytes) && this.frames.size > 0) {
-      const oldestKey = this.frames.keys().next().value;
-      if (oldestKey === keepKey && this.frames.size === 1) break;
-      if (oldestKey === keepKey) {
-        const it = this.frames.keys();
-        it.next();
-        const secondKey = it.next().value;
-        if (!secondKey) break;
-        this._deleteFrameKey(secondKey);
-      } else {
-        this._deleteFrameKey(oldestKey);
-      }
-    }
-    // Bound compact alpha tier using playhead-distance-weighted LRU so active playhead mattes stay hot.
+    // Bound compact alpha tier using O(1) amortized playhead-partitioned index.
     while ((this.alphaBytes > this.maxAlphaBytes || this.totalBytes > this.maxBytes) && this.alphas.size > 1) {
       const evictKey = this._pickEvictAlphaKey(keepKey);
       if (!evictKey) break;
       this._deleteAlphaKey(evictKey);
-      if (this.frames.has(evictKey) && this.totalBytes > this.maxBytes) this._deleteFrameKey(evictKey);
     }
     // If clip view buffers still overflow, prune oldest frame views across clips.
     while (this.totalBytes > this.maxBytes) {
@@ -331,32 +284,9 @@ export class MatteCache {
     if (this.alphas.has(al.key)) this._deleteAlphaKey(al.key);
     al.byteLength = (al.modelAlpha?.byteLength || 0) + (al.thumb?.byteLength || 0);
     this.alphas.set(al.key, al);
+    this._alphaIndex.add(al.key, al.assetId, al.frameIdx);
     this.alphaBytes += al.byteLength;
     this._enforceBudget(al.key);
-  }
-
-  _storeFrame(assetId, frameIdx, sec, sourceCanvas, ownsSourceCanvas) {
-    if (!sourceCanvas) return null;
-    const key = this.assetFrameKey(assetId, frameIdx);
-    const prev = this.frames.get(key);
-    if (prev && prev.sourceCanvas === sourceCanvas) {
-      this._touchFrame(prev);
-      return prev;
-    }
-    if (prev) this._deleteFrameKey(key);
-    const fr = {
-      key,
-      assetId,
-      frameIdx,
-      sec,
-      sourceCanvas,
-      ownsSourceCanvas: Boolean(ownsSourceCanvas),
-      byteLength: ownsSourceCanvas ? canvasByteSize(sourceCanvas) : 0,
-    };
-    this.frames.set(key, fr);
-    this.frameBytes += fr.byteLength;
-    this._enforceBudget(key);
-    return fr;
   }
 
   _disposeEntry(id, e) {
@@ -407,11 +337,6 @@ export class MatteCache {
           this._deleteAlphaKey(al.key);
         }
       }
-      for (const fr of Array.from(this.frames.values())) {
-        if (fr.assetId !== 'default' && !fr.assetId.startsWith('vid:') && !validAssetIds.has(fr.assetId)) {
-          this._deleteFrameKey(fr.key);
-        }
-      }
     }
   }
 
@@ -419,15 +344,12 @@ export class MatteCache {
     return !assetId || assetId === 'default';
   }
 
-  /** Forget cached mattes & frames for an asset when its media file or proxy changes. */
+  /** Forget cached mattes for an asset when its media file or proxy changes. */
   invalidateAsset(assetId) {
     if (!assetId) return;
-    for (const al of Array.from(this.alphas.values())) {
-      if (al.assetId === assetId) this._deleteAlphaKey(al.key);
-    }
-    for (const fr of Array.from(this.frames.values())) {
-      if (fr.assetId === assetId) this._deleteFrameKey(fr.key);
-    }
+    const keys = this._alphaIndex.keysForSource(assetId);
+    if (!keys) return;
+    for (const k of Array.from(keys)) this._deleteAlphaKey(k);
   }
 
   _captureRgba(src, info) {
@@ -554,12 +476,12 @@ export class MatteCache {
     return { bytes: v.bytes, version: v.version };
   }
 
-  _buildPacket(e, layer, al, fr, info) {
+  _buildPacket(e, layer, al, info) {
     const cutCfg = layer?.cutout || layer?.clip?.cutout;
     const smooth = cutCfg?.smooth ?? CUTOUT_DEFAULT.smooth;
     const strokes = cutCfg?.strokes || null;
-    const aw = info?.width || fr?.sourceCanvas?.width || al.w || 1;
-    const ah = info?.height || fr?.sourceCanvas?.height || al.h || 1;
+    const aw = info?.width || info?.sourceCanvas?.width || al.w || 1;
+    const ah = info?.height || info?.sourceCanvas?.height || al.h || 1;
     const scrubPreview = Boolean(info?.scrubPreview);
     const { bytes, version } = this._resolveClipBytes(e, al, smooth, strokes, aw, ah, { scrubPreview });
     return {
@@ -568,10 +490,10 @@ export class MatteCache {
       assetId: al.assetId,
       frameIdx: al.frameIdx,
       frameKey: al.frameKey,
-      sec: fr ? fr.sec : al.sec,
+      sec: typeof info?.sec === 'number' ? info.sec : al.sec,
       w: al.w,
       h: al.h,
-      sourceCanvas: fr?.sourceCanvas || null,
+      sourceCanvas: info?.sourceCanvas || null,
       rawAlpha: al.modelAlpha,
       bytes,
       version,
@@ -584,34 +506,9 @@ export class MatteCache {
     return this.alphas.has(this.assetFrameKey(assetId, frameIdx));
   }
 
-  /** Whether BOTH exact decoded video canvas and exact neural alpha exist for `(assetId, frameIdx)`. */
-  hasFrame(_clipId, assetId, frameIdx) {
-    const key = this.assetFrameKey(assetId, frameIdx);
-    return this.alphas.has(key) && this.frames.has(key);
-  }
-
-  /** Pair a newly decoded `sourceCanvas` with an already-cached `modelAlpha` (zero ONNX inference). */
-  pairCanvas(layer, { assetId = 'default', sourceCanvas, ownsSourceCanvas = true, sec, frameIdx, width, height }) {
-    const key = this.assetFrameKey(assetId, frameIdx);
-    const al = this.alphas.get(key);
-    if (!al) {
-      if (ownsSourceCanvas && sourceCanvas) {
-        sourceCanvas.width = 0;
-        sourceCanvas.height = 0;
-      }
-      return null;
-    }
-    const e = this._entry(layer.clip.id);
-    e.lastUsed = Date.now();
-    this._touchAlpha(al);
-    const fr = this._storeFrame(assetId, frameIdx, sec, sourceCanvas, ownsSourceCanvas);
-    if (fr) e.lastCoherentByAsset.set(assetId, key);
-    return this._buildPacket(e, layer, al, fr, { width, height });
-  }
-
   /**
    * Look up an exact compact alpha packet for (clipId, assetId, frameIdx) paired with an
-   * external FrameCache sourceCanvas (Law 1: zero duplicate video frame copies in MatteCache).
+   * external FrameCache sourceCanvas (zero duplicate video frame copies in MatteCache).
    */
   getAlphaPacket(clipId, assetId, frameIdx, layer = null, info = null) {
     const key = this.assetFrameKey(assetId, frameIdx);
@@ -622,12 +519,7 @@ export class MatteCache {
     this._touchAlpha(al);
     const aid = assetId || 'default';
     e.lastCoherentByAsset.set(aid, key);
-    const pkt = this._buildPacket(e, layer, al, null, info);
-    if (info?.sourceCanvas) {
-      pkt.sourceCanvas = info.sourceCanvas;
-      if (typeof info.sec === 'number') pkt.sec = info.sec;
-    }
-    return pkt;
+    return this._buildPacket(e, layer, al, info);
   }
 
   /**
@@ -644,94 +536,56 @@ export class MatteCache {
       const fc = resolveFrameCanvas?.(aid, al.frameIdx);
       if (!fc?.canvas) return null;
       if (e) e.lastCoherentByAsset.set(aid, k);
-      const pkt = this._buildPacket(e || this._entry(clipId), layer, al, null, {
+      const pkt = this._buildPacket(e || this._entry(clipId), layer, al, {
         ...info,
         sourceCanvas: fc.canvas,
         sec: fc.sec,
       });
-      pkt.sourceCanvas = fc.canvas;
-      pkt.sec = fc.sec;
       pkt._fcVersion = fc.version;
       return pkt;
     };
     const direct = tryKey(e?.lastCoherentByAsset.get(aid));
     if (direct) return direct;
-    let best = null;
-    for (const al of this.alphas.values()) {
-      if (al.assetId !== aid) continue;
-      const fc = resolveFrameCanvas?.(aid, al.frameIdx);
-      if (fc?.canvas) best = al;
+    const tail = this._alphaIndex.tailKey(aid);
+    if (tail) {
+      const tailHit = tryKey(tail);
+      if (tailHit) return tailHit;
     }
-    return best ? tryKey(best.key) : null;
+    const keys = this._alphaIndex.keysForSource(aid);
+    if (!keys) return null;
+    let bestKey = null;
+    for (const k of keys) {
+      const al = this.alphas.get(k);
+      if (al && resolveFrameCanvas?.(aid, al.frameIdx)?.canvas) bestKey = k;
+    }
+    return bestKey ? tryKey(bestKey) : null;
   }
 
   /**
-   * Look up an exact CutoutFramePacket for (clipId, assetId, frameIdx).
-   * Returns null if either sourceCanvas or modelAlpha is missing (never mismatches frames).
-   */
-  getExactPacket(clipId, assetId, frameIdx, layer = null, info = null) {
-    const key = this.assetFrameKey(assetId, frameIdx);
-    const al = this.alphas.get(key);
-    const fr = this.frames.get(key);
-    if (!al || !fr?.sourceCanvas) return null;
-    const e = this._entry(clipId);
-    e.lastUsed = Date.now();
-    this._touchAlpha(al);
-    this._touchFrame(fr);
-    e.lastCoherentByAsset.set(assetId || 'default', key);
-    return this._buildPacket(e, layer, al, fr, info);
-  }
-
-  /** Return the last coherent matched (sourceCanvas + matte) packet for brief scrub misses. */
-  getLastCoherentPacket(clipId, assetId, layer = null, info = null) {
-    const e = this.entries.get(clipId);
-    if (!e) return null;
-    const aid = assetId || 'default';
-    let key = e.lastCoherentByAsset.get(aid);
-    let al = key ? this.alphas.get(key) : null;
-    let fr = key ? this.frames.get(key) : null;
-    if (!al || !fr?.sourceCanvas) {
-      // Fallback: find the newest live coherent (sourceCanvas + alpha) pair for this asset.
-      key = null;
-      for (const f of this.frames.values()) {
-        if (f.assetId === aid && f.sourceCanvas && this.alphas.has(f.key)) {
-          key = f.key;
-          fr = f;
-          al = this.alphas.get(f.key);
-        }
-      }
-      if (!al || !fr?.sourceCanvas) return null;
-      e.lastCoherentByAsset.set(aid, key);
-    }
-    return this._buildPacket(e, layer, al, fr, info);
-  }
-
-  /**
-   * Run ONNX matte inference (or pair cached alpha) from an immutable canvas snapshot.
-   * When `storeFrame` is false (background pre-analysis), only compact alpha is retained and
-   * the transient `sourceCanvas` is released immediately to keep memory ultra-low.
+   * Run ONNX matte inference from an immutable canvas snapshot.
+   * Only compact alpha is retained; transient owned canvases are released immediately.
    */
   async inferFromCanvas(
     layer,
-    { assetId = 'default', sourceCanvas, ownsSourceCanvas = true, sec, frameIdx, frameKey, width, height, storeFrame = true, priority = 'normal', seq = 0 },
+    { assetId = 'default', sourceCanvas, ownsSourceCanvas = true, sec, frameIdx, frameKey, width, height, priority = 'normal', seq = 0 },
   ) {
+    const releaseInput = () => {
+      if (ownsSourceCanvas && sourceCanvas) {
+        sourceCanvas.width = 0;
+        sourceCanvas.height = 0;
+      }
+    };
     if (segmenterState() !== 'ready') {
       const ok = await ready();
       if (!ok) {
-        if (ownsSourceCanvas && sourceCanvas) {
-          sourceCanvas.width = 0;
-          sourceCanvas.height = 0;
-        }
+        releaseInput();
         return null;
       }
     }
     if (!sourceCanvas) return null;
     const e = this._entry(layer.clip.id);
     if (e.session.disposed) {
-      if (ownsSourceCanvas) {
-        sourceCanvas.width = 0;
-        sourceCanvas.height = 0;
-      }
+      releaseInput();
       return null;
     }
     e.lastUsed = Date.now();
@@ -739,21 +593,12 @@ export class MatteCache {
     const existingAlpha = this.alphas.get(key);
     if (existingAlpha) {
       this._touchAlpha(existingAlpha);
-      if (storeFrame) {
-        return this.pairCanvas(layer, { assetId, sourceCanvas, ownsSourceCanvas, sec, frameIdx, width, height });
-      }
-      if (ownsSourceCanvas) {
-        sourceCanvas.width = 0;
-        sourceCanvas.height = 0;
-      }
-      return this._buildPacket(e, layer, existingAlpha, null, { width, height });
+      releaseInput();
+      return this._buildPacket(e, layer, existingAlpha, { width, height, sec });
     }
     const cap = this._captureRgba(sourceCanvas, { width, height });
     if (!cap || e.session.disposed) {
-      if (ownsSourceCanvas) {
-        sourceCanvas.width = 0;
-        sourceCanvas.height = 0;
-      }
+      releaseInput();
       return null;
     }
     return this._runEntry(e, {
@@ -763,9 +608,7 @@ export class MatteCache {
       frameIdx,
       frameKey: frameKey || `${assetId}|${frameIdx}`,
       sec,
-      sourceCanvas: storeFrame ? sourceCanvas : null,
-      ownsSourceCanvas: storeFrame ? ownsSourceCanvas : false,
-      releaseInputCanvas: !storeFrame && ownsSourceCanvas ? sourceCanvas : null,
+      releaseInputCanvas: ownsSourceCanvas ? sourceCanvas : null,
       srcW: width || sourceCanvas.width || cap.width,
       srcH: height || sourceCanvas.height || cap.height,
       priority,
@@ -781,10 +624,6 @@ export class MatteCache {
         job.releaseInputCanvas.width = 0;
         job.releaseInputCanvas.height = 0;
       }
-      if (job.ownsSourceCanvas && job.sourceCanvas) {
-        job.sourceCanvas.width = 0;
-        job.sourceCanvas.height = 0;
-      }
       return null;
     }
     const { rgba, width, height, downsampleRatio } = cap;
@@ -799,13 +638,7 @@ export class MatteCache {
       job.releaseInputCanvas.width = 0;
       job.releaseInputCanvas.height = 0;
     }
-    if (!m || e.session.disposed) {
-      if (job.ownsSourceCanvas && job.sourceCanvas) {
-        job.sourceCanvas.width = 0;
-        job.sourceCanvas.height = 0;
-      }
-      return null;
-    }
+    if (!m || e.session.disposed) return null;
     e.lastThumb = thumb;
 
     const len = m.width * m.height;
@@ -837,13 +670,7 @@ export class MatteCache {
       byteLength: 0,
     };
     this._storeAlpha(al);
-
-    let fr = null;
-    if (job.sourceCanvas) {
-      fr = this._storeFrame(assetId, frameIdx, sec, job.sourceCanvas, job.ownsSourceCanvas);
-      if (fr) e.lastCoherentByAsset.set(assetId, al.key);
-    }
-    return this._buildPacket(e, job.layer || null, al, fr, job.info || { width: job.srcW, height: job.srcH });
+    return this._buildPacket(e, job.layer || null, al, job.info || { width: job.srcW, height: job.srcH });
   }
 
   _schedule(e, job) {
@@ -881,9 +708,11 @@ export class MatteCache {
       const al = this.alphas.get(pkt.key);
       if (al) {
         this._touchAlpha(al);
-        const fr = this.frames.get(pkt.key);
-        if (fr) this._touchFrame(fr);
-        return this._buildPacket(e, layer, al, fr, info);
+        return this._buildPacket(e, layer, al, {
+          ...info,
+          sourceCanvas: pkt.sourceCanvas ?? info.sourceCanvas ?? info.source,
+          sec: pkt.sec ?? info.mediaTime,
+        });
       }
       return pkt;
     }
@@ -896,7 +725,7 @@ export class MatteCache {
     if (al && al.frameKey === frameKey) {
       e.pending = null;
       this._touchAlpha(al);
-      return this._buildPacket(e, layer, al, null, info);
+      return this._buildPacket(e, layer, al, info);
     }
     this._schedule(e, { clipId, assetId, info, frameKey, frameIdx, sec, layer });
     return null;
@@ -913,7 +742,7 @@ export class MatteCache {
     const al = this.alphas.get(key);
     if (al && al.frameKey === frameKey) {
       this._touchAlpha(al);
-      return this._buildPacket(e, layer, al, null, info);
+      return this._buildPacket(e, layer, al, info);
     }
     const cap = this._captureRgba(info.source, info);
     if (!cap) return null;
@@ -922,10 +751,9 @@ export class MatteCache {
 
   dispose() {
     for (const [id, e] of Array.from(this.entries.entries())) this._disposeEntry(id, e);
-    for (const key of Array.from(this.frames.keys())) this._deleteFrameKey(key);
     for (const key of Array.from(this.alphas.keys())) this._deleteAlphaKey(key);
+    this._alphaIndex.clear();
     this.alphaBytes = 0;
-    this.frameBytes = 0;
     this.viewBytes = 0;
   }
 }
@@ -942,8 +770,7 @@ export async function prepareCutoutFrames(comp, layers, resolve) {
     if (layer.kind !== 'media' || !clipNeedsPersonMatte(layer.clip)) continue;
     const info = resolve(layer);
     if (!info?.source) continue;
-    comp._matteCache ||= new MatteCache();
-    await comp._matteCache.prepare(layer, info);
+    await comp.caches.get('matte', () => new MatteCache()).prepare(layer, info);
   }
 }
 
@@ -963,8 +790,7 @@ export function bindPersonMatte(comp, layer, info) {
     gl.activeTexture(gl.TEXTURE0);
     return t ? { ...t, mw: e.canvas.width, mh: e.canvas.height } : undefined;
   }
-  comp._matteCache ||= new MatteCache();
-  const e = comp._matteCache.get(layer, info);
+  const e = comp.caches.get('matte', () => new MatteCache()).get(layer, info);
   if (!e) return segmenterState() === 'failed' ? undefined : null;
   const t = rawTexture(comp, MATTE_UNIT, `matte:${layer.clip.id}`, e.version, e.w, e.h, gl.ALPHA, gl.ALPHA, gl.UNSIGNED_BYTE, e.bytes, gl.LINEAR);
   return t ? { ...t, mw: e.w, mh: e.h, hasFgr: false } : undefined;

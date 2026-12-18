@@ -60,3 +60,204 @@ export function pickPlayheadEvictKey(
   }
   return bestKey;
 }
+
+/** Binary heap storing `{ idx, key }` pairs ordered by `idx` (min) or `-idx` (max). */
+function heapPush(heap, item, isMax) {
+  let i = heap.length;
+  heap.push(item);
+  while (i > 0) {
+    const p = (i - 1) >> 1;
+    const better = isMax ? item.idx > heap[p].idx : item.idx < heap[p].idx;
+    if (!better) break;
+    heap[i] = heap[p];
+    i = p;
+  }
+  heap[i] = item;
+}
+
+function heapPop(heap, isMax) {
+  const n = heap.length;
+  if (n === 0) return null;
+  const top = heap[0];
+  const last = heap.pop();
+  if (n > 1) {
+    let i = 0;
+    const half = (n - 1) >> 1;
+    while (i < half) {
+      let child = (i << 1) + 1;
+      const right = child + 1;
+      if (right < n - 1) {
+        const rightBetter = isMax ? heap[right].idx > heap[child].idx : heap[right].idx < heap[child].idx;
+        if (rightBetter) child = right;
+      }
+      const childBetter = isMax ? heap[child].idx > last.idx : heap[child].idx < last.idx;
+      if (!childBetter) break;
+      heap[i] = heap[child];
+      i = child;
+    }
+    heap[i] = last;
+  }
+  return top;
+}
+
+function rebuildHeap(entries, isMax) {
+  const heap = [];
+  for (const [key, idx] of entries) heapPush(heap, { idx, key }, isMax);
+  return heap;
+}
+
+function peekExtreme(bucket, isMax, keepKey) {
+  let heap = isMax ? bucket.maxHeap : bucket.minHeap;
+  if (heap.length > 64 && heap.length > bucket.entries.size * 4) {
+    heap = rebuildHeap(bucket.entries, isMax);
+    if (isMax) bucket.maxHeap = heap;
+    else bucket.minHeap = heap;
+  }
+  let skipped = null;
+  let found = null;
+  while (heap.length > 0) {
+    const top = heap[0];
+    if (bucket.entries.get(top.key) !== top.idx) {
+      heapPop(heap, isMax);
+      continue;
+    }
+    if (top.key === keepKey) {
+      skipped = heapPop(heap, isMax);
+      continue;
+    }
+    found = top;
+    break;
+  }
+  if (skipped) heapPush(heap, skipped, isMax);
+  return found;
+}
+
+/**
+ * Playhead-partitioned O(1) amortized eviction and O(1) per-source tail index.
+ * Replaces per-eviction O(N) Map scans in FrameCache and MatteCache.
+ */
+export class PlayheadIndex {
+  constructor() {
+    this.buckets = new Map(); // sourceId -> { entries: Map<key, frameIdx>, minHeap, maxHeap, lastKey }
+    this.size = 0;
+  }
+
+  _bucket(sourceId) {
+    const sid = sourceId || 'default';
+    let b = this.buckets.get(sid);
+    if (!b) {
+      b = { entries: new Map(), minHeap: [], maxHeap: [], lastKey: null };
+      this.buckets.set(sid, b);
+    }
+    return b;
+  }
+
+  add(key, sourceId, frameIdx) {
+    const b = this._bucket(sourceId);
+    const had = b.entries.has(key);
+    if (had) b.entries.delete(key);
+    else this.size++;
+    b.entries.set(key, frameIdx);
+    b.lastKey = key;
+    const item = { idx: frameIdx, key };
+    heapPush(b.minHeap, item, false);
+    heapPush(b.maxHeap, item, true);
+  }
+
+  touch(key, sourceId) {
+    const b = this.buckets.get(sourceId || 'default');
+    if (!b || !b.entries.has(key)) return;
+    const idx = b.entries.get(key);
+    b.entries.delete(key);
+    b.entries.set(key, idx);
+    b.lastKey = key;
+  }
+
+  delete(key, sourceId) {
+    const sid = sourceId || 'default';
+    const b = this.buckets.get(sid);
+    if (!b || !b.entries.delete(key)) return;
+    this.size = Math.max(0, this.size - 1);
+    if (b.entries.size === 0) {
+      this.buckets.delete(sid);
+    } else if (b.lastKey === key) {
+      b.lastKey = null;
+    }
+  }
+
+  /** Most-recently-inserted/touched key for `sourceId` (O(1) steady state). */
+  tailKey(sourceId) {
+    const b = this.buckets.get(sourceId || 'default');
+    if (!b || b.entries.size === 0) return null;
+    if (b.lastKey && b.entries.has(b.lastKey)) return b.lastKey;
+    let last = null;
+    for (const k of b.entries.keys()) last = k;
+    b.lastKey = last;
+    return last;
+  }
+
+  /** Iterate keys in `sourceId` bucket only (avoids scanning unrelated sources). */
+  keysForSource(sourceId) {
+    const b = this.buckets.get(sourceId || 'default');
+    return b ? b.entries.keys() : null;
+  }
+
+  pickEvictKey({ keepKey = null, playheadId = null, playheadFrameIdx = -1, protectedRadius = 48, otherSourcePenalty = 2000 } = {}) {
+    if (this.size <= 1) return null;
+    if (!playheadId || playheadFrameIdx < 0) {
+      for (const b of this.buckets.values()) {
+        for (const k of b.entries.keys()) {
+          if (k !== keepKey) return k;
+        }
+      }
+      return null;
+    }
+
+    let otherKey = null;
+    for (const [sid, b] of this.buckets) {
+      if (sid === playheadId) continue;
+      for (const k of b.entries.keys()) {
+        if (k !== keepKey) {
+          otherKey = k;
+          break;
+        }
+      }
+      if (otherKey) break;
+    }
+
+    let sameKey = null;
+    let sameScore = -Infinity;
+    const sameBucket = this.buckets.get(playheadId);
+    if (sameBucket) {
+      const min = peekExtreme(sameBucket, false, keepKey);
+      const max = peekExtreme(sameBucket, true, keepKey);
+      let best = null;
+      let bestDist = -1;
+      if (min) {
+        best = min;
+        bestDist = Math.abs(min.idx - playheadFrameIdx);
+      }
+      if (max) {
+        const d = Math.abs(max.idx - playheadFrameIdx);
+        if (d > bestDist) {
+          best = max;
+          bestDist = d;
+        }
+      }
+      if (best) {
+        sameKey = best.key;
+        sameScore = bestDist <= protectedRadius ? (bestDist - 1e6) : bestDist;
+      }
+    }
+
+    if (otherKey && (!sameKey || otherSourcePenalty >= sameScore)) {
+      return otherKey;
+    }
+    return sameKey;
+  }
+
+  clear() {
+    this.buckets.clear();
+    this.size = 0;
+  }
+}

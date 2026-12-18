@@ -320,9 +320,9 @@ function pushPull(comp, slot, level0, levels) {
 
 /** Coverage texture of the removal regions, or null. */
 function coverageTexture(comp, layer, sw, sh) {
-  comp._removalRaster ||= new MaskRaster();
+  const raster = comp.caches.get('removalRaster', () => new MaskRaster());
   const id = layer.clip?.id || 'clip';
-  const r = comp._removalRaster.get(`rm:${id}`, layer.removal.masks, layer.width || sw, layer.height || sh, Math.min(COVER_MAX, Math.max(sw, sh)));
+  const r = raster.get(`rm:${id}`, layer.removal.masks, layer.width || sw, layer.height || sh, Math.min(COVER_MAX, Math.max(sw, sh)));
   if (!r) return null;
   const e = comp._texture({ key: `rmcov:${id}`, source: r.canvas, width: r.width, height: r.height, version: r.key });
   return e ? { tex: e.tex, key: r.key } : null;
@@ -399,7 +399,7 @@ export function processSource(comp, layer, info, entry, time = 0) {
   const sig = [info.key, ver, w, h, cov?.key ?? '-', cov ? layer.removal.grain : '-', seed, size ? `${layer.enhance.strength}|${size.w}x${size.h}` : '-'].join('|');
   const finalKey = size ? `srcfx-en:${id}` : `srcfx-rm:${id}`;
   const out = poolTarget(comp, finalKey, size ? size.w : w, size ? size.h : h);
-  const cache = (comp.srcFxCache ||= new Map());
+  const cache = comp.caches.get('srcFx', () => new Map());
   const hit = cache.get(finalKey);
   if (!hit || hit.target !== out || hit.sig !== sig) {
     gl.disable(gl.BLEND);

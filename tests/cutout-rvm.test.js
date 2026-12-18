@@ -43,7 +43,8 @@ import * as cutoutModel from '../src/model/cutout.js';
 import { computeMatteDims } from '../src/media/segmenter.js';
 import { rgbaToNchw } from '../electron/cutout-ipc.cjs';
 import { LAYER_FS } from '../src/engine/shaders.js';
-import { MatteCache, prepareCutoutFrames } from '../src/engine/cutout.js';
+import { MatteCache, prepareCutoutFrames, computeDynamicBudget } from '../src/engine/cutout.js';
+import { CacheRegistry } from '../src/engine/compositor.js';
 
 function makeFakeCache() {
   const cache = new MatteCache();
@@ -190,7 +191,9 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
       inferenceMs: 5,
     }));
 
-    const comp = { _matteCache: cache };
+    const caches = new CacheRegistry();
+    caches.set('matte', cache);
+    const comp = { caches };
     const from = { kind: 'media', clip: { id: 'c-from', cutout: { feather: 25, shrink: 0, smooth: 0 } } };
     const to = { kind: 'media', clip: { id: 'c-to', cutout: { feather: 25, shrink: 0, smooth: 0 } } };
     const resolve = (l) => ({ key: l.clip.id, dynamic: true, source: { currentTime: 0.2 }, width: w, height: h });
@@ -202,9 +205,9 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
     cache.dispose();
   });
 
-  it('enforces byte-budgeted LRU and zeroes evicted canvas memory while never returning wrong-frame mattes', async () => {
+  it('enforces byte-budgeted alpha LRU and never returns wrong-frame mattes', async () => {
     const { w, h } = makeFakeCache();
-    // 512x512 alpha = 262,144 B + thumb (192 B) + 100x100x4 owned canvas (40,000 B) ≈ 302 KB per packet.
+    // 512x512 alpha = 262,144 B + thumb (192 B) ≈ 262 KB per entry.
     const cache = new MatteCache({ maxBytes: 400_000 });
     cache.input = { width: w, height: h };
     cache.inputCtx = { getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4) }) };
@@ -224,27 +227,29 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
 
     const p0 = await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: canvas0, ownsSourceCanvas: true, sec: 0, frameIdx: 0, width: 100, height: 100 });
     expect(p0).toBeTruthy();
-    expect(cache.hasFrame('c1', 'a1', 0)).toBe(true);
-
-    // Storing packet 1 overflows 400 KB budget and must evict packet 0 + zero its canvas dimensions.
-    const p1 = await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: canvas1, ownsSourceCanvas: true, sec: 0.033, frameIdx: 1, width: 100, height: 100 });
-    expect(p1).toBeTruthy();
-    expect(cache.hasFrame('c1', 'a1', 0)).toBe(false);
-    expect(cache.hasFrame('c1', 'a1', 1)).toBe(true);
+    expect(cache.hasAlpha('a1', 0)).toBe(true);
+    // Owned input canvas is released immediately — MatteCache retains zero video pixel canvases.
     expect(canvas0.width).toBe(0);
     expect(canvas0.height).toBe(0);
+
+    // Storing alpha 1 overflows 400 KB budget and must evict alpha 0.
+    const p1 = await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: canvas1, ownsSourceCanvas: true, sec: 0.033, frameIdx: 1, width: 100, height: 100 });
+    expect(p1).toBeTruthy();
+    expect(cache.hasAlpha('a1', 0)).toBe(false);
+    expect(cache.hasAlpha('a1', 1)).toBe(true);
+    expect(canvas1.width).toBe(0);
+    expect(canvas1.height).toBe(0);
     expect(cache.totalBytes).toBeLessThanOrEqual(400_000);
 
-    // Asking for evicted frame 0 via getExactPacket or get() must NEVER return frame 1's matte!
-    expect(cache.getExactPacket('c1', 'a1', 0, layer)).toBeNull();
+    // Asking for evicted frame 0 via getAlphaPacket or get() must NEVER return frame 1's matte!
+    expect(cache.getAlphaPacket('c1', 'a1', 0, layer)).toBeNull();
     expect(cache.get(layer, { key: 'vid:c1', source: { currentTime: 0 }, fps: 30, width: 100, height: 100 })).toBeNull();
     cache.dispose();
   });
 
-  it('shares compact asset alphas across clip splits, updates smooth lazily, caps frame window, and reconciles deletions', async () => {
+  it('shares compact asset alphas across clip splits, updates smooth lazily, and reconciles deletions', async () => {
     const { w, h } = makeFakeCache();
-    // 2 frames of 1000x1000 canvas = 8 MB, exceeding 5 MB frame window while alpha budget stays 192 MB.
-    const cache = new MatteCache({ maxBytes: 200 * 1024 * 1024, maxFrameBytes: 5 * 1024 * 1024 });
+    const cache = new MatteCache({ maxBytes: 200 * 1024 * 1024 });
     cache.input = { width: w, height: h };
     cache.inputCtx = { getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4) }) };
     cache.inputW = w;
@@ -263,17 +268,18 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
     await cache.inferFromCanvas({ clip: leftClip, cutout: leftClip.cutout, asset }, { assetId: asset.id, sourceCanvas: c0, ownsSourceCanvas: true, sec: 0, frameIdx: 0, width: 1000, height: 1000 });
     await cache.inferFromCanvas({ clip: leftClip, cutout: leftClip.cutout, asset }, { assetId: asset.id, sourceCanvas: c1, ownsSourceCanvas: true, sec: 0.033, frameIdx: 1, width: 1000, height: 1000 });
 
-    // Frame window evicted c0 while keeping compact alpha 0 (< 600 KB total alphas).
+    // Input canvases were released immediately while compact alphas stay warm (< 600 KB total alphas).
     expect(c0.width).toBe(0);
+    expect(c1.width).toBe(0);
     expect(cache.hasAlpha(asset.id, 0)).toBe(true);
     expect(cache.hasAlpha(asset.id, 1)).toBe(true);
-    expect(cache.frameBytes).toBeLessThanOrEqual(5 * 1024 * 1024);
     expect(cache.alphaBytes).toBeLessThan(600_000);
 
     // A split/duplicate clip sharing asset-shared reuses alpha 1 with 0 ONNX calls and recomputes smooth lazily.
-    const c1Clone = { width: 100, height: 100 };
-    const pktRight = cache.pairCanvas({ clip: rightClip, cutout: rightClip.cutout, asset }, { assetId: asset.id, sourceCanvas: c1Clone, ownsSourceCanvas: true, sec: 0.033, frameIdx: 1, width: 100, height: 100 });
+    const fcCanvas = { width: 100, height: 100 };
+    const pktRight = cache.getAlphaPacket(rightClip.id, asset.id, 1, { clip: rightClip, cutout: rightClip.cutout, asset }, { sourceCanvas: fcCanvas, sec: 0.033, width: 100, height: 100 });
     expect(pktRight).toBeTruthy();
+    expect(pktRight.sourceCanvas).toBe(fcCanvas);
     expect(pktRight.bytes[0]).toBeLessThan(140); // stabilized toward frame 0's 100
     expect(segMocks.segmentFrame).toHaveBeenCalledTimes(2);
 
@@ -289,8 +295,8 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
 
   it('evicts frames farthest from active playhead first while protecting active window and supporting scrubPreview bypass', async () => {
     const { w, h } = makeFakeCache();
-    // Each alpha ~262 KB -> 850 KB alpha cap holds 3 alphas; storing 4th forces distance-weighted eviction.
-    const cache = new MatteCache({ maxBytes: 914_000, maxFrameBytes: 64_000 });
+    // Each alpha ~262 KB -> 850 KB cap holds 3 alphas; storing 4th forces distance-weighted eviction.
+    const cache = new MatteCache({ maxBytes: 850_000 });
     cache.protectedRadius = 60;
     cache.input = { width: w, height: h };
     cache.inputCtx = { getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4) }) };
@@ -307,13 +313,13 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
     const layer = { kind: 'media', clip: { id: 'c1', cutout: { feather: 25, shrink: 0, smooth: 0 } } };
     const makeFakeCanvas = () => ({ width: 50, height: 50 });
 
-    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.67, frameIdx: 50, storeFrame: false, priority: 'urgent', seq: 1 });
-    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.70, frameIdx: 51, storeFrame: false, priority: 'urgent', seq: 2 });
+    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.67, frameIdx: 50, priority: 'urgent', seq: 1 });
+    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.70, frameIdx: 51, priority: 'urgent', seq: 2 });
     cache.setPlayhead('a1', 51);
-    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 83.3, frameIdx: 2500, storeFrame: false, priority: 'background' });
+    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 83.3, frameIdx: 2500, priority: 'background' });
 
     // Storing frame 52 overflows 850 KB alpha cap -> must evict distant frame 2500 first, protecting near-playhead 50 & 51!
-    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.73, frameIdx: 52, storeFrame: false, priority: 'urgent', seq: 3 });
+    await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.73, frameIdx: 52, priority: 'urgent', seq: 3 });
     expect(cache.hasAlpha('a1', 2500)).toBe(false);
     expect(cache.hasAlpha('a1', 50)).toBe(true);
     expect(cache.hasAlpha('a1', 51)).toBe(true);
@@ -322,16 +328,17 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
     // scrubPreview: true bypasses neighbor smoothing even when clip smooth > 0.
     const smoothLayer = { kind: 'media', clip: { id: 'c1', cutout: { feather: 25, shrink: 0, smooth: 80 } } };
     const clipEntry = cache._entry('c1');
-    const pktScrub = cache._buildPacket(clipEntry, smoothLayer, cache.alphas.get('a1|51'), null, { width: 50, height: 50, scrubPreview: true });
+    const pktScrub = cache._buildPacket(clipEntry, smoothLayer, cache.alphas.get('a1|51'), { width: 50, height: 50, scrubPreview: true });
     expect(pktScrub.bytes).toBe(pktScrub.rawAlpha);
 
     // Verify dynamic budget adjusts scaling for low/high memory without mutating explicit fixedBudget caches.
-    const lowBudget = cache.constructor ? await import('../src/engine/cutout.js').then((m) => m.computeDynamicBudget({ totalMemMB: 4096, freeMemMB: 1024, width: 1920, height: 1080 })) : null;
+    const lowBudget = computeDynamicBudget({ totalMemMB: 4096, freeMemMB: 1024, width: 1920, height: 1080 });
     expect(lowBudget.maxBytes).toBe(160 * 1024 * 1024);
+    expect(lowBudget.maxFrameBytes).toBe(0);
 
     // Canceled urgent call returning null does not crash or corrupt cache.
     segMocks.segmentFrame.mockResolvedValueOnce(null);
-    const canceled = await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.77, frameIdx: 53, storeFrame: false, priority: 'urgent', seq: 4 });
+    const canceled = await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.77, frameIdx: 53, priority: 'urgent', seq: 4 });
     expect(canceled).toBeNull();
     expect(cache.hasAlpha('a1', 53)).toBe(false);
     cache.dispose();
