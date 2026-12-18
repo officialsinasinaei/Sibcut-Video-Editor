@@ -7,7 +7,7 @@
  */
 import { h, announce } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { isMac, shortcutLabel, eventLetter } from '../lib/platform.js';
+import { isMac, shortcutLabel, eventLetter } from '../lib/shortcuts.js';
 import { SHORTCUT_GROUPS, RESERVED_KEYS } from './commands.js';
 import { openDialog, confirmDialog } from './dialog.js';
 import { segmented } from './controls.js';

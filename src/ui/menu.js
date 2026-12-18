@@ -5,7 +5,7 @@
  */
 import { h } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { shortcutLabel } from '../lib/platform.js';
+import { shortcutLabel } from '../lib/shortcuts.js';
 
 let openMenu = null;
 

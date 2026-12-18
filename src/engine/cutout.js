@@ -20,6 +20,7 @@ import { matteWindow, stabilizeBytes, strokeOverride, quantizeMatte, CUTOUT_DEFA
 import { retouchAmounts } from '../model/retouch.js';
 import { clipUsesBodyEffect } from '../model/body-effects.js';
 import { allClipsDeep } from '../model/compound.js';
+import { makeCanvas } from '../lib/canvas.js';
 import { projectRevision } from '../model/revision.js';
 import { frameOf, drawUpright, faceModelsIn, ensureFaceModels, onFaceModelsReady, bindFaceLayer, rawTexture } from './face-render.js';
 import { bindBodyLayer } from './body-render.js';
@@ -74,7 +75,6 @@ function isShotCut(prevThumb, nextThumb) {
   return diff / (prevThumb.length * 255) > SHOT_CUT_THRESHOLD;
 }
 
-const makeCanvas = (w, h) => (typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h }));
 const matteReadyListeners = new Set();
 const notifyMatteReady = () => {
   for (const fn of matteReadyListeners) fn();

@@ -3,7 +3,7 @@ import { EditorStore } from '../src/model/store.js';
 import { createCommands } from '../src/ui/commands.js';
 import { createActions } from '../src/ui/actions.js';
 import { specFromEvent } from '../src/ui/shortcuts-dialog.js';
-import { isMac } from '../src/lib/platform.js';
+import { isMac } from '../src/lib/shortcuts.js';
 import { fixture, clip, onMain } from './helpers.js';
 
 function setup() {

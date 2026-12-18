@@ -7,6 +7,7 @@
 import { Input, ALL_FORMATS, VideoSampleSink } from 'mediabunny';
 import { US, FRAME_SLACK } from '../lib/time.js';
 import { abortable } from '../lib/abort.js';
+import { makeCanvas } from '../lib/canvas.js';
 import { mediaSourceFor } from '../storage/library.js';
 import { projectDuration } from '../model/timeline.js';
 import { Compositor } from './compositor.js';
@@ -32,14 +33,6 @@ export function yieldToEventLoop() {
     waiting.push(r);
     channel.port2.postMessage(0);
   });
-}
-
-function makeCanvas(w, h) {
-  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  return c;
 }
 
 /** Load every font used by text clips so the first frames do not fall back. */

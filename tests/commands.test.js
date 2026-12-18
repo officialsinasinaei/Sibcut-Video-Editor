@@ -10,7 +10,7 @@ afterAll(() => delete navigator.platform);
 async function load(mac) {
   Object.defineProperty(navigator, 'platform', { value: mac ? 'MacIntel' : 'Win32', configurable: true });
   vi.resetModules();
-  const platform = await import('../src/lib/platform.js');
+  const platform = await import('../src/lib/shortcuts.js');
   const { createCommands } = await import('../src/ui/commands.js');
   const { createActions } = await import('../src/ui/actions.js');
   expect(platform.isMac).toBe(mac);

@@ -1,51 +1,12 @@
 const path = require('node:path');
+const mediaFormats = require('./media-formats.json');
 
 const PROJECT_EXT = '.sibcut';
 
-const VIDEO_EXTS = new Set([
-  '.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi',
-  '.ogv', '.ts', '.mts', '.m2ts', '.3gp', '.3g2',
-]);
-
-const AUDIO_EXTS = new Set([
-  '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.flac', '.weba',
-]);
-
-const IMAGE_EXTS = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.bmp', '.svg',
-]);
-
-const MIME_BY_EXT = {
-  '.mp4': 'video/mp4',
-  '.m4v': 'video/mp4',
-  '.mov': 'video/quicktime',
-  '.webm': 'video/webm',
-  '.mkv': 'video/x-matroska',
-  '.avi': 'video/x-msvideo',
-  '.ogv': 'video/ogg',
-  '.ts': 'video/mp2t',
-  '.mts': 'video/mp2t',
-  '.m2ts': 'video/mp2t',
-  '.3gp': 'video/3gpp',
-  '.3g2': 'video/3gpp2',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.m4a': 'audio/mp4',
-  '.aac': 'audio/aac',
-  '.ogg': 'audio/ogg',
-  '.oga': 'audio/ogg',
-  '.opus': 'audio/opus',
-  '.flac': 'audio/flac',
-  '.weba': 'audio/webm',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.avif': 'image/avif',
-  '.bmp': 'image/bmp',
-  '.svg': 'image/svg+xml',
-};
+const VIDEO_EXTS = new Set(mediaFormats.video.map((e) => `.${e}`));
+const AUDIO_EXTS = new Set(mediaFormats.audio.map((e) => `.${e}`));
+const IMAGE_EXTS = new Set(mediaFormats.image.map((e) => `.${e}`));
+const MIME_BY_EXT = mediaFormats.mimeByExt;
 
 function stripQuotes(value) {
   const s = String(value || '').trim();
@@ -74,7 +35,7 @@ function classifyLaunchPath(filePath) {
 }
 
 function getMimeTypeForPath(filePath) {
-  const ext = path.extname(String(filePath || '')).toLowerCase();
+  const ext = path.extname(String(filePath || '')).toLowerCase().replace(/^\./, '');
   return MIME_BY_EXT[ext] || '';
 }
 

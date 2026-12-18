@@ -1,10 +1,5 @@
 export const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
 
-/** True when the platform's command modifier (Cmd on Apple, Ctrl elsewhere) is held. */
-export function modKey(e) {
-  return isMac ? e.metaKey : e.ctrlKey;
-}
-
 /**
  * Human label for a shortcut spec such as "Mod+Alt+N".
  * Apple platforms get the modifier glyphs, others get Ctrl+Alt+... text.

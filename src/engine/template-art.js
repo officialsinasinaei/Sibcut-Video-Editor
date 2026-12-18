@@ -1,3 +1,4 @@
+import { makeCanvas } from '../lib/canvas.js';
 /**
  * Generated media for project templates: backdrops (gradients, glows and
  * patterns) and placeholder slots drawn with Canvas 2D, plus sound effects
@@ -269,18 +270,9 @@ export function drawArt(g, spec, w, h) {
   g.restore();
 }
 
-function makeCanvas(w, h) {
-  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
-  if (typeof document === 'undefined') return null;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  return c;
-}
-
 /** Image file for an art spec: { blob, ext, mime }, or null without a 2D canvas. */
 export async function artFile(spec, w, h) {
-  const canvas = makeCanvas(w, h);
+  const canvas = makeCanvas(w, h, { nullable: true });
   const g = canvas?.getContext('2d');
   if (!g) return null;
   drawArt(g, spec, w, h);

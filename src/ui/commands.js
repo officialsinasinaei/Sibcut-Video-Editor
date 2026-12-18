@@ -3,7 +3,7 @@
  * maps to a command id here, so the shortcut list in the help dialog is
  * always accurate.
  */
-import { matchShortcut } from '../lib/platform.js';
+import { matchShortcut } from '../lib/shortcuts.js';
 import { US, frameIndex } from '../lib/time.js';
 import { editPoint, findClip } from '../model/timeline.js';
 import { isMulticam } from '../model/multicam.js';

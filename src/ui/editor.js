@@ -6,7 +6,7 @@ import { h, announce, clamp } from '../lib/dom.js';
 import { appTitle, isDesktop, getDesktopProjectFiles } from '../desktop/bridge.js';
 import { openSibcutProjectFile, saveSibcutProjectFileAs, fileBaseName } from '../storage/desktop-project.js';
 import { appIcon } from '../lib/icons.js';
-import { shortcutLabel } from '../lib/platform.js';
+import { shortcutLabel } from '../lib/shortcuts.js';
 import { timecode } from '../lib/time.js';
 import { EditorStore } from '../model/store.js';
 import { AutoSaver } from '../storage/auto-saver.js';

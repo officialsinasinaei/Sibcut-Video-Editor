@@ -4,20 +4,9 @@
  * decoder (and Mediabunny) reads.
  */
 
-/**
- * Encode channels (array of Float32Array, or an AudioBuffer) as a 16-bit
- * PCM WAV file. Returns an ArrayBuffer.
- */
-export function wavBytes(channels, sampleRate) {
-  const chans = toChannels(channels);
-  const rate = Math.round(sampleRate ?? channels.sampleRate);
-  if (!chans.length || !rate) throw new Error('Nothing to encode');
-  const frames = Math.min(...chans.map((c) => c.length));
-  const numCh = chans.length;
+/** Write the 44-byte header of a 16-bit PCM WAV file into a DataView at offset 0. */
+export function writeWavHeader(v, dataBytes, numCh, rate) {
   const blockAlign = numCh * 2;
-  const dataBytes = frames * blockAlign;
-  const buf = new ArrayBuffer(44 + dataBytes);
-  const v = new DataView(buf);
   const str = (off, s) => {
     for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i));
   };
@@ -34,6 +23,21 @@ export function wavBytes(channels, sampleRate) {
   v.setUint16(34, 16, true);
   str(36, 'data');
   v.setUint32(40, dataBytes, true);
+}
+
+/**
+ * Encode channels (array of Float32Array, or an AudioBuffer) as a 16-bit
+ * PCM WAV file. Returns an ArrayBuffer.
+ */
+export function wavBytes(channels, sampleRate) {
+  const chans = toChannels(channels);
+  const rate = Math.round(sampleRate ?? channels.sampleRate);
+  if (!chans.length || !rate) throw new Error('Nothing to encode');
+  const frames = Math.min(...chans.map((c) => c.length));
+  const numCh = chans.length;
+  const dataBytes = frames * numCh * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  writeWavHeader(new DataView(buf), dataBytes, numCh, rate);
   // Interleave straight into an Int16Array view (WAV is little-endian, as are all browser hosts).
   const out = new Int16Array(buf, 44, frames * numCh);
   for (let c = 0; c < numCh; c++) {
@@ -49,25 +53,9 @@ export function wavBytes(channels, sampleRate) {
 
 /** The 44-byte header of a 16-bit PCM WAV file holding frames sample frames. */
 export function wavHeader(frames, numCh, rate) {
-  const dataBytes = frames * numCh * 2;
-  const v = new DataView(new ArrayBuffer(44));
-  const str = (off, s) => {
-    for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i));
-  };
-  str(0, 'RIFF');
-  v.setUint32(4, 36 + dataBytes, true);
-  str(8, 'WAVE');
-  str(12, 'fmt ');
-  v.setUint32(16, 16, true);
-  v.setUint16(20, 1, true);
-  v.setUint16(22, numCh, true);
-  v.setUint32(24, rate, true);
-  v.setUint32(28, rate * numCh * 2, true);
-  v.setUint16(32, numCh * 2, true);
-  v.setUint16(34, 16, true);
-  str(36, 'data');
-  v.setUint32(40, dataBytes, true);
-  return new Uint8Array(v.buffer);
+  const buf = new ArrayBuffer(44);
+  writeWavHeader(new DataView(buf), frames * numCh * 2, numCh, rate);
+  return new Uint8Array(buf);
 }
 
 /**

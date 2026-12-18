@@ -19,6 +19,7 @@ import { wrapLines, lineGlyphs, indexGlyphs, arcLayout, placedBounds, bidiPositi
 import { glyphState, animKey, animMargin, isWordLevelOnly } from './text-anim.js';
 import { bubbleGeometry, drawBubble, hasBubble } from './bubbles.js';
 import { fontsVersion, onFontsChange } from './font-registry.js';
+import { makeCanvas } from '../lib/canvas.js';
 
 /** Animated graphics redraw at most this many times per second of clip time. */
 export const STICKER_ANIM_FPS = 30;
@@ -41,14 +42,6 @@ function revealedChars(text, reveal) {
 
 /** Largest text raster side, in pixels. */
 const MAX_RASTER = 8192;
-
-function makeCanvas(w, h) {
-  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  return c;
-}
 
 function rgba(hex, a) {
   const n = parseInt(hex.slice(1), 16);

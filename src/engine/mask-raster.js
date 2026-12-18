@@ -8,6 +8,7 @@
  */
 import { maskHalf, maskOutline } from './mask-shapes.js';
 import { maskHasShape } from '../model/masks.js';
+import { makeCanvas } from '../lib/canvas.js';
 import { fontString } from './text.js';
 import { isRtlText } from './text-layout.js';
 
@@ -21,15 +22,6 @@ const pendingFonts = new Set();
 export function onMaskFontLoaded(fn) {
   fontListeners.add(fn);
   return () => fontListeners.delete(fn);
-}
-
-function makeCanvas(w, h) {
-  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
-  if (typeof document === 'undefined') return null;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  return c;
 }
 
 function fontReady(spec) {
@@ -227,7 +219,7 @@ export class MaskRaster {
 
   _canvas(w, h, reuse) {
     if (reuse && reuse.width === w && reuse.height === h) return reuse;
-    return makeCanvas(w, h);
+    return makeCanvas(w, h, { nullable: true });
   }
 
   /**

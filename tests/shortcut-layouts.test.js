@@ -3,7 +3,7 @@ import { EditorStore } from '../src/model/store.js';
 import { createCommands } from '../src/ui/commands.js';
 import { createActions } from '../src/ui/actions.js';
 import { openShortcutsDialog, keyLabels } from '../src/ui/shortcuts-dialog.js';
-import { shortcutLabel } from '../src/lib/platform.js';
+import { shortcutLabel } from '../src/lib/shortcuts.js';
 import { KEY_LAYOUTS, layoutKeys, findConflicts, findLayout } from '../src/ui/shortcut-layouts.js';
 import { setPref } from '../src/ui/prefs.js';
 import { US } from '../src/lib/time.js';

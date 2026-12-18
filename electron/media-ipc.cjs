@@ -3,10 +3,11 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { dialog, BrowserWindow } = require('electron');
 const { isNotFound, windowFrom } = require('./ipc-utils.cjs');
+const mediaFormats = require('./media-formats.json');
 
-const VIDEO_EXTS = ['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', 'mts', 'm2ts'];
-const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'opus', 'wma'];
-const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif'];
+const VIDEO_EXTS = [...mediaFormats.video];
+const AUDIO_EXTS = [...mediaFormats.audio];
+const IMAGE_EXTS = [...mediaFormats.image];
 const ALL_MEDIA_EXTS = [...VIDEO_EXTS, ...AUDIO_EXTS, ...IMAGE_EXTS];
 const MB = 1 << 20;
 const DEFAULT_MAX_HANDLES = 12;

@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Library } from '../src/storage/library.js';
 import { memoryBackend } from '../src/storage/backends.js';
 import { Editor } from '../src/ui/editor.js';
-import { isMac } from '../src/lib/platform.js';
+import { isMac } from '../src/lib/shortcuts.js';
 import { fixture, clip, onMain } from './helpers.js';
 
 const settle = () => new Promise((r) => setTimeout(r, 20));

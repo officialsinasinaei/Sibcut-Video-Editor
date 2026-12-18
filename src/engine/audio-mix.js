@@ -13,6 +13,8 @@ import { abortable } from '../lib/abort.js';
 import { mediaSourceFor } from '../storage/library.js';
 import { projectDuration } from '../model/timeline.js';
 import { loadDsp, mixRamp, resample, softClip, PeakLimiter } from '../media/dsp.js';
+import { wavHeader } from '../media/wav.js';
+export { wavHeader };
 import { audibleClips, gainAt } from './scene.js';
 import { ClipChain } from '../media/audio-fx.js';
 import { WsolaStretcher, readLinear } from '../media/stretch.js';
@@ -548,30 +550,6 @@ export async function renderAudio(project, library, { start = 0, end, sampleRate
     at += chunk.frames;
   }
   return { sampleRate, channels: out };
-}
-
-/** 44-byte RIFF/WAVE header for 16-bit PCM. */
-export function wavHeader(frames, channels, sampleRate) {
-  const bytes = frames * channels * 2;
-  const buf = new ArrayBuffer(44);
-  const v = new DataView(buf);
-  const str = (o, s) => {
-    for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i));
-  };
-  str(0, 'RIFF');
-  v.setUint32(4, 36 + bytes, true);
-  str(8, 'WAVE');
-  str(12, 'fmt ');
-  v.setUint32(16, 16, true);
-  v.setUint16(20, 1, true); // PCM
-  v.setUint16(22, channels, true);
-  v.setUint32(24, sampleRate, true);
-  v.setUint32(28, sampleRate * channels * 2, true);
-  v.setUint16(32, channels * 2, true);
-  v.setUint16(34, 16, true);
-  str(36, 'data');
-  v.setUint32(40, bytes, true);
-  return new Uint8Array(buf);
 }
 
 /** Interleave planar float channels into little-endian 16-bit PCM. */

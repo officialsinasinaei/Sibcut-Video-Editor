@@ -76,7 +76,7 @@ describe('tooltip shortcuts', () => {
     const { Library } = await import('../src/storage/library.js');
     const { memoryBackend } = await import('../src/storage/backends.js');
     const { Editor } = await import('../src/ui/editor.js');
-    const { shortcutLabel } = await import('../src/lib/platform.js');
+    const { shortcutLabel } = await import('../src/lib/shortcuts.js');
     const { fixture, clip, onMain } = await import('./helpers.js');
     const root = h('div');
     document.body.append(root);

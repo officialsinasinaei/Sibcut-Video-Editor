@@ -18,6 +18,7 @@ import { makeupMasks } from './makeup-geometry.js';
 import { poseModelReady, onPoseModelChange } from '../media/pose-landmarks.js';
 import { faceShapeAmounts, skinFixAmounts, hairColorOn, faceModelsFor, makeupAmounts } from '../model/retouch.js';
 import { allClipsDeep } from '../model/compound.js';
+import { makeCanvas } from '../lib/canvas.js';
 
 export const FACE_MASK_UNIT = 8;
 export const HAIR_UNIT = 9;
@@ -27,8 +28,6 @@ export const SCULPT_UNIT = 13;
 
 /** Longest side of the picture the face model is given. */
 const DETECT_SIDE = 640;
-
-const makeCanvas = (w, h) => (typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h }));
 
 /** The source time of a layer and a key that changes with the frame it shows. */
 export function frameOf(layer, info) {

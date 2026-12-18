@@ -4,18 +4,22 @@
  * from probe.js, which loads Mediabunny, so Home can use it.
  */
 
-export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
-export const AUDIO_EXT = /\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|weba)$/i;
-export const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|avi|ogv|ts|mts|m2ts|3gp|3g2)$/i;
+import mediaFormats from '../../electron/media-formats.json';
+
+const extRegex = (exts) => new RegExp(`\\.(${exts.join('|')})$`, 'i');
+
+export const IMAGE_EXT = extRegex(mediaFormats.image);
+export const AUDIO_EXT = extRegex(mediaFormats.audio);
+export const VIDEO_EXT = extRegex(mediaFormats.video);
 
 /**
  * MPEG transport streams (AVCHD cameras' .mts and .m2ts, broadcast .ts):
  * WebCodecs decodes them, but browsers' media elements don't play them, so
  * the preview plays a proxy (model/proxy.js).
  */
-export const STREAM_EXTS = new Set(['ts', 'mts', 'm2ts']);
+export const STREAM_EXTS = new Set(mediaFormats.streamExts);
 
-const MIME_BY_EXT = { ts: 'video/mp2t', mts: 'video/mp2t', m2ts: 'video/mp2t', '3gp': 'video/3gpp', '3g2': 'video/3gpp2' };
+const MIME_BY_EXT = mediaFormats.mimeByExt;
 
 /**
  * The MIME type to store for a media file. Systems label some video files
@@ -31,8 +35,8 @@ export function mediaMime(file) {
 
 /** Extensions listed besides the MIME families: systems that don't know a type would grey them out. */
 const EXTRA = {
-  video: ['.mkv', '.mov', '.m4v', '.webm', '.mts', '.m2ts', '.ts', '.3gp'],
-  audio: ['.mp3', '.wav', '.m4a', '.flac', '.ogg', '.opus'],
+  video: mediaFormats.video.map((e) => `.${e}`),
+  audio: mediaFormats.audio.map((e) => `.${e}`),
   image: [],
 };
 

@@ -10,7 +10,7 @@
 import { h, announce, clamp } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import { US, timecode, spokenDuration, snapToFrame } from '../../lib/time.js';
-import { shortcutLabel } from '../../lib/platform.js';
+import { shortcutLabel } from '../../lib/shortcuts.js';
 import * as T from '../../model/timeline.js';
 import { hasCurve } from '../../model/speed-curve.js';
 import { keyTimes } from '../../model/keyframes.js';

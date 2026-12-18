@@ -6,6 +6,7 @@
  * The same path draws the preview and the export.
  */
 import { detectPoses, poseModelReady, poseModelState } from '../media/pose-landmarks.js';
+import { makeCanvas } from '../lib/canvas.js';
 import { trackPoses, bodyPlan, bodyGrid } from './body-geometry.js';
 import { frameOf, drawUpright, rawTexture } from './face-render.js';
 import { bodyShapeAmounts } from '../model/retouch.js';
@@ -14,8 +15,6 @@ export const BODY_UNIT = 11;
 
 /** Longest side of the picture the pose model is given. */
 const DETECT_SIDE = 640;
-
-const makeCanvas = (w, h) => (typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h }));
 
 /** Pose landmarks per clip: the frame they were found on and the people, steadied. */
 export class PoseCache {
