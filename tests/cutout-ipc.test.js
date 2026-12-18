@@ -190,13 +190,20 @@ describe('electron/cutout-ipc.cjs', () => {
     await bgQueued;
     expect(ctrl.getStateStats().clipStateCount).toBe(1);
 
-    // Explicit reset clears the clip state.
+    // Record a high urgent seq, then reset: a fresh urgent seq=1 after reset must NOT be superseded.
+    await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 's1', rgba: makeFrame(), width: 2, height: 2, priority: 'urgent', seq: 5 });
+    expect(ctrl.getStateStats().clipStateCount).toBe(1);
+
+    // Explicit reset clears both clip state and latestUrgentSeq.
     await ipc.invoke('sibcut:cutout-reset', { sender }, 's1');
     expect(ctrl.getStateStats().clipStateCount).toBe(0);
-
-    // Re-populate state, then simulate main-frame navigation.
-    await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 's2', rgba: makeFrame(), width: 2, height: 2 });
+    const postReset = await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 's1', rgba: makeFrame(), width: 2, height: 2, priority: 'urgent', seq: 1 });
+    expect(postReset.bytes).toBeInstanceOf(Uint8Array);
     expect(ctrl.getStateStats().clipStateCount).toBe(1);
+
+    // Re-populate state with a second session, then simulate main-frame navigation.
+    await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 's2', rgba: makeFrame(), width: 2, height: 2 });
+    expect(ctrl.getStateStats().clipStateCount).toBe(2);
     sender.emit('did-start-navigation', {}, 'sibcut://app/index.html', false, true);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(ctrl.getStateStats().clipStateCount).toBe(0);

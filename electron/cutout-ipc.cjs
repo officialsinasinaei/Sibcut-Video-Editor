@@ -221,6 +221,7 @@ function registerCutoutIpc({
     if (!sessionId) return true;
     const senderId = event?.sender?.id ?? 0;
     const key = `${senderId}:${String(sessionId)}`;
+    latestUrgentSeq.delete(key);
     return enqueue(() => {
       clipStates.delete(key);
       return true;
