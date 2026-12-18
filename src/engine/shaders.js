@@ -269,20 +269,27 @@ float samplePersonMatteRaw(vec2 uv, vec3 srcRgb, out float rawAlphaOut) {
     rawAlphaOut = aEdge;
     return smoothstep(u_matteWin.x, u_matteWin.y, aEdge);
   }
-  vec2 sHalf = max(u_matteStep * 0.55, u_texel * 1.25);
-  vec2 sFull = u_matteStep * 1.0;
-  float acc = aEdge * 0.7;
-  float wSum = 0.7;
+  vec2 sNear = max(u_matteStep * 0.6, u_texel * 1.5);
+  vec2 sDiag = sNear * 0.9;
+  vec2 sWide = max(u_matteStep * 1.25, u_texel * 2.5);
+  float acc = aEdge * 0.95;
+  float wSum = 0.95;
   vec3 d;
   float w;
-  d = tapRgb(uv + vec2(sHalf.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 95.0); acc += texture(u_matteTex, uv + vec2(sHalf.x, 0.0)).a * w; wSum += w;
-  d = tapRgb(uv - vec2(sHalf.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 95.0); acc += texture(u_matteTex, uv - vec2(sHalf.x, 0.0)).a * w; wSum += w;
-  d = tapRgb(uv + vec2(0.0, sHalf.y)) - srcRgb; w = exp(-dot(d, d) * 95.0); acc += texture(u_matteTex, uv + vec2(0.0, sHalf.y)).a * w; wSum += w;
-  d = tapRgb(uv - vec2(0.0, sHalf.y)) - srcRgb; w = exp(-dot(d, d) * 95.0); acc += texture(u_matteTex, uv - vec2(0.0, sHalf.y)).a * w; wSum += w;
-  d = tapRgb(uv + vec2(sFull.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 95.0) * 0.35; acc += texture(u_matteTex, uv + vec2(sFull.x, 0.0)).a * w; wSum += w;
-  d = tapRgb(uv - vec2(sFull.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 95.0) * 0.35; acc += texture(u_matteTex, uv - vec2(sFull.x, 0.0)).a * w; wSum += w;
-  d = tapRgb(uv + vec2(0.0, sFull.y)) - srcRgb; w = exp(-dot(d, d) * 95.0) * 0.35; acc += texture(u_matteTex, uv + vec2(0.0, sFull.y)).a * w; wSum += w;
-  d = tapRgb(uv - vec2(0.0, sFull.y)) - srcRgb; w = exp(-dot(d, d) * 95.0) * 0.35; acc += texture(u_matteTex, uv - vec2(0.0, sFull.y)).a * w; wSum += w;
+  // Light full-res RGB-guided joint-bilateral refinement (r=2, diagonal-aware)
+  // snaps silhouettes to real image edges without blurring or punching holes in wispy hair.
+  d = tapRgb(uv + vec2(sNear.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.9; acc += texture(u_matteTex, uv + vec2(sNear.x, 0.0)).a * w; wSum += w;
+  d = tapRgb(uv - vec2(sNear.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.9; acc += texture(u_matteTex, uv - vec2(sNear.x, 0.0)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(0.0, sNear.y)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.9; acc += texture(u_matteTex, uv + vec2(0.0, sNear.y)).a * w; wSum += w;
+  d = tapRgb(uv - vec2(0.0, sNear.y)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.9; acc += texture(u_matteTex, uv - vec2(0.0, sNear.y)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(sDiag.x, sDiag.y)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.6; acc += texture(u_matteTex, uv + vec2(sDiag.x, sDiag.y)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(-sDiag.x, sDiag.y)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.6; acc += texture(u_matteTex, uv + vec2(-sDiag.x, sDiag.y)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(sDiag.x, -sDiag.y)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.6; acc += texture(u_matteTex, uv + vec2(sDiag.x, -sDiag.y)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(-sDiag.x, -sDiag.y)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.6; acc += texture(u_matteTex, uv + vec2(-sDiag.x, -sDiag.y)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(sWide.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.3; acc += texture(u_matteTex, uv + vec2(sWide.x, 0.0)).a * w; wSum += w;
+  d = tapRgb(uv - vec2(sWide.x, 0.0)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.3; acc += texture(u_matteTex, uv - vec2(sWide.x, 0.0)).a * w; wSum += w;
+  d = tapRgb(uv + vec2(0.0, sWide.y)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.3; acc += texture(u_matteTex, uv + vec2(0.0, sWide.y)).a * w; wSum += w;
+  d = tapRgb(uv - vec2(0.0, sWide.y)) - srcRgb; w = exp(-dot(d, d) * 65.0) * 0.3; acc += texture(u_matteTex, uv - vec2(0.0, sWide.y)).a * w; wSum += w;
   rawAlphaOut = acc / wSum;
   if (u_edgePos > 0.01) rawAlphaOut = min(rawAlphaOut, mix(rawAlphaOut, aEdge, clamp(u_edgePos, 0.0, 1.0)));
   return smoothstep(u_matteWin.x, u_matteWin.y, rawAlphaOut);
@@ -672,7 +679,7 @@ void main() {
           // Prevent bright monitor/wall unmix overshoot on darker hair or matte-black studio hardware.
           float brightBgGap = clamp((luma(bg) - luma(fg) - 0.12) * 3.0, 0.0, 1.0);
           unmixed = mix(unmixed, min(unmixed, fg * 1.15 + 0.04), brightBgGap * (1.0 - rawPersonAlpha));
-          float fringeCut = 1.0 - bgAffinity * (1.0 - smoothstep(0.35, 0.90, rawPersonAlpha)) * 0.95;
+          float fringeCut = 1.0 - bgAffinity * (1.0 - smoothstep(0.18, 0.72, rawPersonAlpha)) * 0.45;
           cut *= fringeCut;
           unmixed = mix(unmixed, fg, bgAffinity * (1.0 - smoothstep(0.72, 0.985, rawPersonAlpha)));
         }

@@ -33,6 +33,61 @@ function rgbaToNchw(rgba, width, height, out = null) {
   return dst;
 }
 
+function buildProbeInput(width = 512, height = 512) {
+  const plane = width * height;
+  const out = new Float32Array(plane * 3);
+  const gOff = plane;
+  const bOff = plane * 2;
+  const cx = width * 0.5;
+  const cyHead = height * 0.28;
+  const cyTorso = height * 0.68;
+  for (let y = 0; y < height; y++) {
+    const ny = y / Math.max(1, height - 1);
+    const dyHead = (y - cyHead) / (height * 0.14);
+    const dyTorso = (y - cyTorso) / (height * 0.34);
+    for (let x = 0; x < width; x++) {
+      const nx = x / Math.max(1, width - 1);
+      const dxHead = (x - cx) / (width * 0.11);
+      const dxTorso = (x - cx) / (width * 0.22);
+      const inHead = dxHead * dxHead + dyHead * dyHead <= 1;
+      const inTorso = dxTorso * dxTorso + dyTorso * dyTorso <= 1;
+      const i = y * width + x;
+      if (inHead) {
+        out[i] = 0.62 - nx * 0.12;
+        out[gOff + i] = 0.32 - ny * 0.10;
+        out[bOff + i] = 0.12 + nx * 0.08;
+      } else if (inTorso) {
+        out[i] = -0.35 + ny * 0.18;
+        out[gOff + i] = -0.25 + nx * 0.15;
+        out[bOff + i] = 0.10 + ny * 0.12;
+      } else {
+        out[i] = -0.75 + ny * 0.35;
+        out[gOff + i] = -0.70 + nx * 0.30;
+        out[bOff + i] = -0.60 + (nx + ny) * 0.15;
+      }
+    }
+  }
+  return out;
+}
+
+function compareMatteOutputs(a, b) {
+  if (!a || !b || a.length !== b.length || a.length === 0) {
+    return { maxAbs: Infinity, badRatio: 1, meanAbs: Infinity };
+  }
+  let maxAbs = 0;
+  let sumAbs = 0;
+  let bad = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = Math.abs(a[i] - b[i]);
+    if (d > maxAbs) maxAbs = d;
+    sumAbs += d;
+    if (d > 0.01) bad++;
+  }
+  return { maxAbs, meanAbs: sumAbs / a.length, badRatio: bad / a.length };
+}
+
+const DML_CORRECTNESS_MAX_ABS = 0.01;
+const DML_FAST_ACCEPT_MS = 25;
 const MAX_URGENT_QUEUE = 4;
 const MAX_BG_QUEUE = 8;
 
@@ -60,17 +115,24 @@ function registerCutoutIpc({
   let pumping = false;
   let warmDone = false;
 
-  async function runDummyPass(session, dims = [1, 3, 512, 512]) {
-    const len = dims[1] * dims[2] * dims[3];
-    if (!sharedNchw || sharedNchw.length !== len) sharedNchw = new Float32Array(len);
-    const src = new ort.Tensor('float32', sharedNchw, dims);
+  async function runProbePass(session, inputBuf, dims = [1, 3, 512, 512], capture = false) {
+    const src = new ort.Tensor('float32', inputBuf, dims);
     let out = null;
     try {
       out = await session.run({ [session.inputNames[0]]: src });
+      if (!capture) return null;
+      const data = out[session.outputNames[0]]?.data;
+      return data ? new Float32Array(data) : null;
     } finally {
       src.dispose?.();
       for (const x of Object.values(out || {})) x?.dispose?.();
     }
+  }
+
+  async function runDummyPass(session, dims = [1, 3, 512, 512]) {
+    const len = dims[1] * dims[2] * dims[3];
+    if (!sharedNchw || sharedNchw.length !== len) sharedNchw = new Float32Array(len);
+    await runProbePass(session, sharedNchw, dims, false);
   }
 
   async function createSessionForEp(modelPath, ep) {
@@ -78,9 +140,10 @@ function registerCutoutIpc({
     const cpuThreads = Math.max(2, Math.min(8, os.cpus()?.length || 4));
     return ort.InferenceSession.create(modelPath, {
       executionProviders: [ep],
-      graphOptimizationLevel: 'all',
+      // Measured on DirectML RTX 3050: 'basic' runs ~11.8-12.6ms vs ~23.5ms for 'all'.
+      graphOptimizationLevel: isDml ? 'basic' : 'all',
       // Per Microsoft ONNX Runtime DirectML docs: sequential + disabled mem pattern/CPU arena prevent memory hoarding.
-      executionMode: isDml ? 'sequential' : 'sequential',
+      executionMode: 'sequential',
       enableCpuMemArena: !isDml,
       enableMemPattern: !isDml,
       logSeverityLevel: 3,
@@ -97,12 +160,22 @@ function registerCutoutIpc({
         if (!modelPath) throw new Error('PP-MattingV2 model file not found.');
         const pref = String(process.env.SIBCUT_ORT_EP || '').toLowerCase();
         const failures = [];
+        let cpuSession = null;
+        let cpuProbeOut = null;
+
+        const ensureCpuRef = async (probeInput, dims) => {
+          if (!cpuSession) cpuSession = await createSessionForEp(modelPath, 'cpu');
+          if (!cpuProbeOut) cpuProbeOut = await runProbePass(cpuSession, probeInput, dims, true);
+          return cpuProbeOut;
+        };
 
         if (pref !== 'cpu') {
           const dmlCandidates = [
             { name: 'dml', deviceId: 1 },
             { name: 'dml', deviceId: 0 },
           ];
+          const probeDims = [1, 3, 512, 512];
+          const probeInput = probeDml ? buildProbeInput(512, 512) : null;
           const probed = [];
           let best = null;
           for (const ep of dmlCandidates) {
@@ -116,15 +189,35 @@ function registerCutoutIpc({
                 logger?.info?.(`[cutout-ipc] initialized ${activeProvider} (${formatEp(ep)})${fallbackNote}`);
                 return inferenceSession;
               }
-              // 1 warmup + 1 timed dummy frame so fastest GPU wins regardless of deviceId ordering.
-              await runDummyPass(sess);
+              // 1 warmup + 1 timed correctness probe frame so only fast, numerically accurate GPUs win.
+              await runProbePass(sess, probeInput, probeDims, false);
               const t0 = performance.now();
-              await runDummyPass(sess);
+              const dmlOut = await runProbePass(sess, probeInput, probeDims, true);
               const ms = performance.now() - t0;
-              probed.push(`${formatEp(ep)}=${ms.toFixed(1)}ms`);
+
+              let diff = null;
+              try {
+                const refOut = await ensureCpuRef(probeInput, probeDims);
+                diff = compareMatteOutputs(dmlOut, refOut);
+              } catch (cpuErr) {
+                logger?.warn?.(`[cutout-ipc] CPU correctness reference failed: ${cpuErr?.message || String(cpuErr)}`);
+              }
+              if (diff && !(diff.maxAbs < DML_CORRECTNESS_MAX_ABS)) {
+                const detail = `maxAbs=${diff.maxAbs.toFixed(6)}, badPx=${(diff.badRatio * 100).toFixed(1)}%`;
+                await sess.release?.().catch(() => {});
+                failures.push(`${formatEp(ep)}: failed correctness guard (${detail})`);
+                logger?.warn?.(`[cutout-ipc] rejecting ${formatEp(ep)} (${ms.toFixed(1)}ms) — failed correctness guard vs CPU (${detail})`);
+                continue;
+              }
+
+              const accNote = diff ? ` maxAbs=${diff.maxAbs.toFixed(6)}` : '';
+              probed.push(`${formatEp(ep)}=${ms.toFixed(1)}ms${accNote}`);
               if (!best || ms < best.ms) {
                 if (best) await best.session.release?.().catch(() => {});
-                best = { ep, session: sess, ms };
+                best = { ep, session: sess, ms, maxAbs: diff ? diff.maxAbs : null };
+                // Short-circuit when a verified discrete GPU is already well under real-time budget,
+                // avoiding slow/unstable integrated-GPU DirectML compilation on Optimus laptops.
+                if (diff && ms < DML_FAST_ACCEPT_MS) break;
               } else {
                 await sess.release?.().catch(() => {});
               }
@@ -136,19 +229,25 @@ function registerCutoutIpc({
             }
           }
           if (best) {
+            if (cpuSession) {
+              await cpuSession.release?.().catch(() => {});
+              cpuSession = null;
+            }
             inferenceSession = best.session;
             warmDone = true;
             activeProvider = `ort-node-dml-${best.ep.deviceId}`;
             const others = probed.filter((p) => !p.startsWith(`${formatEp(best.ep)}=`));
             const cmp = others.length ? `; compared ${others.join(', ')}` : '';
+            const acc = best.maxAbs !== null ? `, maxAbs=${best.maxAbs.toFixed(6)}` : '';
             const fallbackNote = failures.length ? ` after fallback from ${failures.join('; ')}` : '';
-            logger?.info?.(`[cutout-ipc] initialized ${activeProvider} (${formatEp(best.ep)}, probe=${best.ms.toFixed(1)}ms${cmp})${fallbackNote}`);
+            logger?.info?.(`[cutout-ipc] initialized ${activeProvider} (${formatEp(best.ep)}, probe=${best.ms.toFixed(1)}ms${acc}${cmp})${fallbackNote}`);
             return inferenceSession;
           }
         }
 
         try {
-          inferenceSession = await createSessionForEp(modelPath, 'cpu');
+          inferenceSession = cpuSession || (await createSessionForEp(modelPath, 'cpu'));
+          cpuSession = null;
           activeProvider = 'ort-node-cpu';
           const fallbackNote = failures.length ? ` after fallback from ${failures.join('; ')}` : '';
           logger?.info?.(`[cutout-ipc] initialized ${activeProvider} (cpu)${fallbackNote}`);
@@ -383,4 +482,13 @@ function registerCutoutIpc({
   };
 }
 
-module.exports = { registerCutoutIpc, rgbaToNchw, resolveModelPath, MAX_URGENT_QUEUE, MAX_BG_QUEUE };
+module.exports = {
+  registerCutoutIpc,
+  rgbaToNchw,
+  resolveModelPath,
+  buildProbeInput,
+  compareMatteOutputs,
+  DML_CORRECTNESS_MAX_ABS,
+  MAX_URGENT_QUEUE,
+  MAX_BG_QUEUE,
+};

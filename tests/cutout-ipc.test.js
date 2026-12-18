@@ -266,9 +266,11 @@ describe('electron/cutout-ipc.cjs', () => {
       for (const id of [0, 1]) {
         const opts = createOptsByDevice.get(id);
         expect(opts.executionMode).toBe('sequential');
+        expect(opts.graphOptimizationLevel).toBe('basic');
         expect(opts.enableMemPattern).toBe(false);
         expect(opts.enableCpuMemArena).toBe(false);
       }
+      expect(createOptsByDevice.get('cpu').graphOptimizationLevel).toBe('all');
       expect(res.provider).toBe('ort-node-dml-0');
       expect(ctrl.getStateStats().activeProvider).toBe('ort-node-dml-0');
       expect(sessionsByDevice.get(1).release).toHaveBeenCalledTimes(1);
@@ -349,5 +351,74 @@ describe('electron/cutout-ipc.cjs', () => {
     expect(seenInputBuffers.size).toBe(1);
     expect(r1.bytes).toBe(r2.bytes);
     expect(r2.bytes).toBe(r3.bytes);
+  });
+
+  it('rejects a corrupt DML adapter via CPU correctness guard and picks the accurate DML device or CPU', async () => {
+    const ipc = createFakeIpc();
+    const app = createFakeApp();
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const sessions = new Map();
+
+    const ort = makeFakeOrt({
+      createImpl: async (_modelPath, opts) => {
+        const ep = opts.executionProviders[0];
+        const id = typeof ep === 'object' ? ep.deviceId : 'cpu';
+        const sess = {
+          inputNames: ['src'],
+          outputNames: ['pha'],
+          run: vi.fn(async () => {
+            // deviceId=1 simulates corrupt Intel UHD output (maxAbs=0.95 vs CPU 0.85? wait: 0.9 vs 0.1 = 0.8)
+            const val = id === 1 ? 0.05 : 0.85;
+            return { pha: { data: new Float32Array(16).fill(val), dispose: vi.fn() } };
+          }),
+          release: vi.fn(async () => {}),
+        };
+        sessions.set(id, sess);
+        return sess;
+      },
+    });
+
+    const ctrl = registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger });
+    const res = await ipc.invoke('sibcut:cutout-ready', {});
+
+    expect(res.provider).toBe('ort-node-dml-0');
+    expect(ctrl.getStateStats().activeProvider).toBe('ort-node-dml-0');
+    expect(sessions.get(1).release).toHaveBeenCalledTimes(1);
+    expect(sessions.get(0).release).not.toHaveBeenCalled();
+    expect(sessions.get('cpu').release).toHaveBeenCalledTimes(1);
+    expect(logger.warn.mock.calls.some((c) => c[0].includes('rejecting dml(deviceId=1)') && c[0].includes('correctness guard'))).toBe(true);
+    expect(logger.info.mock.calls[0][0]).toContain('maxAbs=0.000000');
+  });
+
+  it('falls back to CPU and reuses the probe CPU session when every DML device fails correctness', async () => {
+    const ipc = createFakeIpc();
+    const app = createFakeApp();
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    let cpuCreateCount = 0;
+
+    const ort = makeFakeOrt({
+      createImpl: async (_modelPath, opts) => {
+        const ep = opts.executionProviders[0];
+        const id = typeof ep === 'object' ? ep.deviceId : 'cpu';
+        if (id === 'cpu') cpuCreateCount++;
+        return {
+          inputNames: ['src'],
+          outputNames: ['pha'],
+          run: vi.fn(async () => ({
+            pha: { data: new Float32Array(16).fill(id === 'cpu' ? 0.9 : 0.1), dispose: vi.fn() },
+          })),
+          release: vi.fn(async () => {}),
+        };
+      },
+    });
+
+    const ctrl = registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger });
+    const res = await ipc.invoke('sibcut:cutout-ready', {});
+
+    expect(res.provider).toBe('ort-node-cpu');
+    expect(ctrl.getStateStats().activeProvider).toBe('ort-node-cpu');
+    expect(cpuCreateCount).toBe(1);
+    expect(logger.info.mock.calls[0][0]).toContain('ort-node-cpu');
+    expect(logger.info.mock.calls[0][0]).toContain('correctness guard');
   });
 });

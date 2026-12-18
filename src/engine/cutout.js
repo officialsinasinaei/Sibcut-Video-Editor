@@ -16,7 +16,7 @@
 import { FRAME_SLACK } from '../lib/time.js';
 import { computeMatteDims, createMatteSession, segmentFrame, ready, segmenterState, onSegmenterChange, hostMemoryInfo } from '../media/segmenter.js';
 import { resolveHostMemoryMB, PlayheadIndex } from './playhead-cache.js';
-import { matteWindow, stabilizeBytes, strokeOverride, quantizeMatte, CUTOUT_DEFAULT } from '../model/cutout.js';
+import { matteWindow, stabilizeBytes, strokeOverride, quantizeMatte, computeLetterboxRect, applyEdgeFadeBlack, unpadMatteBytes, cleanupLargestCC, CUTOUT_DEFAULT } from '../model/cutout.js';
 import { retouchAmounts } from '../model/retouch.js';
 import { clipUsesBodyEffect } from '../model/body-effects.js';
 import { allClipsDeep } from '../model/compound.js';
@@ -395,10 +395,32 @@ export class MatteCache {
     const srcW = info?.width || src?.videoWidth || src?.naturalWidth || src?.width || 640;
     const srcH = info?.height || src?.videoHeight || src?.naturalHeight || src?.height || 360;
     const { width, height, downsampleRatio } = computeMatteDims(srcW, srcH);
+    const rect = computeLetterboxRect(srcW, srcH, width);
+    const isFull = rect.x === 0 && rect.y === 0 && rect.w === width && rect.h === height;
     const ctx = this._input(width, height);
-    if (!drawUpright(ctx, src, width, height)) return null;
+    if (isFull) {
+      if (!drawUpright(ctx, src, width, height)) return null;
+    } else {
+      ctx.save();
+      ctx.clearRect(0, 0, width, height);
+      const flipped = typeof ImageBitmap !== 'undefined' && src instanceof ImageBitmap;
+      if (flipped) {
+        ctx.translate(0, height);
+        ctx.scale(1, -1);
+      }
+      try {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(src, rect.x, flipped ? height - rect.y - rect.h : rect.y, rect.w, rect.h);
+      } catch {
+        ctx.restore();
+        return null;
+      }
+      ctx.restore();
+    }
     const rgba = ctx.getImageData(0, 0, width, height).data;
-    return { rgba, width, height, downsampleRatio };
+    if (!isFull) applyEdgeFadeBlack(rgba, width, height, rect);
+    return { rgba, width, height, downsampleRatio, rect };
   }
 
   _resolveRequest(layer, info) {
@@ -668,7 +690,7 @@ export class MatteCache {
       }
       return null;
     }
-    const { rgba, width, height, downsampleRatio } = cap;
+    const { rgba, width, height, downsampleRatio, rect } = cap;
     const { assetId = 'default', frameKey, frameIdx, sec, priority = 'normal', seq = 0 } = job;
     const thumb = sampleThumb(rgba, width, height);
     const cutDetected = isShotCut(e.lastThumb, thumb);
@@ -683,13 +705,19 @@ export class MatteCache {
     if (!m || e.session.disposed) return null;
     e.lastThumb = thumb;
 
-    const len = m.width * m.height;
-    const modelAlpha = new Uint8Array(len);
+    const rawLen = m.width * m.height;
+    let rawBytes = null;
     if (m.bytes) {
-      modelAlpha.set(m.bytes);
+      rawBytes = m.bytes;
     } else if (m.data) {
-      quantizeMatte(m.data, modelAlpha, null, m.width, m.height);
+      rawBytes = new Uint8Array(rawLen);
+      quantizeMatte(m.data, rawBytes, null, m.width, m.height);
     }
+    if (!rawBytes) return null;
+
+    // Slice exact aspect-preserving content rect (no resampling blur) and remove detached islands.
+    const unpadded = unpadMatteBytes(rawBytes, m.width, m.height, rect, { bottomUp: true });
+    const modelAlpha = cleanupLargestCC(unpadded.bytes, unpadded.width, unpadded.height, { thresh: 0.35, dilateRadius: 3 });
 
     e.lastSec = sec;
     e.lastW = m.width;
@@ -703,8 +731,8 @@ export class MatteCache {
       frameIdx,
       frameKey,
       sec,
-      w: m.width,
-      h: m.height,
+      w: unpadded.width,
+      h: unpadded.height,
       modelAlpha,
       thumb,
       version: ++nextPacketVersion,

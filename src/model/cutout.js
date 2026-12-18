@@ -11,7 +11,7 @@
  *    brush diameter as a fraction of the frame height. Keep strokes add to
  *    the person, the others remove; later strokes win where they overlap.
  */
-export const CUTOUT_DEFAULT = Object.freeze({ feather: 12, shrink: 10, smooth: 70 });
+export const CUTOUT_DEFAULT = Object.freeze({ feather: 12, shrink: 0, smooth: 30 });
 
 const num = (v, lo, hi, d) => (Number.isFinite(+v) ? Math.min(hi, Math.max(lo, +v)) : d);
 
@@ -299,4 +299,250 @@ export function quantizeMatte(floatData, outBytes, strokesOv = null, w = 0, h = 
     outBytes[i] = quantizeValue(floatData[i], strokesOv, i);
   }
   return outBytes;
+}
+
+/**
+ * Compute the aspect-preserving letterbox destination rect inside a square
+ * `dstSize x dstSize` model input canvas.
+ */
+export function computeLetterboxRect(srcW, srcH, dstSize = 512) {
+  const sw = Math.max(1, Number.isFinite(+srcW) && +srcW > 0 ? +srcW : dstSize);
+  const sh = Math.max(1, Number.isFinite(+srcH) && +srcH > 0 ? +srcH : dstSize);
+  const scale = Math.min(dstSize / sw, dstSize / sh);
+  const w = Math.max(1, Math.min(dstSize, Math.round(sw * scale)));
+  const h = Math.max(1, Math.min(dstSize, Math.round(sh * scale)));
+  const x = Math.floor((dstSize - w) / 2);
+  const y = Math.floor((dstSize - h) / 2);
+  return { x, y, w, h, dstSize, srcW: sw, srcH: sh };
+}
+
+/**
+ * Fill letterbox margins of an RGBA buffer (in-place) by replicating the nearest
+ * content edge pixel multiplied by power ramp `(d / pad)^1.2` fading to black.
+ */
+export function applyEdgeFadeBlack(rgba, dstW, dstH, rect) {
+  if (!rgba || !rect) return rgba;
+  const rx = rect.x;
+  const ry = rect.y;
+  const rw = rect.w;
+  const rh = rect.h;
+  const xEnd = rx + rw;
+  const yEnd = ry + rh;
+  if (rx <= 0 && ry <= 0 && xEnd >= dstW && yEnd >= dstH) return rgba;
+
+  const padL = rx;
+  const padR = dstW - xEnd;
+  const padT = ry;
+  const padB = dstH - yEnd;
+
+  // Precompute fade LUTs for horizontal and vertical margins.
+  const lutL = padL > 0 ? new Float32Array(padL) : null;
+  if (lutL) {
+    for (let px = 0; px < padL; px++) lutL[px] = padL > 1 ? Math.pow(px / padL, 1.2) : 0;
+  }
+  const lutR = padR > 0 ? new Float32Array(padR) : null;
+  if (lutR) {
+    for (let i = 0; i < padR; i++) {
+      const dist = padR - 1 - i;
+      lutR[i] = padR > 1 ? Math.pow(dist / padR, 1.2) : 0;
+    }
+  }
+  const lutT = padT > 0 ? new Float32Array(padT) : null;
+  if (lutT) {
+    for (let py = 0; py < padT; py++) lutT[py] = padT > 1 ? Math.pow(py / padT, 1.2) : 0;
+  }
+  const lutB = padB > 0 ? new Float32Array(padB) : null;
+  if (lutB) {
+    for (let i = 0; i < padB; i++) {
+      const dist = padB - 1 - i;
+      lutB[i] = padB > 1 ? Math.pow(dist / padB, 1.2) : 0;
+    }
+  }
+
+  // Horizontal pads inside content rows.
+  if (lutL || lutR) {
+    for (let y = ry; y < yEnd; y++) {
+      const rowOff = y * dstW * 4;
+      if (lutL) {
+        const edgeOff = rowOff + rx * 4;
+        const er = rgba[edgeOff];
+        const eg = rgba[edgeOff + 1];
+        const eb = rgba[edgeOff + 2];
+        for (let px = 0; px < padL; px++) {
+          const g = lutL[px];
+          const p = rowOff + px * 4;
+          rgba[p] = Math.round(er * g);
+          rgba[p + 1] = Math.round(eg * g);
+          rgba[p + 2] = Math.round(eb * g);
+          rgba[p + 3] = 255;
+        }
+      }
+      if (lutR) {
+        const edgeOff = rowOff + (xEnd - 1) * 4;
+        const er = rgba[edgeOff];
+        const eg = rgba[edgeOff + 1];
+        const eb = rgba[edgeOff + 2];
+        for (let i = 0; i < padR; i++) {
+          const g = lutR[i];
+          const p = rowOff + (xEnd + i) * 4;
+          rgba[p] = Math.round(er * g);
+          rgba[p + 1] = Math.round(eg * g);
+          rgba[p + 2] = Math.round(eb * g);
+          rgba[p + 3] = 255;
+        }
+      }
+    }
+  }
+
+  // Vertical pads across full width (smoothly fills corners using horizontally faded rows).
+  if (lutT) {
+    const srcRowOff = ry * dstW * 4;
+    for (let py = 0; py < padT; py++) {
+      const g = lutT[py];
+      const dstRowOff = py * dstW * 4;
+      for (let x = 0; x < dstW; x++) {
+        const s = srcRowOff + x * 4;
+        const d = dstRowOff + x * 4;
+        rgba[d] = Math.round(rgba[s] * g);
+        rgba[d + 1] = Math.round(rgba[s + 1] * g);
+        rgba[d + 2] = Math.round(rgba[s + 2] * g);
+        rgba[d + 3] = 255;
+      }
+    }
+  }
+  if (lutB) {
+    const srcRowOff = (yEnd - 1) * dstW * 4;
+    for (let i = 0; i < padB; i++) {
+      const g = lutB[i];
+      const dstRowOff = (yEnd + i) * dstW * 4;
+      for (let x = 0; x < dstW; x++) {
+        const s = srcRowOff + x * 4;
+        const d = dstRowOff + x * 4;
+        rgba[d] = Math.round(rgba[s] * g);
+        rgba[d + 1] = Math.round(rgba[s + 1] * g);
+        rgba[d + 2] = Math.round(rgba[s + 2] * g);
+        rgba[d + 3] = 255;
+      }
+    }
+  }
+
+  return rgba;
+}
+
+/**
+ * Slice the aspect-preserving content rect `{ x, y, w, h }` out of a letterboxed
+ * 8-bit alpha matte without resampling artifacts. When `bottomUp` is true (WebGL
+ * upload row order), `y` is interpreted from the top of the upright source frame.
+ */
+export function unpadMatteBytes(srcBytes, srcW, srcH, rect, { bottomUp = true } = {}) {
+  if (!rect || (rect.x === 0 && rect.y === 0 && rect.w === srcW && rect.h === srcH)) {
+    return { bytes: new Uint8Array(srcBytes.subarray(0, srcW * srcH)), width: srcW, height: srcH };
+  }
+  const rx = Math.max(0, Math.min(srcW - 1, rect.x));
+  const ry = Math.max(0, Math.min(srcH - 1, rect.y));
+  const rw = Math.max(1, Math.min(srcW - rx, rect.w));
+  const rh = Math.max(1, Math.min(srcH - ry, rect.h));
+  const out = new Uint8Array(rw * rh);
+  for (let y = 0; y < rh; y++) {
+    const srcY = bottomUp ? (srcH - 1 - (ry + y)) : (ry + y);
+    const dstY = bottomUp ? (rh - 1 - y) : y;
+    const srcOff = srcY * srcW + rx;
+    out.set(srcBytes.subarray(srcOff, srcOff + rw), dstY * rw);
+  }
+  return { bytes: out, width: rw, height: rh };
+}
+
+/**
+ * Keep only the largest 8-connected foreground component above `thresh` (0..1),
+ * dilated by a `(2*dilateRadius + 1)^2` square (default 7x7, radius 3) so soft
+ * hair/edge pixels stay intact while detached islands (e.g. floating objects)
+ * are cleanly zeroed.
+ */
+export function cleanupLargestCC(bytes, w, h, { thresh = 0.35, dilateRadius = 3 } = {}) {
+  const n = w * h;
+  if (!bytes || n <= 0 || bytes.length < n) return bytes;
+  const thByte = Math.round(Math.max(0, Math.min(1, thresh)) * 255);
+
+  const visited = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  let bestPixels = null;
+  let bestCount = 0;
+
+  for (let start = 0; start < n; start++) {
+    if (visited[start] || bytes[start] < thByte) continue;
+    let qHead = 0;
+    let qTail = 0;
+    queue[qTail++] = start;
+    visited[start] = 1;
+    while (qHead < qTail) {
+      const idx = queue[qHead++];
+      const y = (idx / w) | 0;
+      const x = idx - y * w;
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y + 1 < h ? y + 1 : h - 1;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < w ? x + 1 : w - 1;
+      for (let ny = y0; ny <= y1; ny++) {
+        const row = ny * w;
+        for (let nx = x0; nx <= x1; nx++) {
+          const ni = row + nx;
+          if (!visited[ni] && bytes[ni] >= thByte) {
+            visited[ni] = 1;
+            queue[qTail++] = ni;
+          }
+        }
+      }
+    }
+    if (qTail > bestCount) {
+      bestCount = qTail;
+      bestPixels = queue.slice(0, qTail);
+    }
+  }
+
+  // If no pixel meets the threshold, preserve soft low-confidence mattes unchanged.
+  if (!bestPixels || bestCount === 0) return bytes;
+  if (bestCount === n) return bytes;
+
+  // Build binary keep mask for the largest component.
+  const keep = new Uint8Array(n);
+  for (let i = 0; i < bestCount; i++) keep[bestPixels[i]] = 1;
+
+  const r = Math.max(0, dilateRadius | 0);
+  let mask = keep;
+  if (r > 0) {
+    // O(w*h) separable box dilation (horizontal then vertical sliding sum).
+    const horiz = new Uint8Array(n);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let sum = 0;
+      const initEnd = Math.min(w - 1, r);
+      for (let x = 0; x <= initEnd; x++) sum += keep[row + x];
+      for (let x = 0; x < w; x++) {
+        if (sum > 0) horiz[row + x] = 1;
+        const addX = x + r + 1;
+        if (addX < w) sum += keep[row + addX];
+        const subX = x - r;
+        if (subX >= 0) sum -= keep[row + subX];
+      }
+    }
+    const vert = new Uint8Array(n);
+    for (let x = 0; x < w; x++) {
+      let sum = 0;
+      const initEnd = Math.min(h - 1, r);
+      for (let y = 0; y <= initEnd; y++) sum += horiz[y * w + x];
+      for (let y = 0; y < h; y++) {
+        if (sum > 0) vert[y * w + x] = 1;
+        const addY = y + r + 1;
+        if (addY < h) sum += horiz[addY * w + x];
+        const subY = y - r;
+        if (subY >= 0) sum -= horiz[subY * w + x];
+      }
+    }
+    mask = vert;
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (!mask[i]) bytes[i] = 0;
+  }
+  return bytes;
 }

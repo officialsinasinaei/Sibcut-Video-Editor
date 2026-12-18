@@ -29,7 +29,20 @@ vi.mock('../src/media/segmenter.js', () => {
   };
 });
 
-import { CUTOUT_DEFAULT, normalizeCutout, normalizeStrokes, strokeOverride, applyOverride, matteWindow, stabilizeBytes, quantizeMatte } from '../src/model/cutout.js';
+import {
+  CUTOUT_DEFAULT,
+  normalizeCutout,
+  normalizeStrokes,
+  strokeOverride,
+  applyOverride,
+  matteWindow,
+  stabilizeBytes,
+  quantizeMatte,
+  computeLetterboxRect,
+  applyEdgeFadeBlack,
+  unpadMatteBytes,
+  cleanupLargestCC,
+} from '../src/model/cutout.js';
 import { normalizeClip, makeClip, createProject } from '../src/model/project.js';
 import { captureAttributes, applyAttributes, attributeGroupsFor } from '../src/ui/organize-actions.js';
 import { usesCutout } from '../src/engine/cutout.js';
@@ -43,8 +56,76 @@ import { US } from '../src/lib/time.js';
 
 describe('cutout model', () => {
   it('normalizes settings and clamps them', () => {
+    expect(CUTOUT_DEFAULT).toEqual({ feather: 12, shrink: 0, smooth: 30 });
     expect(normalizeCutout({})).toEqual(CUTOUT_DEFAULT);
     expect(normalizeCutout({ feather: 400, shrink: -90, smooth: 'x' })).toEqual({ feather: 100, shrink: -50, smooth: CUTOUT_DEFAULT.smooth });
+  });
+
+  it('computes letterbox rects, applies edge-fade-to-black padding, and unpads losslessly', () => {
+    const port = computeLetterboxRect(484, 868, 512);
+    expect(port).toMatchObject({ w: 285, h: 512, x: 113, y: 0 });
+    const land = computeLetterboxRect(1920, 1080, 512);
+    expect(land).toMatchObject({ w: 512, h: 288, x: 0, y: 112 });
+    const sq = computeLetterboxRect(1080, 1080, 512);
+    expect(sq).toMatchObject({ w: 512, h: 512, x: 0, y: 0 });
+
+    // Edge-fade-to-black on a 10x4 canvas with content rect x=3, w=4, y=0, h=4.
+    const rgba = new Uint8ClampedArray(10 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+      for (let x = 3; x < 7; x++) {
+        const p = (y * 10 + x) * 4;
+        rgba[p] = 200;
+        rgba[p + 1] = 100;
+        rgba[p + 2] = 50;
+        rgba[p + 3] = 255;
+      }
+    }
+    applyEdgeFadeBlack(rgba, 10, 4, { x: 3, y: 0, w: 4, h: 4 });
+    // Outer left/right borders fade to pure black.
+    expect(rgba[0]).toBe(0);
+    expect(rgba[9 * 4]).toBe(0);
+    // Pixels directly adjacent to content keep faded edge color (> 0, < edge).
+    expect(rgba[2 * 4]).toBeGreaterThan(100);
+    expect(rgba[2 * 4]).toBeLessThan(200);
+    expect(rgba[7 * 4]).toBeGreaterThan(100);
+    expect(rgba[7 * 4]).toBeLessThan(200);
+    // Content pixels stay untouched.
+    expect(rgba[3 * 4]).toBe(200);
+
+    // Unpad bottom-up matte bytes accurately.
+    const mat = new Uint8Array(4 * 4);
+    // Put value 250 at top-down row 1, col 2 -> bottom-up row 2, col 2.
+    mat[2 * 4 + 2] = 250;
+    const up = unpadMatteBytes(mat, 4, 4, { x: 1, y: 1, w: 2, h: 2 }, { bottomUp: true });
+    expect(up.width).toBe(2);
+    expect(up.height).toBe(2);
+    // Top-down row 0, col 1 of cropped rect -> bottom-up row 1, col 1.
+    expect(up.bytes[1 * 2 + 1]).toBe(250);
+  });
+
+  it('keeps largest 8-connected component with 7x7 dilated soft edge and removes detached islands', () => {
+    const w = 32;
+    const h = 32;
+    const bytes = new Uint8Array(w * h);
+    // Main person body: 10x10 opaque block (100 px) at (4..13, 4..13)
+    for (let y = 4; y <= 13; y++) {
+      for (let x = 4; x <= 13; x++) bytes[y * w + x] = 250;
+    }
+    // Soft wispy hair pixel (0.25 = 64) 2px outside body -> inside 7x7 dilation (radius=3), must survive!
+    bytes[2 * w + 8] = 64;
+    // Detached floating vase island (3x3 opaque block) far away at (25..27, 25..27) -> must be zeroed!
+    for (let y = 25; y <= 27; y++) {
+      for (let x = 25; x <= 27; x++) bytes[y * w + x] = 240;
+    }
+    // Faint detached smudge (0.20 = 51) at (28, 2) -> must be zeroed!
+    bytes[2 * w + 28] = 51;
+
+    cleanupLargestCC(bytes, w, h, { thresh: 0.35, dilateRadius: 3 });
+
+    expect(bytes[8 * w + 8]).toBe(250); // body kept
+    expect(bytes[2 * w + 8]).toBe(64);  // soft hair edge inside dilation kept
+    expect(bytes[26 * w + 26]).toBe(0); // detached vase killed
+    expect(bytes[2 * w + 28]).toBe(0);  // detached smudge killed
   });
 
   it('keeps the field on video and image clips through a save', () => {
