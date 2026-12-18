@@ -1,14 +1,12 @@
 /**
  * Editor title bar: app menu, autosave status, project name, and the
- * account and Export buttons (or puter.js's <puter-user-menu> after Export,
- * see user-menu.js).
+ * Export button.
  */
 import { h } from '../lib/dom.js';
 import { icon, appIcon } from '../lib/icons.js';
 import { menuButton } from './menu.js';
 import { getTheme, setTheme, prefs } from './prefs.js';
 import { promptDialog, toast } from './dialog.js';
-import { userMenu } from './user-menu.js';
 import { isDesktop } from '../desktop/bridge.js';
 
 export function themeMenuItems() {
@@ -29,36 +27,10 @@ export const LAYOUTS = [
   { id: 'vertical', label: 'Vertical video', icon: 'rect', leftW: 420, rightW: 400, upperH: 0.68 },
 ];
 
-/** Avatar button with the user's Puter profile picture when available. */
-export function accountButton(account = {}) {
-  const { extraItems = [] } = account;
-  const btn = h('button.avatar-btn', { type: 'button' });
-  const render = () => {
-    const { user, picture } = account;
-    const img = picture ? h('img.avatar-img', { src: picture, alt: '' }) : null;
-    const initial = user?.username ? user.username[0].toUpperCase() : null;
-    btn.setAttribute('aria-label', user ? `Account: ${user.username}` : 'Account');
-    btn.setAttribute('data-tip', user ? user.username : 'Account');
-    btn.replaceChildren(img || (initial ? h('span.avatar-initial', initial) : icon('user', 16)));
-  };
-  render();
-  const off = account.onChange?.(render);
-  btn._dispose = () => off?.();
-
-  menuButton(btn, () => {
-    const { user, env, onSignOut, onSignIn } = account;
-    const desktop = env === 'desktop';
-    return [
-      user ? { heading: user.username } : { heading: desktop ? 'Not signed in (Local mode)' : 'Not signed in' },
-      ...extraItems,
-      { label: 'Theme', icon: 'sun', submenu: themeMenuItems },
-      // Inside the Puter desktop the session belongs to Puter, so there is no sign out here.
-      user && env !== 'app' && onSignOut ? 'separator' : null,
-      user && env !== 'app' && onSignOut ? { label: desktop ? 'Sign out of Puter' : 'Sign out', icon: 'logout', onSelect: onSignOut } : null,
-      !user && onSignIn ? 'separator' : null,
-      !user && onSignIn ? { label: desktop ? 'Sign in to Puter' : 'Sign in to save to Puter', icon: 'cloud', onSelect: onSignIn } : null,
-    ].filter(Boolean);
-  }, { align: 'end', label: 'Account' });
+/** Settings button (theme switcher). */
+export function accountButton() {
+  const btn = h('button.icon-btn.settings-btn', { type: 'button', 'aria-label': 'Settings', 'data-tip': 'Settings' }, icon('settings', 18));
+  menuButton(btn, () => [{ heading: 'Theme' }, ...themeMenuItems()], { align: 'end', label: 'Settings' });
   return btn;
 }
 
@@ -103,15 +75,9 @@ export function createTopbar(ctx) {
     ctx.openProjectFile ? cmd('openProjectFile', { icon: 'folderOpen', label: 'Open .sibcut...' }) : null,
     'separator',
     cmd('import', { icon: 'import', label: 'Import media...' }),
-    cmd('scriptToVideo', { icon: 'script', label: 'Script to video...' }),
-    cmd('findHighlights', { icon: 'highlights', label: 'Find highlights...' }),
-    cmd('assistant', { icon: 'effects' }),
     cmd('export', { icon: 'export', label: 'Export...' }),
-    cmd('shareReview', { icon: 'shareReview', label: 'Share for review...' }),
-    cmd('reviewComments', { icon: 'comment', label: 'Review comments' }),
     cmd('save', { icon: 'cloudCheck' }),
     ctx.saveProjectAs ? cmd('saveAs', { icon: 'saveLocal', label: 'Save .sibcut as...' }) : null,
-    ctx.backupToCloud ? { label: 'Back up to Puter cloud...', icon: 'cloud', onSelect: () => ctx.backupToCloud() } : null,
     'separator',
     cmd('undo', { icon: 'undo' }),
     cmd('redo', { icon: 'redo' }),
@@ -133,18 +99,14 @@ export function createTopbar(ctx) {
       'separator',
       cmd('import', { icon: 'import', label: 'Import media...' }),
       ctx.openRecord ? { label: 'Record...', icon: 'camera', onSelect: () => ctx.openRecord() } : null,
-      cmd('scriptToVideo', { icon: 'script', label: 'Script to video...' }),
       'separator',
       cmd('newTimeline', { icon: 'timelinePlus', label: 'New timeline...' }),
       { label: 'Timelines', icon: 'timelines', submenu: () => ctx.timelines?.menuItems() || [] },
       'separator',
       cmd('export', { icon: 'export', label: 'Export...' }),
-      cmd('shareReview', { icon: 'shareReview', label: 'Share for review...' }),
-      cmd('reviewComments', { icon: 'comment', label: 'Review comments', checked: Boolean(ctx.review?.open) }),
       ctx.exportStill ? { label: 'Export frame as image', icon: 'image', onSelect: () => ctx.exportStill() } : null,
       cmd('save', { icon: 'cloudCheck' }),
       ctx.saveProjectAs ? cmd('saveAs', { icon: 'saveLocal', label: 'Save .sibcut as...' }) : null,
-      ctx.backupToCloud ? { label: 'Back up to Puter cloud...', icon: 'cloud', onSelect: () => ctx.backupToCloud() } : null,
       'separator',
       { label: 'Project settings...', icon: 'settings', onSelect: () => ctx.openProjectSettings() },
     ].filter(Boolean),
@@ -171,7 +133,6 @@ export function createTopbar(ctx) {
       cmd('multicam', { icon: 'multicam', label: 'Create multi-camera clip...' }),
       cmd('flattenMulticam', { icon: 'rows' }),
       'separator',
-      cmd('assistant', { icon: 'effects', checked: Boolean(ctx.assistant?.isOpen) }),
       cmd('splitScenes', { icon: 'scissors', label: 'Split at scene changes...' }),
       cmd('removeSilences', { icon: 'waveform', label: 'Remove silences...' }),
       cmd('syncBySound', { icon: 'waveform' }),
@@ -180,8 +141,6 @@ export function createTopbar(ctx) {
       cmd('removeFlicker', { icon: 'brightness', label: 'Remove flicker...' }),
       cmd('extractAudio', { icon: 'fileAudio' }),
       cmd('autoReframe', { icon: 'focus', label: 'Auto reframe...' }),
-      cmd('findHighlights', { icon: 'highlights', label: 'Find highlights...' }),
-      cmd('dub', { icon: 'languages', label: 'Dub into another language...' }),
       cmd('trackMotion', { icon: 'crosshair', label: 'Track motion...' }),
       'separator',
       cmd('markIn', { icon: 'markIn' }),
@@ -258,25 +217,17 @@ export function createTopbar(ctx) {
 
   const exportBtn = h('button.btn.primary.export-btn', { type: 'button', 'data-tip': 'Export', 'data-tip-cmd': 'export' }, icon('export', 16), h('span', 'Export'));
   exportBtn.addEventListener('click', () => ctx.openExport());
-  const shareBtn = h('button.btn.share-btn', { type: 'button', 'data-tip': 'Share for review' }, icon('shareReview', 16), h('span', 'Share'));
-  shareBtn.addEventListener('click', () => commands.run('shareReview'));
   const shortcutsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Keyboard shortcuts', 'data-tip': 'Keyboard shortcuts' }, icon('keyboard', 18));
-  const aiBtn = h('button.icon-btn.ai-btn', { type: 'button', 'aria-label': 'AI assistant', 'aria-controls': 'ai-panel', 'data-tip': 'AI assistant', 'data-tip-cmd': 'assistant' }, icon('effects', 18));
-  aiBtn.addEventListener('click', () => commands.run('assistant'));
   shortcutsBtn.addEventListener('click', () => ctx.openShortcuts());
 
-  // Where puter.js has <puter-user-menu> it ends the bar and holds the account; the theme, which the
-  // account menu also has, is in the View menu and the app menu.
-  const sdkMenu = userMenu(ctx.account);
-  const account = sdkMenu ? null : accountButton(ctx.account);
   const el = h('header.topbar', { role: 'banner' },
     h('div.topbar-left', menuBtn, menubar, status),
     h('div.topbar-center', nameBtn),
-    h('div.topbar-right', aiBtn, layoutBtn, shortcutsBtn, account, shareBtn, exportBtn, sdkMenu),
+    h('div.topbar-right', layoutBtn, shortcutsBtn, exportBtn),
   );
 
   const fmt = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  // A full browser storage (QuotaExceededError) or Puter storage won't take the save however often it is retried.
+  // A full local disk (QuotaExceededError) won't take the save however often it is retried.
   const storageFull = (err) => err?.name === 'QuotaExceededError' || /storage_limit|quota|not enough (storage|space)|storage (is )?full|capacity/i.test(`${err?.code || ''} ${err?.message || ''}`);
   const setStatus = ({ status: s, at, error }) => {
     const full = s === 'error' && storageFull(error);
@@ -321,7 +272,6 @@ export function createTopbar(ctx) {
     el,
     dispose() {
       offUploads?.();
-      account?._dispose?.();
       statusObserver.disconnect();
     },
   };

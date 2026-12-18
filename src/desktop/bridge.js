@@ -42,10 +42,6 @@ export function getDesktopLaunch() {
   return getDesktopBridge()?.launch ?? null;
 }
 
-export function getDesktopPuterAuth() {
-  return getDesktopBridge()?.puterAuth ?? null;
-}
-
 export function getDesktopUpdater() {
   return getDesktopBridge()?.updater ?? null;
 }

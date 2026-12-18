@@ -126,6 +126,7 @@ describe('electron/media-ipc handlers', () => {
     });
 
     const missingPath = path.join(tmpDir, 'moved.wav');
+    handlers.allowPath(missingPath);
     const stats = await handlers.statPaths(null, [samplePath, missingPath, 'relative.wav']);
     expect(stats[0].exists).toBe(true);
     expect(stats[1].exists).toBe(false);
@@ -140,6 +141,7 @@ describe('electron/media-ipc handlers', () => {
 
     expect(await handlers.readFile(null, missingPath)).toBeNull();
     await expect(handlers.readFile(null, 'relative.wav')).rejects.toThrow(/absolute path/i);
+    await handlers.closeAllHandles();
   });
 
   it('handles canceled pickFiles dialog', async () => {

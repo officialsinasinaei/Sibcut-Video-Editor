@@ -11,9 +11,8 @@ import { emptyState } from './common.js';
 import { selectField, segmented } from '../controls.js';
 import { toast, confirmDialog } from '../dialog.js';
 import { showMenu } from '../menu.js';
-import { LANGUAGES, STT_RATE, mixdown, transcribeMix, clipsForScope, errorMessage, groupWords } from '../../media/transcribe.js';
+import { LANGUAGES, STT_RATE, mixdown, clipsForScope, errorMessage, groupWords } from '../../media/transcribe.js';
 import { findFillers, findPauses, rangesForWords, removalOrder, wordAt, transcriptText, anchorWords, transcriptWords } from '../../media/transcript.js';
-import { aiAvailable } from '../../media/tts.js';
 import * as T from '../../model/timeline.js';
 
 const PAUSES = [
@@ -110,9 +109,8 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
       if (!isCurrent()) return;
       status.textContent = 'Transcribing...';
       const fake = import.meta.env.DEV ? globalThis.__vsFakeTranscript : null;
-      const w = fake ? await fake(mix, STT_RATE) : await transcribeMix(mix, STT_RATE, { language, signal, onProgress: (f) => {
-        if (isCurrent()) status.textContent = `Transcribing... ${Math.round(f * 100)}%`;
-      } });
+      if (!fake) throw new Error('Automatic speech transcription is not available in this build.');
+      const w = await fake(mix, STT_RATE);
       if (!isCurrent()) return;
       if (!w.length) {
         toast('No speech was found.', { kind: 'info' });
@@ -138,7 +136,6 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
     }
   }
 
-  const signIn = ctx.account?.onSignIn ? h('button.btn.primary', { type: 'button', onclick: () => ctx.account.onSignIn() }, icon('cloud', 16), 'Sign in to Puter') : null;
   const emptyEl = h('div.cap-form',
     h('p.asset-hint', 'Get the speech as text, then edit the video by editing the words: delete words to cut them, and remove filler words and long pauses in one click.'),
     lang.el,
@@ -146,7 +143,7 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
     goBtn,
     h('div.cap-progress-foot', status, cancelBtn),
   );
-  const needAi = () => emptyState('user', 'Sign in to transcribe', 'Transcripts use Puter AI speech to text, so they need a Puter account.', signIn);
+  const needAi = () => emptyState('subtitles', 'Local transcription unavailable', 'Import captions from an SRT/VTT file or use the Captions tab to generate and edit subtitles.');
 
   // ---- Transcript view --------------------------------------------------------
   const search = h('input.input.small', { type: 'search', placeholder: 'Find words', 'aria-label': 'Find words in the transcript' });
@@ -383,7 +380,7 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
     const w = words();
     if (!w.length) {
       shown = null;
-      el.replaceChildren(aiAvailable(ctx) || (import.meta.env.DEV && globalThis.__vsFakeTranscript) ? emptyEl : needAi());
+      el.replaceChildren((import.meta.env.DEV && globalThis.__vsFakeTranscript) ? emptyEl : needAi());
       return;
     }
     if (el.firstChild !== viewEl) el.replaceChildren(viewEl);

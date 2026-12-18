@@ -9,10 +9,12 @@ import { getDesktopBridge } from '../desktop/bridge.js';
  *   remove(path)                         (missing is not an error)
  *   list(dir) -> [{ name, isDir, modified, size }]
  *
- * Projects and media are always files: in the user's Puter cloud when signed
- * in, otherwise in this browser's private file system (OPFS). puter.kv is
- * never used for content.
+ * Projects and media are always stored locally as files: on the Windows
+ * filesystem via Electron IPC on desktop, or in OPFS when running in a
+ * browser/dev environment (memoryBackend in tests).
  */
+
+const STREAM_CHUNK_BYTES = 1 << 20; // 1 MB
 
 function isMissing(err) {
   const code = String(err?.code || err?.error?.code || '');
@@ -20,54 +22,7 @@ function isMissing(err) {
   return code === 'subject_does_not_exist' || code === 'not_found' || code === 'dest_does_not_exist' || err?.status === 404 || err?.name === 'NotFoundError' || /does not exist|not found|no such/i.test(msg);
 }
 
-export function puterBackend(puter, root = 'video-studio') {
-  const p = (path) => `${root}/${path}`;
-  return {
-    kind: 'puter',
-    async readJSON(path) {
-      try {
-        const blob = await puter.fs.read(p(path));
-        const text = await blob.text();
-        return text ? JSON.parse(text) : null;
-      } catch (err) {
-        if (isMissing(err)) return null;
-        throw err;
-      }
-    },
-    async writeJSON(path, value) {
-      await puter.fs.write(p(path), JSON.stringify(value), { overwrite: true, createMissingParents: true });
-    },
-    async readBlob(path) {
-      try {
-        return await puter.fs.read(p(path));
-      } catch (err) {
-        if (isMissing(err)) return null;
-        throw err;
-      }
-    },
-    async writeBlob(path, blob) {
-      await puter.fs.write(p(path), blob, { overwrite: true, createMissingParents: true });
-    },
-    async remove(path) {
-      try {
-        await puter.fs.delete(p(path), { recursive: true });
-      } catch (err) {
-        if (!isMissing(err)) throw err;
-      }
-    },
-    async list(dir) {
-      try {
-        const items = await puter.fs.readdir(p(dir));
-        return items.map((it) => ({ name: it.name, isDir: Boolean(it.is_dir), modified: it.modified, size: it.size }));
-      } catch (err) {
-        if (isMissing(err)) return [];
-        throw err;
-      }
-    },
-  };
-}
-
-/** Origin private file system backend (signed-out use and the local media cache). */
+/** Origin private file system backend (browser/dev fallback and optional local media cache). */
 export function opfsBackend(root = 'video-studio') {
   const rootDir = async () => {
     const top = await navigator.storage.getDirectory();
@@ -235,6 +190,57 @@ export function desktopBackend(bridge = getDesktopBridge(), scope = 'library') {
       return new Blob([bytes]);
     },
     async writeBlob(path, blob, opts) {
+      const canStream = typeof storage.openStream === 'function'
+        && typeof storage.writeStream === 'function'
+        && typeof storage.closeStream === 'function';
+      if (canStream && !(blob instanceof Uint8Array) && !(blob instanceof ArrayBuffer)) {
+        const src = typeof blob?.slice === 'function' ? blob : new Blob([blob]);
+        const total = Number(src.size) || 0;
+        const { streamId } = await storage.openStream(scope, path);
+        try {
+          if (total === 0) {
+            opts?.onProgress?.(1);
+          } else {
+            let offset = 0;
+            while (offset < total) {
+              const end = Math.min(total, offset + STREAM_CHUNK_BYTES);
+              const chunkBuf = await src.slice(offset, end).arrayBuffer();
+              await storage.writeStream(streamId, new Uint8Array(chunkBuf), offset);
+              offset = end;
+              opts?.onProgress?.(offset / total);
+            }
+          }
+          await storage.closeStream(streamId);
+          return;
+        } catch (err) {
+          await storage.abortStream?.(streamId)?.catch?.(() => {});
+          throw err;
+        }
+      }
+      if (canStream && (blob instanceof Uint8Array || blob instanceof ArrayBuffer)) {
+        const bytes = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
+        const total = bytes.byteLength;
+        if (total > STREAM_CHUNK_BYTES) {
+          const { streamId } = await storage.openStream(scope, path);
+          try {
+            let offset = 0;
+            while (offset < total) {
+              const end = Math.min(total, offset + STREAM_CHUNK_BYTES);
+              await storage.writeStream(streamId, bytes.subarray(offset, end), offset);
+              offset = end;
+              opts?.onProgress?.(offset / total);
+            }
+            await storage.closeStream(streamId);
+            return;
+          } catch (err) {
+            await storage.abortStream?.(streamId)?.catch?.(() => {});
+            throw err;
+          }
+        }
+        await storage.writeBytes(scope, path, bytes);
+        opts?.onProgress?.(1);
+        return;
+      }
       let bytes;
       if (blob instanceof Uint8Array) bytes = blob;
       else if (blob instanceof ArrayBuffer) bytes = new Uint8Array(blob);

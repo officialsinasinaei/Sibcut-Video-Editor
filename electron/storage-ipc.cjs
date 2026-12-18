@@ -38,6 +38,7 @@ function resolveScopedPath(baseDir, relPath) {
 function createStorageHandlers(deps = {}) {
   const dlg = deps.dialog || dialog;
   const getWindow = deps.getWindow || ((event) => windowFrom(event, BrowserWindow));
+  const onProjectRead = typeof deps.onProjectRead === 'function' ? deps.onProjectRead : null;
   const paths = () => resolveSibcutPaths(deps.paths);
   const streams = new Map();
 
@@ -55,7 +56,11 @@ function createStorageHandlers(deps = {}) {
     async readText(_event, scope, relPath) {
       const target = resolveScopedPath(scopeRoot(scope), relPath);
       try {
-        return await fs.promises.readFile(target, 'utf8');
+        const text = await fs.promises.readFile(target, 'utf8');
+        if (onProjectRead && (!scope || scope === 'library') && /^projects\/[^/]+\.json$/i.test(String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, ''))) {
+          onProjectRead(text);
+        }
+        return text;
       } catch (err) {
         if (isNotFound(err) || err?.code === 'EISDIR') return null;
         throw err;
@@ -192,6 +197,7 @@ function createStorageHandlers(deps = {}) {
       }
       const filePath = res.filePaths[0];
       const content = await fs.promises.readFile(filePath, 'utf8');
+      onProjectRead?.(content);
       return { canceled: false, filePath, content };
     },
 
@@ -226,7 +232,9 @@ function createStorageHandlers(deps = {}) {
         throw new Error('Project file path must be an absolute path.');
       }
       try {
-        return await fs.promises.readFile(filePath, 'utf8');
+        const content = await fs.promises.readFile(filePath, 'utf8');
+        onProjectRead?.(content);
+        return content;
       } catch (err) {
         if (isNotFound(err)) return null;
         throw err;

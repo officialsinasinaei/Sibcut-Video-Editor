@@ -1,8 +1,7 @@
 /**
- * Captions tab: captions generated from speech (Puter speech to text),
- * lyrics from a song, an editable list of the project's captions, and
- * .srt / .vtt import and .srt export. Captions are text clips marked
- * caption: true.
+ * Captions tab: captions generated from speech, an editable list of the
+ * project's captions, and .srt / .vtt import and .srt export. Captions are
+ * text clips marked caption: true.
  */
 import { h, announce } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
@@ -20,15 +19,12 @@ import { showMenu } from '../menu.js';
 import { prefs, setPref } from '../prefs.js';
 import {
   LANGUAGES, CAPTION_POSITIONS, STT_RATE, groupWords, buildCaptionClips, lineCharsFor, captionCues,
-  parseSubtitles, segmentsToWords, subtitleText, toSrt, mixdown, transcribeMix, clipsForScope, errorMessage, wrapCaption,
+  parseSubtitles, segmentsToWords, subtitleText, toSrt, mixdown, clipsForScope, errorMessage, wrapCaption,
   splitForTranscription,
 } from '../../media/transcribe.js';
 import { GEMINI_APP_URL, GEMINI_SRT_PROMPT, createAutoPanel } from './captions-generate.js';
 export { GEMINI_APP_URL, GEMINI_SRT_PROMPT };
-import { aiAvailable, synthesize, addSpeechToTimeline } from '../../media/tts.js';
-import { lyricsFromClip, songClips, LYRIC_STYLE } from '../../media/lyrics.js';
 import { transcriptPanel } from './transcript.js';
-import { translateLines, emojiForLines, keywordsForLines } from '../../media/transcript.js';
 import { CAPTION_STYLES, applyCaptionStyle } from '../../model/caption-styles.js';
 import { pickKeywords } from '../../model/text-marks.js';
 import { lookCanvas, hoverAnimateLook } from '../text-thumbs.js';
@@ -36,7 +32,7 @@ import { applyTextDir } from '../../engine/text-layout.js';
 import { tileGrid, tile } from './common.js';
 import '../../styles/audio.css';
 
-const DEFAULT_OPTS = { language: 'auto', scope: 'main', preset: 'yellow-caption', font: null, fontWeight: null, fontSize: null, maxWords: 5, position: 'bottom', lyricsStyle: LYRIC_STYLE, lyricsPosition: 'bottom', lyricsIsolate: true };
+const DEFAULT_OPTS = { language: 'auto', scope: 'main', preset: 'yellow-caption', font: null, fontWeight: null, fontSize: null, maxWords: 5, position: 'bottom' };
 
 const isCaption = (c) => c.type === 'text' && c.caption;
 const editingContext = (store) => JSON.stringify([store.project.id, store.project.timelineId, ...(store.nest || []).map((f) => f.id)]);
@@ -143,8 +139,8 @@ function applyCaptions(ctx, cues, { mode, preset, position, font = null, fontWei
 
 /**
  * Captions from the project's speech: mix the sound (opts.scope), turn it
- * into timed words with Puter speech to text, group them into lines and put
- * them on a new text track (mode 'replace' drops existing captions first).
+ * into timed words, group them into lines and put them on a new text track
+ * (mode 'replace' drops existing captions first).
  * onStep(index, fraction) follows the three stages. Returns how many
  * captions were added (0 when no speech was found).
  */
@@ -172,9 +168,8 @@ export async function prepareCaptions(ctx, opts, { mode = 'keep', signal, onStep
   check();
   onStep?.(1, 0);
   const fake = import.meta.env.DEV ? globalThis.__vsFakeTranscript : null;
-  const words = fake
-    ? await fake(mix, STT_RATE)
-    : await transcribeMix(mix, STT_RATE, { language: o.language, signal, testMode: Boolean(import.meta.env.DEV && globalThis.__vsSpeechTestMode), onProgress: (f) => onStep?.(1, f) });
+  if (!fake) throw new Error('Automatic speech transcription is not available in this build.');
+  const words = await fake(mix, STT_RATE);
   check();
   onStep?.(2, 0);
   const preset = TEXT_PRESETS.find((p) => p.id === o.preset);
@@ -283,194 +278,10 @@ function stepProgress(steps, label) {
   return { el, cancel, setStep };
 }
 
-/** Sign-in prompt for the AI caption tools when signed out. */
-function signInState(ctx, title, text) {
-  const btn = ctx.account?.onSignIn ? h('button.btn.primary', { type: 'button', onclick: () => ctx.account.onSignIn() }, icon('cloud', 16), 'Sign in to Puter') : null;
-  return { el: emptyState('user', title, text, btn), sync() {} };
-}
-
 function autoPanel(ctx, opts, save) {
   return createAutoPanel(ctx, opts, save, {
     editingContext, CONTEXT_CHANGED, askReplace, applyCaptions, styleControls, stepProgress, clampWords, resolvePreset,
   });
-}
-
-/** Short clip description for the song picker ("Song.mp3, 0:04 to 3:12"). */
-function songLabel(clip, asset) {
-  const t = (us) => {
-    const s = Math.round(us / US);
-    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-  };
-  return `${clip.name || asset.name}, ${t(clip.start)} to ${t(T.clipEnd(clip))}`;
-}
-
-/**
- * Lyrics from a song: pick a music clip, isolate the vocals, transcribe and
- * break the words into lines at the song's phrasing (media/lyrics.js), then
- * add them as captions in a lyric look. ctx.lyricsDeps can stand in for the
- * decoding, separation, speech to text and beat steps (tests).
- */
-function lyricsPanel(ctx, opts, save) {
-  const { store } = ctx;
-  if (!aiAvailable(ctx)) return signInState(ctx, 'Sign in to create lyrics', 'Lyrics are heard with Puter AI speech to text, so they need a Puter account. You can still import a lyrics subtitle file or type lines in the Captions list.');
-  const song = h('select.select', { id: `lyr-song-${uid('x')}` });
-  song.addEventListener('change', () => syncButton());
-  const songField = h('div.field', h('label.field-label', { for: song.id }, 'Song'), song);
-  const lang = selectField({ label: 'Sung language', options: LANGUAGES, value: opts.language, onChange: (v) => { opts.language = v; save(); } });
-  const isolate = switchField({
-    label: 'Isolate vocals first',
-    hint: 'Separates the singing from the music before listening. Works best on stereo songs.',
-    checked: opts.lyricsIsolate !== false,
-    onChange: (v) => { opts.lyricsIsolate = v; save(); },
-  });
-  const look = selectField({
-    label: 'Lyric look',
-    options: CAPTION_STYLES.map((x) => ({ value: x.id, label: x.label })),
-    value: opts.lyricsStyle,
-    onChange: (v) => { opts.lyricsStyle = v; save(); },
-  });
-  const pos = segmented({
-    label: 'Position',
-    options: Object.keys(CAPTION_POSITIONS).map((k) => ({ value: k, label: k[0].toUpperCase() + k.slice(1) })),
-    value: opts.lyricsPosition,
-    onChange: (v) => { opts.lyricsPosition = v; save(); },
-  });
-  const create = h('button.btn.primary.block', { type: 'button' }, icon('music', 16), 'Create lyrics');
-  create.addEventListener('click', () => run());
-  const empty = h('p.asset-hint.lyr-empty', 'Add a song (an audio clip, or a video with sound) to the timeline first.');
-  const { el: progress, cancel, setStep } = stepProgress(['Reading the song', 'Isolating vocals', 'Listening for words', 'Placing lines on the beat'], 'Creating lyrics');
-  const STEP = { decode: 0, isolate: 1, transcribe: 2, phrase: 3 };
-  let job = null;
-  let disposed = false;
-  const current = (task) => !disposed && job === task && !task.controller.signal.aborted;
-  const songSource = (id) => {
-    const c = T.findClip(store.project, id)?.clip;
-    if (!c) return null;
-    const a = store.project.assets[c.assetId];
-    return JSON.stringify([c.type, c.assetId, c.start, c.in, c.duration, c.speed, c.speedCurve, c.freeze,
-      c.type === 'video' && c.audioDetached, a?.kind, a?.hash, a?.ext, a?.mime, a?.size, a?.duration, a?.hasAudio]);
-  };
-  const atSource = (task) => {
-    const nest = store.nest || [];
-    if (store.project !== task.project || store.project.id !== task.projectId || (store.project.timelineId ?? null) !== task.timelineId || nest.length !== task.compounds.length) return false;
-    for (let i = 0; i < nest.length; i++) if (nest[i].id !== task.compounds[i]) return false;
-    return true;
-  };
-  const validate = (task) => {
-    if (!current(task)) return false;
-    if (!atSource(task)) cancelJob('Lyrics cancelled because the open timeline changed.');
-    else if (songSource(task.song) !== task.songSource) cancelJob('Lyrics cancelled because the song changed. Create lyrics again to use its current audio and timing.');
-    return current(task);
-  };
-  function finish(task) {
-    if (job !== task) return;
-    job = null;
-    progress.hidden = true;
-    syncButton();
-  }
-  function cancelJob(message) {
-    if (!job) return;
-    const task = job;
-    finish(task);
-    task.controller.abort();
-    if (message && !disposed) toast(message, { kind: 'info' });
-  }
-  cancel.addEventListener('click', () => {
-    const hadFocus = progress.contains(document.activeElement);
-    cancelJob('Lyrics cancelled.');
-    if (hadFocus) create.focus();
-  });
-
-  function syncButton() {
-    create.disabled = Boolean(job?.started) || !song.value;
-  }
-
-  function sync() {
-    const list = songClips(store.project);
-    const prev = song.value;
-    const sel = store.selected?.clip;
-    song.replaceChildren(...list.map(({ clip, asset }) => h('option', { value: clip.id }, songLabel(clip, asset))));
-    const pick = [sel?.id, prev].find((id) => id && list.some((x) => x.clip.id === id));
-    if (pick) song.value = pick;
-    empty.hidden = list.length > 0;
-    songField.hidden = !list.length;
-    look.set(opts.lyricsStyle);
-    pos.set(opts.lyricsPosition);
-    syncButton();
-  }
-
-  async function run() {
-    if (job || disposed || !song.value) return;
-    const task = {
-      controller: new AbortController(), project: store.project, projectId: store.project.id, timelineId: store.project.timelineId ?? null,
-      compounds: (store.nest || []).map((f) => f.id), song: song.value, songSource: songSource(song.value), started: false,
-    };
-    job = task;
-    const { signal } = task.controller;
-    try {
-      const mode = await askReplace(store, { signal });
-      if (!mode || !validate(task)) return;
-      task.started = true;
-      syncButton();
-      progress.hidden = false;
-      setStep(0);
-      announce('Reading the song');
-      const project = structuredClone(store.project);
-      const res = await lyricsFromClip(project, task.song, {
-        library: ctx.library,
-        language: opts.language,
-        isolate: opts.lyricsIsolate !== false,
-        signal,
-        onStep: (step, f) => {
-          if (!current(task)) return;
-          setStep(STEP[step], f);
-          if (!f) announce(progress.querySelectorAll('.cap-step')[STEP[step]].textContent);
-        },
-        ...(ctx.lyricsDeps || {}),
-      });
-      if (!validate(task)) return;
-      if (!res.cues.length) {
-        toast('No singing was found in this clip.', { kind: 'info' });
-        return;
-      }
-      const style = CAPTION_STYLES.find((x) => x.id === opts.lyricsStyle) || CAPTION_STYLES[0];
-      const n = applyCaptions(ctx, res.cues, { mode, preset: style.preset, position: opts.lyricsPosition, label: 'Lyrics from music', captionStyle: style.id });
-      toast(`Added ${n} lyric line${n === 1 ? '' : 's'}.`, { kind: 'success' });
-    } catch (err) {
-      if (!validate(task)) return;
-      if (err?.name === 'AbortError') toast('Lyrics cancelled.', { kind: 'info' });
-      else {
-        console.error(err);
-        toast(errorMessage(err, "Couldn't create lyrics."), { kind: 'error' });
-      }
-    } finally {
-      finish(task);
-    }
-  }
-
-  const el = h('div.cap-form.lyr-form',
-    h('p.asset-hint', 'Turn a song into lyric captions: the singing is separated from the music, heard, and split into lines where the singer breathes and the bars begin.'),
-    empty,
-    songField,
-    lang.el,
-    isolate.el,
-    look.el,
-    fieldRow('Position', pos.el, 'lyr-pos'),
-    create,
-    progress,
-  );
-  pos.el.setAttribute('aria-labelledby', 'lyr-pos');
-  const refresh = () => {
-    if (job) validate(job);
-    if (el.isConnected && !job) sync();
-  };
-  const offs = [store.on('change', refresh), store.on('select', refresh)];
-  sync();
-  return { el, sync, dispose() {
-    disposed = true;
-    offs.forEach((off) => off());
-    cancelJob();
-  } };
 }
 
 const fieldSizing = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
@@ -486,30 +297,17 @@ function listPanel(ctx, opts) {
   const { store, actions } = ctx;
   const addBtn = h('button.btn.primary.small', { type: 'button' }, icon('plus', 14), 'Add caption');
   addBtn.addEventListener('click', addCaption);
-  const readBtn = aiAvailable(ctx) ? h('button.btn.small', { type: 'button', 'data-tip': 'Read the selected text aloud' }, icon('speech', 14), 'Text to speech') : null;
-  readBtn?.addEventListener('click', readSelected);
   const list = h('div.cap-list', { role: 'list', 'aria-label': 'Captions' });
   const body = h('div.cap-list-body');
-  let translation = null, speechJob = null, disposed = false;
-  function translate() {
-    if (disposed || translation) return;
-    translation = openTranslate(ctx, { onClose: () => { translation = null; } });
-  }
-  const aiBtn = aiAvailable(ctx) ? h('button.btn.small', { type: 'button', 'aria-haspopup': 'menu' }, icon('magic', 14), 'AI', icon('chevronDown', 12)) : null;
-  aiBtn?.addEventListener('click', () => showMenu(aiBtn, [
-    { label: 'Translate captions...', icon: 'languages', onSelect: translate },
-    { label: 'Add emojis', icon: 'effects', onSelect: () => addEmojis(ctx) },
-    { label: 'Dub into another language...', icon: 'speech', onSelect: () => import('../dub-dialog.js').then((m) => m.openDubDialog(ctx)) },
-  ], { label: 'AI caption tools' }));
+  let disposed = false;
   const markBtn = h('button.btn.small', { type: 'button', 'aria-haspopup': 'menu' }, icon('highlighter', 14), 'Highlight', icon('chevronDown', 12));
   markBtn.addEventListener('click', () => showMenu(markBtn, [
     { label: 'Highlight key words', icon: 'highlighter', onSelect: () => highlightKeywords(ctx) },
-    aiAvailable(ctx) ? { label: 'Highlight key words with AI', icon: 'magic', onSelect: () => highlightKeywords(ctx, { ai: true }) } : null,
     { label: 'Clear highlights', icon: 'close', onSelect: () => clearHighlights(ctx) },
-  ].filter(Boolean), { label: 'Highlight words' }));
+  ], { label: 'Highlight words' }));
   const findBtn = h('button.icon-btn.small', { type: 'button', 'aria-label': 'Find and replace', 'data-tip': 'Find and replace' }, icon('search', 14));
   findBtn.addEventListener('click', () => import('../find-replace.js').then((m) => m.openFindReplace(ctx)));
-  const el = h('div.cap-list-panel', h('div.cap-list-tools', addBtn, markBtn, readBtn, aiBtn, findBtn), body);
+  const el = h('div.cap-list-panel', h('div.cap-list-tools', addBtn, markBtn, findBtn), body);
   let sig = '';
   let rows = new Map(); // clip id -> { row, text, time }
 
@@ -530,45 +328,6 @@ function listPanel(ctx, opts) {
     const r = rows.get(clip.id);
     r?.text.focus();
     r?.text.select();
-  }
-
-  function finishRead(task) {
-    if (speechJob !== task) return;
-    speechJob = null;
-    task.off();
-    updateRead();
-  }
-  function cancelRead(message) {
-    if (!speechJob) return;
-    const task = speechJob;
-    finishRead(task);
-    task.controller.abort();
-    if (message && !disposed) toast(message, { kind: 'info' });
-  }
-  async function readSelected() {
-    if (speechJob || disposed) return;
-    const clip = store.selected?.clip;
-    if (!clip || clip.type !== 'text') {
-      toast('Select a text clip or caption first.', { kind: 'info' });
-      return;
-    }
-    const task = { controller: new AbortController(), source: editingContext(store), text: clip.text, start: clip.start };
-    speechJob = task;
-    const { signal } = task.controller;
-    const current = () => !disposed && speechJob === task && !signal.aborted && editingContext(store) === task.source;
-    task.off = store.on('change', () => {
-      if (editingContext(store) !== task.source) cancelRead('Speech cancelled because the open timeline changed.');
-    });
-    updateRead();
-    try {
-      const blob = await synthesize(task.text, prefs().ttsVoice, { signal });
-      if (!current()) return;
-      await addSpeechToTimeline(ctx, blob, task.text, { start: task.start, signal });
-    } catch (err) {
-      if (current() && err?.name !== 'AbortError') toast(err?.message || "Couldn't create the speech.", { kind: 'error' });
-    } finally {
-      finishRead(task);
-    }
   }
 
   function edit(id, value) {
@@ -716,180 +475,29 @@ function listPanel(ctx, opts) {
     marks();
   }
 
-  const updateRead = () => {
-    if (readBtn) readBtn.disabled = Boolean(speechJob) || !(store.selected?.clip?.type === 'text');
-  };
   const offs = [
     store.on('change', render),
-    store.on('select', () => {
-      marks();
-      updateRead();
-    }),
+    store.on('select', marks),
     store.on('time', timeMark),
   ];
   render();
-  updateRead();
   return { el, render, dispose() {
     disposed = true;
-    translation?.close();
-    cancelRead();
     offs.forEach((off) => off());
   } };
 }
 
-/** Translate every caption, replacing it, adding it as a second line, or on a new track. */
-function openTranslate(ctx, { onClose } = {}) {
-  const { store } = ctx;
-  const clips = captionClips(store.project);
-  if (!clips.length) {
-    toast('There are no captions to translate yet.', { kind: 'info' });
-    return;
-  }
-  const targets = LANGUAGES.filter((l) => l.value !== 'auto');
-  let target = prefs().translateTo || 'es';
-  let mode = prefs().translateMode || 'track';
-  const lang = selectField({ label: 'Translate to', options: targets, value: target, onChange: (v) => (target = v) });
-  const how = segmented({
-    label: 'Put the translation',
-    options: [{ value: 'track', label: 'On a new track' }, { value: 'below', label: 'Under the original' }, { value: 'replace', label: 'Instead' }],
-    value: mode,
-    onChange: (v) => (mode = v),
-  });
-  const status = h('p.asset-hint', { role: 'status' });
-  const go = h('button.btn.primary', { type: 'button' }, icon('languages', 16), 'Translate');
-  const cancel = h('button.btn', { type: 'button' }, 'Cancel');
-  let abort = null, closed = false, off = () => {};
-  const source = editingContext(store);
-  const current = () => !closed && editingContext(store) === source;
-  // However the dialog closes (Cancel, Escape, the X, the backdrop), stop translating.
-  const d = openDialog({ title: 'Translate captions', body: h('div.cap-form', h('p.dialog-text', `${clips.length} caption${clips.length === 1 ? '' : 's'} will be translated with Puter AI.`), lang.el, h('div.field', h('span.field-label', 'Put the translation'), how.el), status), actions: [cancel, go], className: 'small', onClose: () => { closed = true; abort?.abort(); off(); onClose?.(); } });
-  off = store.on('change', () => {
-    if (current()) return;
-    d.close();
-    toast('Translation cancelled because the open timeline changed.', { kind: 'info' });
-  });
-  cancel.addEventListener('click', () => d.close());
-  go.addEventListener('click', async () => {
-    if (abort || !current()) return;
-    const controller = new AbortController();
-    abort = controller;
-    const { signal } = controller;
-    go.disabled = true;
-    setPref('translateTo', target);
-    setPref('translateMode', mode);
-    const label = targets.find((l) => l.value === target)?.label || target;
-    try {
-      const lines = await translateLines(clips.map((c) => c.text), label, { signal, onProgress: (f) => { if (!signal.aborted && current()) status.textContent = `Translating... ${Math.round(f * 100)}%`; } });
-      if (signal.aborted || !current()) return;
-      const byId = new Map(clips.map((c, i) => [c.id, lines[i]]));
-      store.update('Translate captions', (p) => {
-        if (mode === 'track') {
-          const track = T.addTrack(p, 'text');
-          for (const c of clips) {
-            const copy = structuredClone(c);
-            copy.id = uid('c');
-            copy.text = byId.get(c.id) || c.text;
-            copy.transform.y = Math.max(-0.45, (c.transform.y || 0) - 0.12);
-            delete copy.group;
-            track.clips.push(copy);
-          }
-          return;
-        }
-        for (const t of p.tracks) for (const c of t.clips) {
-          if (!byId.has(c.id) || t.locked) continue;
-          const tr = byId.get(c.id);
-          c.text = mode === 'replace' ? tr : `${c.text}\n${tr}`;
-        }
-      });
-      toast(`Translated ${clips.length} caption${clips.length === 1 ? '' : 's'} to ${label}.`, { kind: 'success' });
-      d.close();
-    } catch (err) {
-      if (!signal.aborted && current() && err?.name !== 'AbortError') {
-        console.error(err);
-        status.textContent = errorMessage(err, "Couldn't translate the captions.");
-      }
-    } finally {
-      if (abort === controller) abort = null;
-      if (current()) go.disabled = false;
-    }
-  });
-  return d;
-}
-
-/** Stores with a caption AI request (emojis, key words) out. */
-const aiCaptionJobs = new WeakSet();
-
-/** Let Puter AI pick an emoji for captions where one fits, appended to the line. */
-export async function addEmojis(ctx) {
+/** Mark the key words of every caption locally (drawn in the caption's highlight color). */
+export async function highlightKeywords(ctx) {
   const { store } = ctx;
   const clips = captionClips(store.project);
   if (!clips.length) {
     toast('There are no captions yet.', { kind: 'info' });
     return;
   }
-  // One paid request at a time: a second pick while the first is out would add every emoji twice.
-  if (aiCaptionJobs.has(store)) {
-    toast('Still working on the captions...', { kind: 'info' });
-    return;
-  }
-  aiCaptionJobs.add(store);
   const source = editingContext(store);
   const sent = new Map(clips.map((c) => [c.id, c.text]));
-  toast('Choosing emojis...', { kind: 'info' });
-  try {
-    const picks = await emojiForLines(clips.map((c) => c.text));
-    // The answer is for the captions that were sent: not another timeline's, and not lines edited since.
-    if (editingContext(store) !== source) return;
-    const byId = new Map(clips.map((c, i) => [c.id, picks[i]]));
-    let n = 0;
-    store.update('Add emojis', (p) => {
-      for (const t of p.tracks) for (const c of t.clips) {
-        const e = byId.get(c.id);
-        if (!e || t.locked || c.text !== sent.get(c.id)) continue;
-        c.text = `${c.text} ${e}`;
-        n++;
-      }
-      return n > 0;
-    });
-    toast(n ? `Added ${n} emoji${n === 1 ? '' : 's'}.` : 'No emoji fit these captions.', { kind: n ? 'success' : 'info' });
-  } catch (err) {
-    console.error(err);
-    toast(errorMessage(err, "Couldn't add emojis."), { kind: 'error' });
-  } finally {
-    aiCaptionJobs.delete(store);
-  }
-}
-
-/**
- * Mark the key words of every caption (drawn in the caption's highlight
- * color): picked on this device, or by Puter AI when ai is set.
- */
-export async function highlightKeywords(ctx, { ai = false } = {}) {
-  const { store } = ctx;
-  const clips = captionClips(store.project);
-  if (!clips.length) {
-    toast('There are no captions yet.', { kind: 'info' });
-    return;
-  }
-  if (ai && aiCaptionJobs.has(store)) {
-    toast('Still working on the captions...', { kind: 'info' });
-    return;
-  }
-  const source = editingContext(store);
-  const sent = new Map(clips.map((c) => [c.id, c.text]));
-  let picks;
-  if (ai) aiCaptionJobs.add(store);
-  try {
-    if (ai) toast('Choosing key words...', { kind: 'info' });
-    picks = ai ? await keywordsForLines(clips.map((c) => c.text)) : clips.map((c) => pickKeywords(c.text));
-  } catch (err) {
-    console.error(err);
-    toast(errorMessage(err, "Couldn't choose key words."), { kind: 'error' });
-    return;
-  } finally {
-    if (ai) aiCaptionJobs.delete(store);
-  }
-  // Word numbers are for the lines that were sent: not another timeline's, and not lines edited since.
+  const picks = clips.map((c) => pickKeywords(c.text));
   if (editingContext(store) !== source) return;
   const byId = new Map(clips.map((c, i) => [c.id, picks[i]]));
   let n = 0;
@@ -998,7 +606,6 @@ export function captionsTab(ctx) {
   }
   const make = {
     auto: () => autoPanel(ctx, opts, save),
-    lyrics: () => lyricsPanel(ctx, opts, save),
     transcript: () => transcriptPanel(ctx, opts, save, { onCaptions: captionsFromTranscript }),
     list: () => listPanel(ctx, opts),
     styles: () => stylesPanel(ctx, opts, save),
@@ -1008,7 +615,6 @@ export function captionsTab(ctx) {
     search: false,
     categories: [
       { id: 'auto', label: 'Generate' },
-      { id: 'lyrics', label: 'Lyrics' },
       { id: 'transcript', label: 'Transcript' },
       { id: 'list', label: 'Captions' },
       { id: 'styles', label: 'Styles' },

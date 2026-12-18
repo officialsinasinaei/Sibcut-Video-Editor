@@ -4,13 +4,12 @@
  */
 import { h, announce, clamp } from '../lib/dom.js';
 import { appTitle, isDesktop, getDesktopProjectFiles } from '../desktop/bridge.js';
-import { backupProjectToPuter } from '../desktop/puter-auth.js';
 import { openSibcutProjectFile, saveSibcutProjectFileAs, fileBaseName } from '../storage/desktop-project.js';
 import { appIcon } from '../lib/icons.js';
 import { shortcutLabel } from '../lib/platform.js';
 import { timecode } from '../lib/time.js';
 import { EditorStore } from '../model/store.js';
-import { AutoSaver } from '../storage/library.js';
+import { AutoSaver } from '../storage/auto-saver.js';
 import { Player } from '../engine/player.js';
 import { MediaService } from '../media/media-service.js';
 import { ProxyManager } from '../media/proxy-manager.js';
@@ -32,10 +31,7 @@ import { openDialog, toast, installTooltips, setTooltipShortcuts } from './dialo
 import { confirmLeave, finishUploads } from './leave.js';
 import { openShortcutsDialog } from './shortcuts-dialog.js';
 import { createHistoryPanel } from './history-panel.js';
-import { createReviewPanel } from './review/review-panel.js';
-import { openShareDialog } from './review/share-dialog.js';
 import { renderStill } from '../engine/exporter.js';
-import { createAiPanel } from './ai-panel.js';
 import { openPreferences, pref, onPrefsChange } from './preferences-dialog.js';
 import { prefs, setPref, onThemeChange } from './prefs.js';
 
@@ -107,8 +103,6 @@ export class Editor {
       exitToHome: () => this.exit(),
       newProject: () => this.exit({ create: true }),
       openProject: onOpenProject ? (id) => this.exit({ open: id }) : null,
-      openScriptVideo: () => this.openScriptVideo(),
-      openHighlights: () => this.openHighlights(),
       openExport: () => {
         // Exports cover the whole project, so leave any compound clip being edited.
         while (store.nest?.length) store.closeCompound();
@@ -128,10 +122,6 @@ export class Editor {
       },
       openCrop: (id) => import('./crop-dialog.js').then((m) => m.openCropDialog(ctx, id)),
       openTracking: (id) => import('./tracking-dialog.js').then((m) => m.openTrackingDialog(ctx, id)),
-      openShareReview: () => {
-        while (store.nest?.length) store.closeCompound();
-        return openShareDialog(ctx);
-      },
       exportStill: () => this.exportStill(),
       snapshotToMedia: () => this.exportStill({ toMedia: true }),
       saveNow: async () => {
@@ -155,7 +145,6 @@ export class Editor {
           toast(err?.message || "Couldn't save the .sibcut project file.", { kind: 'error' });
         }
       } : null,
-      backupToCloud: (account?.env === 'desktop' || isDesktop()) ? () => this.backupToCloud() : null,
     };
     this.ctx = ctx;
     this.onExit = onExit;
@@ -203,13 +192,7 @@ export class Editor {
     );
     ctx.history = createHistoryPanel(ctx);
     this.el.append(ctx.history.el);
-    ctx.review = createReviewPanel(ctx);
-    this.el.append(ctx.review.el);
     ctx.mobile = createMobileChrome(ctx, this.el);
-    // Development builds make free sample clips with ?aitest (Puter's test mode).
-    ctx.aiTestMode = Boolean(import.meta.env?.DEV && new URLSearchParams(location.search).has('aitest'));
-    ctx.assistant = createAiPanel(ctx);
-    body.append(ctx.assistant.rail, ctx.assistant.el);
     root.replaceChildren(this.el);
     root.removeAttribute('aria-busy');
     // The saved panel widths are kept; the ones shown are fitted to the space there is.
@@ -338,7 +321,7 @@ export class Editor {
   onFieldKey(e) {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector('dialog[open]')) return;
     const t = e.target;
-    if (t.closest?.('.menu, puter-user-menu') || !t.matches?.(TYPING_FIELDS)) return;
+    if (t.closest?.('.menu') || !t.matches?.(TYPING_FIELDS)) return;
     runKey(this.ctx.commands, e, 'field');
   }
 
@@ -347,21 +330,11 @@ export class Editor {
     const t = e.target;
     // With a dialog open only Save works (instead of the browser's Save page).
     if (document.querySelector('dialog[open]')) return void runKey(this.ctx.commands, e, 'dialog');
-    // puter.js's user menu takes its own keys (they arrive from the element).
-    if (t.closest?.('.menu, puter-user-menu')) return;
+    if (t.closest?.('.menu')) return;
     if (t.matches?.(TYPING_FIELDS)) {
       // Undo inside text fields belongs to the field, but Escape leaves it.
       if (e.key === 'Escape') t.blur();
       return;
-    }
-    // Text selected in an assistant reply keeps the browser's own Copy and Select all (and Cut, which
-    // has nothing to cut there): the clip commands would copy, or delete, a clip instead.
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && ['c', 'x', 'a'].includes(e.key.toLowerCase())) {
-      const sel = typeof getSelection === 'function' ? getSelection() : null;
-      const inLog = (n) => Boolean((n?.nodeType === 1 ? n : n?.parentElement)?.closest?.('.ai-log'));
-      const focus = document.activeElement;
-      const here = !focus || focus === document.body || Boolean(focus.closest?.('.ai-panel, .sheet'));
-      if (e.key.toLowerCase() === 'a' ? inLog(t) : here && sel && !sel.isCollapsed && inLog(sel.anchorNode)) return;
     }
     // Enter activates focused buttons and check boxes; Space plays/pauses everywhere outside text fields and selects.
     if (e.key === 'Enter' && t.matches?.('button, [role=button], [role=tab], [role=radio], [role=switch], [role=checkbox], input[type=checkbox], input[type=color], a') && !t.closest('[data-space-plays]')) return;
@@ -440,8 +413,8 @@ export class Editor {
         h('div.about-logo', appIcon(64)),
         h('p', 'A multi-track video editor built on WebCodecs hardware decoding/encoding, WebGL2 compositing, and WebAssembly/native codecs.'),
         desktop
-          ? h('p', 'Projects and Media Assets are stored locally on your PC, with optional Puter cloud backup and review sharing.')
-          : h('p', 'Projects and media are saved locally in your browser or optionally in your Puter cloud.'),
+          ? h('p', 'Projects and Media Assets are stored locally on your PC.')
+          : h('p', 'Projects and media are saved locally in your browser.'),
       ),
     });
   }
@@ -646,65 +619,16 @@ export class Editor {
     }
   }
 
-  async backupToCloud() {
-    if (this._disposed) return null;
-    try {
-      await this.saver.save();
-      const res = await backupProjectToPuter(this.library, this.store.project.id, { account: this.ctx.account });
-      if (res.ok) toast(`Backed up ${res.fileName} to Puter cloud`, { kind: 'success' });
-      return res;
-    } catch (err) {
-      toast(`Could not back up to Puter: ${err?.message || err}`, { kind: 'error' });
-      return { ok: false, error: err };
-    }
-  }
-
-  openScriptVideo() {
-    if (this._disposed) return Promise.resolve(null);
-    if (this._scriptOpening) return this._scriptOpening;
-    this._scriptOpening = import('./script-video.js')
-      .then(m => m.openScriptVideo(this.ctx))
-      .catch(err => {
-        if (!this._disposed) {
-          console.error(err);
-          toast("Couldn't open Script to video. Check your connection and try again.", { kind: 'error' });
-        }
-        return null;
-      })
-      .finally(() => { this._scriptOpening = null; });
-    return this._scriptOpening;
-  }
-
-  openHighlights() {
-    if (this._disposed) return Promise.resolve(null);
-    if (this._highlightsOpening) return this._highlightsOpening;
-    this._highlightsOpening = import('./highlights-dialog.js')
-      .then(m => m.openHighlights(this.ctx))
-      .catch(err => {
-        if (!this._disposed) {
-          console.error(err);
-          toast("Couldn't open Find highlights. Check your connection and try again.", { kind: 'error' });
-        }
-        return null;
-      })
-      .finally(() => { this._highlightsOpening = null; });
-    return this._highlightsOpening;
-  }
-
   dispose() {
     // Leaving disposes the editor, and the next screen disposes the view it replaces: once is enough.
     if (this._disposed) return;
     this._disposed = true;
-    this._scriptLifetime?.abort();
-    this._highlightsLifetime?.abort();
     this._frameDialogLifetime?.abort();
     this._fitObserver?.disconnect();
     this._offTheme?.();
     this._offTipKeys?.();
     this._offPrefs?.();
     this.ctx.history?.dispose?.();
-    this.ctx.review?.dispose?.();
-    this.ctx.assistant?.dispose?.();
     this._cancelCover();
     document.removeEventListener('visibilitychange', this._onHidden);
     document.removeEventListener('keydown', this._onKey);

@@ -9,6 +9,8 @@ const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'opus', 'wma'];
 const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif'];
 const ALL_MEDIA_EXTS = [...VIDEO_EXTS, ...AUDIO_EXTS, ...IMAGE_EXTS];
 const MB = 1 << 20;
+const DEFAULT_MAX_HANDLES = 12;
+const DEFAULT_IDLE_MS = 30_000;
 
 function filtersForKind(kind) {
   if (kind === 'video') {
@@ -80,10 +82,38 @@ async function fingerprintFile(filePath) {
   }
 }
 
+/** Re-allow persisted asset sourcePaths from a trusted main-process project read. */
+function allowProjectMediaPaths(mediaHandlers, raw) {
+  if (!mediaHandlers?.allowPath || !raw) return 0;
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return 0;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || !obj.assets || typeof obj.assets !== 'object') return 0;
+  let count = 0;
+  for (const asset of Object.values(obj.assets)) {
+    const sp = asset?.sourcePath;
+    if (typeof sp === 'string' && sp && path.isAbsolute(sp)) {
+      mediaHandlers.allowPath(sp);
+      count++;
+    }
+  }
+  return count;
+}
+
 function createMediaHandlers(deps = {}) {
   const dlg = deps.dialog || dialog;
   const getWindow = deps.getWindow || ((event) => windowFrom(event, BrowserWindow));
+  const openFn = deps.open || ((p, flags) => fs.promises.open(p, flags));
+  const maxHandles = Number.isInteger(deps.maxHandles) && deps.maxHandles > 0 ? deps.maxHandles : DEFAULT_MAX_HANDLES;
+  const idleMs = Number.isFinite(deps.idleMs) && deps.idleMs >= 0 ? deps.idleMs : DEFAULT_IDLE_MS;
+
   const allowedPaths = new Set();
+  const handleCache = new Map(); // resolved path -> { key, fh, inUse, closing, timer, closePromise }
 
   function allowPath(filePath) {
     if (filePath && typeof filePath === 'string' && path.isAbsolute(filePath)) {
@@ -96,23 +126,121 @@ function createMediaHandlers(deps = {}) {
     return allowedPaths.has(path.resolve(filePath));
   }
 
+  function clearEntryTimer(entry) {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+  }
+
+  function closeEntryNow(entry) {
+    clearEntryTimer(entry);
+    entry.closing = true;
+    if (handleCache.get(entry.key) === entry) handleCache.delete(entry.key);
+    if (!entry.closePromise) {
+      entry.closePromise = Promise.resolve(entry.fh.close()).catch(() => {});
+    }
+    return entry.closePromise;
+  }
+
+  function evictIfNeeded() {
+    while (handleCache.size >= maxHandles) {
+      // Prefer evicting the oldest idle handle; fall back to marking oldest handle closing.
+      let victim = null;
+      for (const entry of handleCache.values()) {
+        if (entry.inUse === 0) {
+          victim = entry;
+          break;
+        }
+      }
+      if (!victim) {
+        const oldest = handleCache.values().next().value;
+        if (!oldest) break;
+        oldest.closing = true;
+        handleCache.delete(oldest.key);
+        clearEntryTimer(oldest);
+        break;
+      }
+      void closeEntryNow(victim);
+    }
+  }
+
+  async function acquireHandle(resolved) {
+    const existing = handleCache.get(resolved);
+    if (existing && !existing.closing) {
+      handleCache.delete(resolved);
+      handleCache.set(resolved, existing);
+      clearEntryTimer(existing);
+      existing.inUse++;
+      return existing;
+    }
+    evictIfNeeded();
+    const fh = await openFn(resolved, 'r');
+    const entry = { key: resolved, fh, inUse: 1, closing: false, timer: null, closePromise: null };
+    // Re-check in case another concurrent open populated the key while awaiting openFn.
+    const race = handleCache.get(resolved);
+    if (race && !race.closing) {
+      void fh.close().catch(() => {});
+      handleCache.delete(resolved);
+      handleCache.set(resolved, race);
+      clearEntryTimer(race);
+      race.inUse++;
+      return race;
+    }
+    handleCache.set(resolved, entry);
+    return entry;
+  }
+
+  function releaseHandle(entry, { discard = false } = {}) {
+    entry.inUse = Math.max(0, entry.inUse - 1);
+    if (discard || entry.closing) {
+      entry.closing = true;
+      if (handleCache.get(entry.key) === entry) handleCache.delete(entry.key);
+      clearEntryTimer(entry);
+      if (entry.inUse === 0) void closeEntryNow(entry);
+      return;
+    }
+    if (entry.inUse === 0 && idleMs > 0) {
+      clearEntryTimer(entry);
+      entry.timer = setTimeout(() => {
+        if (entry.inUse === 0) void closeEntryNow(entry);
+      }, idleMs);
+      entry.timer.unref?.();
+    }
+  }
+
+  async function closeAllHandles() {
+    const entries = [...handleCache.values()];
+    handleCache.clear();
+    const pending = [];
+    for (const entry of entries) {
+      clearEntryTimer(entry);
+      entry.closing = true;
+      if (entry.inUse === 0) pending.push(closeEntryNow(entry));
+    }
+    await Promise.all(pending);
+  }
+
   async function statOne(filePath) {
     if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
       return { path: String(filePath || ''), exists: false };
     }
+    if (!isPathAllowed(filePath)) {
+      return { path: filePath, exists: false, denied: true };
+    }
+    const resolved = path.resolve(filePath);
     try {
-      const st = await fs.promises.stat(filePath);
+      const st = await fs.promises.stat(resolved);
       if (!st.isFile()) {
         return { path: filePath, exists: false, isFile: false };
       }
-      allowPath(filePath);
       return {
         path: filePath,
         exists: true,
         isFile: true,
         size: st.size,
         lastModified: Math.round(st.mtimeMs),
-        name: path.basename(filePath),
+        name: path.basename(resolved),
       };
     } catch (err) {
       if (isNotFound(err)) return { path: filePath, exists: false };
@@ -123,6 +251,8 @@ function createMediaHandlers(deps = {}) {
   return {
     allowPath,
     isPathAllowed,
+    closeAllHandles,
+    handleCacheSize: () => handleCache.size,
 
     async pickFiles(event, opts = {}) {
       const win = getWindow(event);
@@ -137,6 +267,7 @@ function createMediaHandlers(deps = {}) {
       if (res.canceled || !res.filePaths?.length) {
         return { canceled: true, files: [] };
       }
+      for (const p of res.filePaths) allowPath(p);
       const files = await Promise.all(res.filePaths.map((p) => statOne(p)));
       return { canceled: false, files: files.filter((f) => f.exists) };
     },
@@ -150,22 +281,29 @@ function createMediaHandlers(deps = {}) {
       if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
         throw new Error('Media file path must be an absolute path.');
       }
-      allowPath(filePath);
+      if (!isPathAllowed(filePath)) {
+        throw new Error('Media file path is not allowed.');
+      }
+      const resolved = path.resolve(filePath);
       try {
         if (opts && Number.isFinite(opts.start) && Number.isFinite(opts.end)) {
           const start = Math.max(0, Math.floor(opts.start));
           const end = Math.max(start, Math.floor(opts.end));
           const len = end - start;
           if (len === 0) return new Uint8Array(0);
-          const fh = await fs.promises.open(filePath, 'r');
+          const entry = await acquireHandle(resolved);
+          let discard = false;
           try {
-            const buf = await readRange(fh, start, len);
+            const buf = await readRange(entry.fh, start, len);
             return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          } catch (err) {
+            discard = true;
+            throw err;
           } finally {
-            await fh.close();
+            releaseHandle(entry, { discard });
           }
         }
-        const buf = await fs.promises.readFile(filePath);
+        const buf = await fs.promises.readFile(resolved);
         return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
       } catch (err) {
         if (isNotFound(err) || err?.code === 'EISDIR') return null;
@@ -177,9 +315,12 @@ function createMediaHandlers(deps = {}) {
       if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
         throw new Error('Media file path must be an absolute path.');
       }
-      allowPath(filePath);
+      if (!isPathAllowed(filePath)) {
+        throw new Error('Media file path is not allowed.');
+      }
+      const resolved = path.resolve(filePath);
       try {
-        return await fingerprintFile(filePath);
+        return await fingerprintFile(resolved);
       } catch (err) {
         if (isNotFound(err) || err?.code === 'EISDIR') return null;
         throw err;
@@ -209,7 +350,10 @@ module.exports = {
   AUDIO_EXTS,
   IMAGE_EXTS,
   ALL_MEDIA_EXTS,
+  DEFAULT_MAX_HANDLES,
+  DEFAULT_IDLE_MS,
   filtersForKind,
+  allowProjectMediaPaths,
   createMediaHandlers,
   registerMediaIpc,
 };

@@ -1,9 +1,9 @@
 /**
- * Media tab: the project's media bin. Import local files or files from
- * Puter, record the camera or screen, generate pictures with AI, organize
- * media in folders, browse as a grid or a list (sorted and filtered, both
- * remembered per device), select several items and add them to the
- * timeline in order. Also offers backdrops generated on the fly.
+ * Media tab: the project's media bin. Import local files, record the
+ * camera or screen, organize media in folders, browse as a grid or a list
+ * (sorted and filtered, both remembered per device), select several items
+ * and add them to the timeline in order. Also offers backdrops generated
+ * on the fly.
  */
 import { h, announce } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
@@ -17,7 +17,6 @@ import {
 import { BACKDROPS, BACKDROP_GROUPS, drawBackdrop } from '../../media/backdrops.js';
 import { MEDIA_ACCEPT } from '../../media/media-types.js';
 import { tabLayout, tileGrid, tile, tileNote, emptyState, keepItemFocus } from './common.js';
-import { generatePanel } from './generate.js';
 import { renderTimelines, timelinesSignature } from './timelines.js';
 import { showMenu, menuButton } from '../menu.js';
 import { confirmDialog, promptDialog, toast } from '../dialog.js';
@@ -89,7 +88,6 @@ export function mediaTab(ctx) {
   const selection = new Set(); // asset ids
   let anchor = null; // last clicked asset id, for Shift ranges
   let visible = []; // assets in display order
-  let gen = null;
   let layout = null;
   let disposed = false;
   const posterViews = new Map(); // hash -> canvases in the current bin view
@@ -124,22 +122,6 @@ export function mediaTab(ctx) {
     }
   }
 
-  async function fromPuter() {
-    if (typeof puter === 'undefined' || !puter.ui?.showOpenFilePicker) return;
-    try {
-      const picked = await puter.ui.showOpenFilePicker({ multiple: true, accept: ['video/*', 'audio/*', 'image/*'] });
-      const items = Array.isArray(picked) ? picked : [picked];
-      const files = [];
-      for (const it of items) {
-        const blob = await it.read();
-        files.push(new File([blob], it.name, { type: blob.type }));
-      }
-      if (files.length) await importWithProgress(files);
-    } catch (err) {
-      if (err) toast("Couldn't open that file from Puter.", { kind: 'error' });
-    }
-  }
-
   /* Toolbar ------------------------------------------------------------------ */
   const importBtn = h('button.btn.primary.import-btn', { type: 'button' }, icon('import', 16), 'Import');
   importBtn.addEventListener('click', () => {
@@ -156,10 +138,6 @@ export function mediaTab(ctx) {
   ], { label: 'Record' });
   const folderBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'New folder', 'data-tip': 'New folder' }, icon('folderPlus', 18));
   folderBtn.addEventListener('click', () => newFolder());
-  const puterBtn = typeof puter !== 'undefined' && ctx.library.backend.kind === 'puter'
-    ? h('button.icon-btn', { type: 'button', 'aria-label': 'Import from Puter', 'data-tip': 'Import from Puter' }, icon('cloud', 18))
-    : null;
-  puterBtn?.addEventListener('click', fromPuter);
 
   const viewBtn = h('button.icon-btn.media-view-btn', { type: 'button' });
   const syncViewBtn = () => {
@@ -748,10 +726,9 @@ export function mediaTab(ctx) {
         ],
       },
       { id: 'timelines', label: 'Timelines', icon: 'timelines' },
-      { id: 'generate', label: 'Generate', icon: 'magic' },
       { id: 'backdrops', label: 'Backdrops' },
     ],
-    topbar: [importBtn, recordBtn, folderBtn, puterBtn, fileInput],
+    topbar: [importBtn, recordBtn, folderBtn, fileInput],
     toolbar: viewBtn,
     menu: sortMenu,
     menuLabel: 'Sort and filter',
@@ -769,7 +746,6 @@ export function mediaTab(ctx) {
       }
       if (cat === 'backdrops') return renderBackdrops(q);
       if (cat === 'timelines') return renderTimelines(ctx, q);
-      if (cat === 'generate') return (gen ||= generatePanel(ctx, { getFolder: currentFolder })).el;
       const out = renderBin(cat, q);
       queueMicrotask(syncSelection);
       return out;
@@ -805,7 +781,6 @@ export function mediaTab(ctx) {
   const refreshSoon = () => {
     cancelAnimationFrame(pendingRefresh);
     pendingRefresh = requestAnimationFrame(() => {
-      if (layout.category === 'generate') return;
       keepItemFocus(layout.el, () => layout.refresh());
     });
   };
@@ -840,7 +815,6 @@ export function mediaTab(ctx) {
       offProxies?.();
       offMissing?.();
       offPosters?.();
-      gen?.dispose?.();
       layout.dispose();
     },
   };

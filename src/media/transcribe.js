@@ -1,7 +1,7 @@
 /**
- * Captions from speech: mix the project's speech to 16 kHz mono, send it to Puter
- * speech to text, and turn the timed words into caption cues. Also reads
- * and writes .srt / .vtt subtitle files.
+ * Captions from speech: mix the project's speech to 16 kHz mono,
+ * and turn timed words into caption cues. Also reads and writes .srt / .vtt
+ * subtitle files.
  *
  * Cue times in this module are seconds; buildCaptionClips converts them to
  * the project's integer microseconds.
@@ -541,84 +541,11 @@ export function splitForTranscription(samples, sampleRate, maxSeconds = CHUNK_SE
   return pieces;
 }
 
-// ---- Speech to text -----------------------------------------------------------
+// ---- Errors and word normalization --------------------------------------------
 
-export function puterAvailable() {
-  return typeof puter !== 'undefined' && Boolean(puter.ai?.speech2txt);
-}
-
-/** A readable message from whatever a failed Puter call threw. */
+/** A readable message from whatever a failed transcription call threw. */
 export function errorMessage(err, fallback = 'Something went wrong.') {
   if (!err) return fallback;
   if (typeof err === 'string') return err;
   return err.error?.message || err.message || (typeof err.error === 'string' ? err.error : '') || fallback;
-}
-
-function normalizeWords(result) {
-  const words = Array.isArray(result?.words) ? result.words : [];
-  return words
-    .map((w) => ({ text: String(w.text ?? w.word ?? '').trim(), start: Number(w.start), end: Number(w.end) }))
-    .filter((w) => w.text && Number.isFinite(w.start) && Number.isFinite(w.end));
-}
-
-/**
- * Timed words for one piece of mono audio. Tries xAI (per-word timestamps)
- * and, only when that fails, the default model, whose segments (or plain
- * text) are spread over the stretches of sound. An answer with no words
- * (silence, music) is final: asking again would only pay twice.
- */
-export async function transcribePiece(samples, sampleRate, { language = 'auto', testMode = false, signal } = {}) {
-  if (signal?.aborted) throw abortError();
-  const file = new File([encodeWav([samples], sampleRate)], 'captions.wav', { type: 'audio/wav' });
-  const lang = language && language !== 'auto' ? language : null;
-  let firstError = null;
-  try {
-    const opts = { file, provider: 'xai' };
-    if (lang) Object.assign(opts, { language: lang, format: true });
-    if (testMode) opts.test_mode = true;
-    const res = await puter.ai.speech2txt(opts);
-    if (signal?.aborted) throw abortError();
-    const words = normalizeWords(res);
-    if (words.length) return words;
-    const text = typeof res === 'string' ? res : res?.text;
-    return text ? distributeText(text, regionsOrAll(samples, sampleRate)) : [];
-  } catch (err) {
-    if (signal?.aborted) throw abortError();
-    if (err?.name === 'AbortError') throw err;
-    firstError = err;
-  }
-  try {
-    const opts = {};
-    if (lang) opts.language = lang;
-    const res = testMode ? await puter.ai.speech2txt(file, true) : await puter.ai.speech2txt(file, opts);
-    if (signal?.aborted) throw abortError();
-    const words = normalizeWords(res);
-    if (words.length) return words;
-    if (Array.isArray(res?.segments) && res.segments.length) return segmentsToWords(res.segments);
-    const text = typeof res === 'string' ? res : res?.text;
-    return text ? distributeText(text, regionsOrAll(samples, sampleRate)) : [];
-  } catch (err) {
-    if (signal?.aborted) throw abortError();
-    if (err?.name === 'AbortError') throw err;
-    throw new Error(errorMessage(err, errorMessage(firstError, "Couldn't transcribe the audio.")));
-  }
-}
-
-function regionsOrAll(samples, sampleRate) {
-  const r = speechRegions(samples, sampleRate);
-  return r.length ? r : [{ start: 0, end: samples.length / sampleRate }];
-}
-
-/** Timed words for a whole mix, in pieces when it is long; times are timeline seconds. */
-export async function transcribeMix(samples, sampleRate, { language, testMode, signal, onProgress } = {}) {
-  const pieces = splitForTranscription(samples, sampleRate);
-  const words = [];
-  for (let i = 0; i < pieces.length; i++) {
-    if (signal?.aborted) throw abortError();
-    const { offset, samples: s } = pieces[i];
-    const part = await transcribePiece(s, sampleRate, { language, testMode, signal });
-    for (const w of part) words.push({ text: w.text, start: w.start + offset, end: w.end + offset });
-    onProgress?.((i + 1) / pieces.length);
-  }
-  return words;
 }

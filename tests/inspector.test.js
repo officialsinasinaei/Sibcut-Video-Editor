@@ -108,7 +108,7 @@ describe('inspector layout', () => {
     expect(tabsFor(p, env.v1)).toEqual(['video', 'audio', 'speed', 'animation', 'clipfx', 'stylize', 'adjust']);
     expect(tabsFor(p, env.img)).toEqual(['video', 'animation', 'clipfx', 'stylize', 'adjust']);
     expect(tabsFor(p, env.aud)).toEqual(['audio', 'voice', 'speed']);
-    expect(tabsFor(p, env.text)).toEqual(['text', 'animation', 'clipfx', 'speech']);
+    expect(tabsFor(p, env.text)).toEqual(['text', 'animation', 'clipfx']);
     env.store.select(env.v1.id);
     const names = [...env.el.querySelectorAll('.top-tabs [role=tab]')].map((t) => t.textContent);
     expect(names).toEqual(['Video', 'Audio', 'Speed', 'Animation', 'Effects', 'Style', 'Color']);

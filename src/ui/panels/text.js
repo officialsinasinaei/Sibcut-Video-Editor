@@ -12,7 +12,6 @@ import { TEXT_TEMPLATES, templateClips, addTextTemplate } from '../../model/text
 import { rasterizeText, rasterizeSticker } from '../../engine/text.js';
 import { clipLayer } from '../../engine/scene.js';
 import { lookCanvas } from '../text-thumbs.js';
-import { textAiPanel } from './text-ai.js';
 import { tabLayout, tileGrid, tile, emptyState } from './common.js';
 
 const W = 192;
@@ -141,12 +140,10 @@ export function textTab(ctx) {
     { id: 'effects', label: 'Effects', items: () => TEXT_EFFECTS, make: (e) => lookTile(e, effectPreview(e)) },
     { id: 'templates', label: 'Templates', items: () => TEXT_TEMPLATES, make: templateTile, className: 'template-grid' },
   ];
-  const ai = textAiPanel(ctx, ctx.textAiChat ? { chat: ctx.textAiChat } : undefined);
   const layout = tabLayout({
     title: 'Text',
-    categories: [...sections.map((s) => ({ id: s.id, label: s.label })), { id: 'ai', label: 'Write with AI', icon: 'magic' }],
+    categories: sections.map((s) => ({ id: s.id, label: s.label })),
     render(cat, q) {
-      if (cat === 'ai' && !q) return ai.el;
       const match = (x) => !q || x.label.toLowerCase().includes(q) || x.id.includes(q);
       if (q) {
         const groups = sections.slice(1).map((s) => {

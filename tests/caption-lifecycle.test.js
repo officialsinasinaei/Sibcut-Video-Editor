@@ -2,7 +2,6 @@ import { it, expect, vi, afterEach } from 'vitest';
 import { captionsTab, prepareCaptions, generateCaptions } from '../src/ui/panels/captions.js';
 import { mixdown } from '../src/media/transcribe.js';
 import { exportProject } from '../src/engine/exporter.js';
-import { createAssistantRunner } from '../src/ui/assistant-actions.js';
 import { createActions } from '../src/ui/actions.js';
 import { EditorStore } from '../src/model/store.js';
 import { addTimeline } from '../src/model/timelines.js';
@@ -22,7 +21,7 @@ const button=(root,label)=>[...root.querySelectorAll('button')].find(b=>b.textCo
 function setup({ui=false}={}){
  const p=fixture();const [,nested]=onMain(p,clip('video',0,1),clip('video',1,1));const compound=createCompound(p,[nested.id]);p.tracks.push(captionTrack('Source captions'));const target=addTimeline(p),original=p.timelineId;
  const other=p.timelines.find(t=>t.id===target);other.tracks[0].clips.push(clip('video',0,1));other.tracks.push(captionTrack('Keep these captions'));
- const store=new EditorStore(p),ai=vi.fn();globalThis.puter={ai:{speech2txt:ai}};
+ const store=new EditorStore(p),ai=vi.fn();globalThis.__vsFakeTranscript=ai;
  const ctx={store,library:{backend:{kind:'puter'}},player:null,account:{}};
  let tab,exportBtn,applyBtn,paste;
  if(ui){
@@ -40,7 +39,7 @@ it.each(['timeline','compound'])('does not apply delayed captions to another %s'
  const done=generateCaptions(ctx,{scope:'all'},{mode:'replace'}).then(()=>null,e=>e);
  await vi.waitFor(()=>expect(ai).toHaveBeenCalledTimes(1));
  if(kind==='timeline')store.openTimeline(target);else store.openCompound(compound.id);
- const expected=captions(store);pending.resolve(response('Wrong timeline'));
+ const expected=captions(store);pending.resolve(response('Wrong timeline').words);
  const error=await done;expect(captions(store)).toEqual(expected);expect(error?.name).toBe('AbortError');
 });
 
@@ -51,7 +50,7 @@ it('checks the editing context before starting speech after preparation',async()
 });
 
 it.each(['timeline','abort'])('rechecks %s when a prepared caption edit is applied',async change=>{
- const {store,ctx,ai,target}=setup(),controller=new AbortController();ai.mockResolvedValue(response('Prepared'));
+ const {store,ctx,ai,target}=setup(),controller=new AbortController();ai.mockResolvedValue(response('Prepared').words);
  const apply=await prepareCaptions(ctx,{scope:'all'},{mode:'replace',signal:controller.signal});
  if(change==='timeline')store.openTimeline(target);else controller.abort();
  const expected=captions(store);expect(()=>apply()).toThrow(expect.objectContaining({name:'AbortError'}));expect(captions(store)).toEqual(expected);
@@ -92,7 +91,7 @@ it('lets a cancelled audio export restart without an old completion resetting it
 it('preserves same-timeline edits, locked captions, and the caption undo step',async()=>{
  const {store,ctx,ai}=setup(),pending=deferred();const locked=captionTrack('Locked');locked.locked=true;store.project.tracks.push(locked);ai.mockReturnValueOnce(pending.promise);
  const done=generateCaptions(ctx,{scope:'all'},{mode:'replace'});await vi.waitFor(()=>expect(ai).toHaveBeenCalledTimes(1));
- store.update('Rename',p=>{p.name='Renamed';});pending.resolve(response('Fresh'));expect(await done).toBe(1);expect(captions(store).sort()).toEqual(['Fresh','Locked']);
+ store.update('Rename',p=>{p.name='Renamed';});pending.resolve(response('Fresh').words);expect(await done).toBe(1);expect(captions(store).sort()).toEqual(['Fresh','Locked']);
  store.undo();expect(store.project.name).toBe('Renamed');expect(captions(store).sort()).toEqual(['Locked','Source captions']);
 });
 
@@ -136,11 +135,4 @@ it('returns keyboard focus to Export audio when cancelling active work',async()=
  exportBtn.click();await vi.waitFor(()=>expect(exportProject).toHaveBeenCalledTimes(1));
  const cancel=button(tab.el,'Cancel');cancel.focus();cancel.click();expect(document.activeElement).toBe(exportBtn);
  pending.resolve({ blob: new Blob([new Uint8Array(64)], { type: 'video/mp4' }) });
-});
-
-it('applies real prepared captions through the assistant as one undoable edit',async()=>{
- const {store,ctx,ai}=setup();ctx.actions=createActions(ctx);ai.mockResolvedValue(response('Assistant captions'));
- const runner=createAssistantRunner(ctx);const {results}=await runner.run([{name:'add_captions',args:{scope:'all',replace_existing:true}}]);
- expect(results.map(r=>r.ok)).toEqual([true]);expect(captions(store)).toEqual(['Assistant captions']);expect(store.history.undoStack).toHaveLength(1);
- store.undo();expect(captions(store)).toEqual(['Source captions']);
 });

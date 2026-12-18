@@ -10,14 +10,14 @@ beforeEach(() => document.body.replaceChildren());
 
 describe('confirmLeave', () => {
   it('names what would be lost, focuses Stay and resolves the choice', async () => {
-    const library = { backend: { kind: 'puter' } };
+    const library = { backend: { kind: 'local', isDesktop: true } };
     const asked = confirmLeave(library, { edits: true, media: 2 });
-    expect(dialog().textContent).toMatch(/Your latest changes and 2 media files couldn't be saved to your Puter cloud\. If you leave now, they will be lost/);
+    expect(dialog().textContent).toMatch(/Your latest changes and 2 media files couldn't be saved on this device\. If you leave now, they will be lost/);
     expect(document.activeElement).toBe(button('Stay'));
     button('Stay').click();
     expect(await asked).toBe(false);
     const again = confirmLeave({ backend: { kind: 'local' } }, { media: 1 });
-    expect(dialog().textContent).toMatch(/1 media file couldn't be saved in this browser\. If you leave now, it will be lost/);
+    expect(dialog().textContent).toMatch(/1 media file couldn't be saved in local storage\. If you leave now, it will be lost/);
     button('Leave anyway').click();
     expect(await again).toBe(true);
   });

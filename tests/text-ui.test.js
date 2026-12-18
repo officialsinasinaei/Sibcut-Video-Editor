@@ -47,8 +47,8 @@ afterEach(() => {
 });
 
 describe('text details', () => {
-  it('has Text, Animation, Effects and Speech tabs and Basic, Bubble, Word art sub-tabs', () => {
-    expect([...env.el.querySelectorAll('.top-tabs [role=tab]')].map((t) => t.textContent)).toEqual(['Text', 'Animation', 'Effects', 'Speech']);
+  it('has Text, Animation and Effects tabs and Basic, Bubble, Word art sub-tabs', () => {
+    expect([...env.el.querySelectorAll('.top-tabs [role=tab]')].map((t) => t.textContent)).toEqual(['Text', 'Animation', 'Effects']);
     expect([...env.el.querySelectorAll('.text-tab .subtabs [role=tab]')].map((t) => t.textContent)).toEqual(['Basic', 'Bubble', 'Word art']);
     // The text box stays above the sub-tabs and in sync.
     tab('Bubble').click();
@@ -251,53 +251,6 @@ describe('text details', () => {
     expect(sections.find((s) => s.querySelector('.section-title').textContent === 'Duration').hidden).toBe(true);
     expect(sections.find((s) => s.querySelector('.section-title').textContent === 'Highlight').hidden).toBe(false);
   });
-
-  it('shows the sign-in state for speech when signed out', () => {
-    tab('Speech').click();
-    expect(env.el.querySelector('.text-speech').textContent).toContain('Sign in to use text to speech');
-    button('Sign in to Puter').click();
-    expect(env.ctx.account.onSignIn).toHaveBeenCalled();
-  });
-});
-
-describe('text speech', () => {
-  it('adds speech aligned to the text clip and fits the clip to it', async () => {
-    document.body.replaceChildren();
-    globalThis.puter = { ai: { txt2speech: vi.fn(async () => ({ src: 'blob:speech' })) } };
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('abc', { headers: { 'content-type': 'audio/mpeg' } }));
-    env = setup({ backendKind: 'puter' });
-    const asset = { id: 'sp', kind: 'audio', name: 'Speech', duration: 2.5 * US, hasAudio: true, width: 0, height: 0, fps: 0 };
-    env.ctx.actions.importFiles = vi.fn(async () => {
-      env.store.update('import', (p) => {
-        p.assets.sp = asset;
-      }, { structural: false });
-      return [asset];
-    });
-    tab('Speech').click();
-    expect(env.el.querySelector('.speech-quote').textContent).toBe('Hello world');
-    const add = button('Add as audio clip');
-    add.focus();
-    add.click();
-    // The button is disabled while the speech is made; browsers then move focus to the page.
-    expect(add.disabled).toBe(true);
-    // Browsers move focus off a disabled control.
-    {
-      const b = document.activeElement;
-      b.disabled = false;
-      b.blur();
-      b.disabled = true;
-    }
-    await vi.waitFor(() => expect(T.allClips(env.store.project).some((c) => c.type === 'audio')).toBe(true));
-    const audio = T.allClips(env.store.project).find((c) => c.type === 'audio');
-    expect(audio.start).toBe(1 * US);
-    await vi.waitFor(() => expect(clip().duration).toBe(2.5 * US));
-    expect(globalThis.puter.ai.txt2speech).toHaveBeenCalledWith('Hello world', expect.any(Object));
-    expect(env.store.selected.clip.id).toBe(env.text.id);
-    // Focus is back on the button.
-    await vi.waitFor(() => expect(document.activeElement.textContent).toBe('Add as audio clip'));
-    expect(document.activeElement.closest('.text-speech')).toBeTruthy();
-    fetchSpy.mockRestore();
-  });
 });
 
 describe('title templates', () => {
@@ -359,7 +312,7 @@ describe('text assets panel', () => {
     const panel = textAssets(env.ctx);
     document.body.append(panel.el);
     const cats = [...panel.el.querySelectorAll('.asset-cat')].map((b) => b.textContent);
-    expect(cats).toEqual(['Default text', 'Styles', 'Effects', 'Templates', 'Write with AI']);
+    expect(cats).toEqual(['Default text', 'Styles', 'Effects', 'Templates']);
     expect(panel.el.querySelector('.tile-label').textContent).toBe('Default text');
     const search = panel.el.querySelector('.asset-search');
     search.value = 'neon';

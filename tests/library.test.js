@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { Library, AutoSaver, STALL_MS } from '../src/storage/library.js';
+import { Library } from '../src/storage/library.js';
+import { AutoSaver, STALL_MS } from '../src/storage/auto-saver.js';
 import { memoryBackend } from '../src/storage/backends.js';
 import { EditorStore } from '../src/model/store.js';
 import { createProject } from '../src/model/project.js';

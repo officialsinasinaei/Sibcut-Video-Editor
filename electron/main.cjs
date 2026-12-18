@@ -4,7 +4,7 @@ const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell, session } = require('electron');
 const { registerStorageIpc } = require('./storage-ipc.cjs');
-const { registerMediaIpc } = require('./media-ipc.cjs');
+const { registerMediaIpc, allowProjectMediaPaths } = require('./media-ipc.cjs');
 const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
 const { registerExportStreamIpc } = require('./export-stream.cjs');
 const { registerUpdaterIpc } = require('./updater.cjs');
@@ -255,30 +255,6 @@ function createMainWindow() {
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol === 'https:' && (parsed.hostname === 'puter.com' || parsed.hostname.endsWith('.puter.com'))) {
-        return {
-          action: 'allow',
-          overrideBrowserWindowOptions: {
-            parent: win,
-            modal: true,
-            width: 480,
-            height: 680,
-            autoHideMenuBar: true,
-            title: 'Sign in to Puter',
-            webPreferences: {
-              contextIsolation: true,
-              nodeIntegration: false,
-              sandbox: true,
-              webSecurity: true,
-            },
-          },
-        };
-      }
-    } catch {
-      /* ignore invalid URL */
-    }
     if (/^https?:\/\//i.test(url)) {
       shell.openExternal(url).catch(() => {});
     }
@@ -363,14 +339,20 @@ function registerIpcHandlers() {
     return { ok: false, filePath };
   });
 
-  storageHandlers = registerStorageIpc(ipcMain);
   mediaHandlers = registerMediaIpc(ipcMain);
+  storageHandlers = registerStorageIpc(ipcMain, {
+    onProjectRead: (content) => allowProjectMediaPaths(mediaHandlers, content),
+  });
   ffmpegExportManager = registerFfmpegExportIpc({ ipcMain, app, dialog, BrowserWindow });
   exportStreamManager = registerExportStreamIpc({ ipcMain, BrowserWindow });
   registerUpdaterIpc({ ipcMain, app, dialog, getMainWindow: () => mainWindow });
   cutoutController = registerCutoutIpc({ ipcMain, app });
 
-  ipcMain.handle('sibcut:launch-consume-pending', () => launchCoordinator.consumePending());
+  ipcMain.handle('sibcut:launch-consume-pending', () => {
+    const pending = launchCoordinator.consumePending();
+    for (const p of pending?.mediaPaths || []) mediaHandlers?.allowPath?.(p);
+    return pending;
+  });
 
   ipcMain.handle('sibcut:launch-read-media', async (_event, filePath) => {
     if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
@@ -380,12 +362,16 @@ function registerIpcHandlers() {
     if (!classified || classified.kind !== 'media') {
       throw new Error(`Unsupported media file: ${path.basename(filePath)}`);
     }
+    const resolved = path.resolve(filePath);
     try {
-      const buf = await fs.promises.readFile(filePath);
+      const st = await fs.promises.stat(resolved);
+      if (!st.isFile()) return null;
+      mediaHandlers?.allowPath?.(resolved);
       return {
-        name: path.basename(filePath),
-        bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
-        mimeType: getMimeTypeForPath(filePath),
+        name: path.basename(resolved),
+        filePath: resolved,
+        size: st.size,
+        mimeType: getMimeTypeForPath(resolved),
       };
     } catch (err) {
       if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
@@ -415,6 +401,7 @@ if (!gotLock) {
       cwd: workingDirectory || process.cwd(),
     });
     launchCoordinator.dispatchOrQueue(parsed, (request) => {
+      for (const p of request?.mediaPaths || []) mediaHandlers?.allowPath?.(p);
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('sibcut:launch-open', request);
       }
@@ -458,6 +445,10 @@ if (!gotLock) {
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
     });
+  });
+
+  app.on('before-quit', () => {
+    void mediaHandlers?.closeAllHandles?.();
   });
 
   app.on('window-all-closed', () => {

@@ -7,10 +7,6 @@ vi.mock('../src/ui/home.js', () => ({ Home: class {
   constructor(root, options) { this.options = options; state.homes.push(this); root.textContent = 'Home'; }
   dispose() { this._disposed = true; }
 } }));
-vi.mock('../src/ui/review/review-page.js', () => ({ ReviewPage: class {
-  constructor(root, options) { Object.assign(this, options); root.textContent = 'Review'; }
-  dispose() {}
-} }));
 vi.mock('../src/ui/editor.js', () => ({ Editor: class {
   constructor(root, options) {
     Object.assign(this, options);
@@ -80,22 +76,6 @@ describe('overlapping project navigation', () => {
     expect(state.editors[0].dispose).not.toHaveBeenCalled();
     expect(document.querySelector('.toast.error')).toBeNull();
   });
-  it('keeps a review link opened while the project is still loading', async () => {
-    const slow = deferred();
-    const a = opened('A');
-    state.library.openForEditing.mockReturnValue(slow.promise);
-    const first = state.homes.at(-1).options.onOpen('A');
-    history.replaceState(null, '', '#review=review123&server=example.puter.work');
-    window.dispatchEvent(new Event('hashchange'));
-    await vi.waitFor(() => expect(document.getElementById('app').textContent).toBe('Review'));
-    slow.resolve(a);
-    await first;
-    expect(document.getElementById('app').textContent).toBe('Review');
-    expect(location.hash).toContain('review=review123');
-    expect(a.claim.release).toHaveBeenCalledTimes(1);
-    expect(state.editors).toHaveLength(0);
-  });
-
   it('does not open a newly created project over a newer navigation', async () => {
     const slow = deferred();
     state.library.createProject.mockReturnValue(slow.promise);

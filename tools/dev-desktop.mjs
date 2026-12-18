@@ -15,17 +15,6 @@ function runNode(script, args = [], env = process.env) {
   });
 }
 
-function runAndWait(script, args = []) {
-  return new Promise((resolve, reject) => {
-    const child = runNode(script, args);
-    child.on('error', reject);
-    child.on('exit', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`${path.basename(script)} exited with code ${code}`));
-    });
-  });
-}
-
 async function waitForServer(url, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -41,8 +30,6 @@ async function waitForServer(url, timeoutMs = 30_000) {
 }
 
 async function main() {
-  await runAndWait(VITE_BIN, ['build', '--config', 'vite.worker.config.js']);
-
   const vite = runNode(VITE_BIN, ['--host', '127.0.0.1', '--port', '5517', '--strictPort']);
   let shuttingDown = false;
   const cleanup = () => {

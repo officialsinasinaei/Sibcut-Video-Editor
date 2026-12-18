@@ -44,7 +44,7 @@ describe('home screen', () => {
     expect(ratios).toEqual(['16:9', '9:16', '1:1', '4:3', '3:4', '4:5', '21:9']);
     expect(root.querySelectorAll('.tpl-strip .tpl-card').length).toBe(6);
     expect(titles()).toEqual(['Holiday']);
-    expect(root.querySelector('.side-user').textContent).toBe('sam');
+    expect(root.querySelector('.side-user').textContent).toBe('Browser storage');
     expect(root.querySelector('.storage-usage').textContent).toContain('1 project');
   });
 

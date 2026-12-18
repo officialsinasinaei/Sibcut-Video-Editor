@@ -60,25 +60,31 @@ export async function handleDesktopLaunchRequest(request, deps = {}) {
 
   const mediaItems = items.filter((item) => item.kind === 'media');
   const files = [];
+  const mediaPaths = [];
   for (const item of mediaItems) {
     try {
       const loaded = await launch.readMediaFile(item.filePath);
-      if (!loaded || !loaded.bytes) {
+      if (!loaded || (!loaded.bytes && !loaded.filePath)) {
         toast(`Couldn't find ${fileBaseName(item.filePath) || item.filePath}.`, { kind: 'error' });
         continue;
       }
-      const name = loaded.name || fileBaseName(item.filePath) || 'media';
-      const bytes = loaded.bytes instanceof Uint8Array ? loaded.bytes : new Uint8Array(loaded.bytes);
-      files.push(new File([bytes], name, { type: loaded.mimeType || '' }));
+      if (loaded.bytes) {
+        const name = loaded.name || fileBaseName(item.filePath) || 'media';
+        const bytes = loaded.bytes instanceof Uint8Array ? loaded.bytes : new Uint8Array(loaded.bytes);
+        files.push(new File([bytes], name, { type: loaded.mimeType || '' }));
+      } else {
+        mediaPaths.push(loaded.filePath);
+      }
     } catch (err) {
       toast(err?.message || `Couldn't open ${fileBaseName(item.filePath) || 'the media file'}.`, { kind: 'error' });
     }
   }
 
-  if (!files.length) return null;
+  const total = files.length + mediaPaths.length;
+  if (!total) return null;
 
-  await createProject({ ratio: 'original' }, files);
-  return { kind: 'media', fileCount: files.length };
+  await createProject({ ratio: 'original' }, [...mediaPaths, ...files]);
+  return { kind: 'media', fileCount: total };
 }
 
 /**

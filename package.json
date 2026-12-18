@@ -1,7 +1,7 @@
 {
   "name": "video-studio",
   "version": "1.0.0",
-  "description": "Video Studio: a multi-track video editor on Puter. Timeline editing, text, effects, transitions, filters, keyframes, captions and export, stored in your own cloud.",
+  "description": "Sibcut: a local-first Windows desktop multi-track video editor. Timeline editing, text, effects, transitions, filters, keyframes, captions, AI cutout, and export.",
   "type": "module",
   "main": "electron/main.cjs",
   "private": true,
@@ -10,14 +10,13 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "dev": "npm run build:worker && vite",
+    "dev": "vite",
     "dev:desktop": "node tools/dev-desktop.mjs",
-    "build": "npm run build:worker && vite build",
+    "build": "vite build",
     "build:desktop:dir": "node tools/check-desktop-lock.mjs && npm run build && electron-builder --win --x64 --dir",
     "build:desktop:nsis": "node tools/check-desktop-lock.mjs && npm run build && electron-builder --win nsis --x64 --publish never",
     "build:desktop:release": "npm run build && electron-builder --win nsis --x64 --publish always",
     "fetch:ffmpeg": "node tools/fetch-ffmpeg.mjs",
-    "build:worker": "vite build --config vite.worker.config.js",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",

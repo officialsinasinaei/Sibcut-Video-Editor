@@ -117,7 +117,7 @@ function mediaCacheRow(library) {
       () => (usage.textContent = 'Could not read the media copies.'),
     );
   del.addEventListener('click', async () => {
-    const ok = await confirmDialog({ title: 'Delete media copies?', message: 'Media is downloaded from your Puter cloud again when a project needs it. Your media and projects are not changed.', confirm: 'Delete', danger: true });
+    const ok = await confirmDialog({ title: 'Delete media copies?', message: 'Cached media copies will be rebuilt when needed. Your original media and projects are not changed.', confirm: 'Delete', danger: true });
     if (!ok) return;
     del.disabled = true;
     const n = await library.clearCache().catch(() => 0);
@@ -125,7 +125,7 @@ function mediaCacheRow(library) {
     refresh();
   });
   refresh();
-  return h('div.pref-row', h('span.pref-label', 'Media copies', h('span.pref-hint', 'Copies of your cloud media kept on this device so projects open faster.'), usage), h('span.pref-ctl', del));
+  return h('div.pref-row', h('span.pref-label', 'Media copies', h('span.pref-hint', 'Cached copies of media kept on this device so projects open faster.'), usage), h('span.pref-ctl', del));
 }
 
 export function openPreferences(ctx) {

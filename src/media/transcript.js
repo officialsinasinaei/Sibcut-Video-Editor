@@ -293,10 +293,10 @@ export function parseJsonArray(reply, expected) {
 }
 
 /**
- * Translate lines with Puter AI chat, in batches, keeping order and count.
- * chat is injectable for tests.
+ * Translate lines with an injected chat function, in batches, keeping order and count.
  */
-export async function translateLines(lines, language, { chat = (p) => puter.ai.chat(p), batch = 40, signal, onProgress } = {}) {
+export async function translateLines(lines, language, { chat, batch = 40, signal, onProgress } = {}) {
+  if (typeof chat !== 'function') throw new Error('Translation provider is not configured.');
   const out = [];
   for (let i = 0; i < lines.length; i += batch) {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
@@ -316,9 +316,10 @@ export async function translateLines(lines, language, { chat = (p) => puter.ai.c
 
 /**
  * Key words per caption line (word indexes, see model/text-marks.js), via
- * Puter AI chat: the words a viewer should notice, at most a few per line.
+ * an injected chat function: the words a viewer should notice, at most a few per line.
  */
-export async function keywordsForLines(lines, { chat = (p) => puter.ai.chat(p), batch = 60 } = {}) {
+export async function keywordsForLines(lines, { chat, batch = 60 } = {}) {
+  if (typeof chat !== 'function') throw new Error('Keyword provider is not configured.');
   const out = [];
   for (let i = 0; i < lines.length; i += batch) {
     const part = lines.slice(i, i + batch);
@@ -343,8 +344,9 @@ export async function keywordsForLines(lines, { chat = (p) => puter.ai.chat(p), 
   return out;
 }
 
-/** One emoji (or '') per caption line that fits its mood, via Puter AI chat. */
-export async function emojiForLines(lines, { chat = (p) => puter.ai.chat(p), batch = 60 } = {}) {
+/** One emoji (or '') per caption line that fits its mood, via an injected chat function. */
+export async function emojiForLines(lines, { chat, batch = 60 } = {}) {
+  if (typeof chat !== 'function') throw new Error('Emoji provider is not configured.');
   const out = [];
   for (let i = 0; i < lines.length; i += batch) {
     const part = lines.slice(i, i + batch);

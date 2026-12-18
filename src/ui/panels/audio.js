@@ -1,7 +1,7 @@
 /**
  * Audio tab: original music beds and sound effects (both synthesized on
  * this device, with favorites), the project's audio files, audio from
- * videos, voiceover recording and text to speech.
+ * videos, and voiceover recording.
  */
 import { h } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
@@ -12,8 +12,6 @@ import { SFX, SFX_BY_ID, SFX_GROUPS, renderSfx } from '../../media/sfx.js';
 import { MUSIC, MUSIC_BY_ID, musicDuration } from '../../media/music.js';
 import { musicSamples, musicBlob } from '../../media/music-render.js';
 import { encodeWav } from '../../media/wav.js';
-import { TTS_VOICES, TTS_MAX, aiAvailable, synthesize, addSpeechToTimeline } from '../../media/tts.js';
-import { segmented } from '../controls.js';
 import { toast } from '../dialog.js';
 import { prefs, setPref } from '../prefs.js';
 import { openVoiceoverDialog } from '../voiceover-dialog.js';
@@ -338,187 +336,12 @@ function voiceoverPanel(ctx) {
   return h('div.audio-feature', emptyState('mic', 'Record a voiceover', 'Talk over your video while it plays. The recording is added to an audio track at the playhead.', btn));
 }
 
-function signInHint(ctx, what) {
-  const btn = ctx.account?.onSignIn ? h('button.btn.primary', { type: 'button', onclick: () => ctx.account.onSignIn() }, icon('cloud', 16), 'Sign in to Puter') : null;
-  return emptyState('user', `Sign in to use ${what}`, `${what[0].toUpperCase()}${what.slice(1)} runs on Puter AI, so it needs a Puter account.`, btn);
-}
-
-/**
- * Text to speech form. Also reads a selected text clip aloud and puts the
- * speech where that clip starts.
- */
-function ttsPanel(ctx) {
-  const { store } = ctx;
-  if (!aiAvailable(ctx)) return { el: signInHint(ctx, 'text to speech') };
-  let voice = TTS_VOICES.some((v) => v.id === prefs().ttsVoice) ? prefs().ttsVoice : TTS_VOICES[0].id;
-  let fromClip = null; // { id, start } when the text came from a clip
-  let job = null, disposed = false;
-  let audio = null, audioUrl = null, previewSource = null;
-  const context = () => JSON.stringify([store.project.id, store.project.timelineId, ...(store.nest || []).map((f) => f.id)]);
-
-  const text = h('textarea#tts-text.textarea.tts-text', { maxLength: TTS_MAX, rows: 5, placeholder: 'Type or paste what should be read aloud', 'aria-describedby': 'tts-count', dir: 'auto' });
-  const count = h('span#tts-count.tts-count', `0 / ${TTS_MAX}`);
-  const useClip = h('button.btn.small.ghost', { type: 'button' }, icon('text', 14), 'Use selected text');
-  const voices = segmented({
-    label: 'Voice',
-    className: 'voice-grid',
-    options: TTS_VOICES.map((v) => ({ value: v.id, label: v.label })),
-    value: voice,
-    onChange: (v) => {
-      voice = v;
-      setPref('ttsVoice', v);
-    },
-  });
-  const previewBtn = h('button.btn', { type: 'button' }, icon('play', 16), 'Preview');
-  const addBtn = h('button.btn.primary', { type: 'button' }, icon('plus', 16), 'Add to timeline');
-  const cancelBtn = h('button.btn', { type: 'button', hidden: true }, 'Cancel speech');
-  const status = h('p.tts-status', { role: 'status' });
-  const where = h('p.field-hint.tts-where');
-
-  const update = () => {
-    count.textContent = `${text.value.length} / ${TTS_MAX}`;
-    const empty = !text.value.trim();
-    previewBtn.disabled = !audio && (Boolean(job) || empty);
-    addBtn.disabled = Boolean(job) || empty;
-    cancelBtn.hidden = !job;
-    const sel = store.selected?.clip;
-    useClip.disabled = !(sel && sel.type === 'text');
-    where.textContent = fromClip ? `Speech will start where the selected text starts (${clock(fromClip.start)}).` : 'Speech is added at the playhead.';
-  };
-  text.addEventListener('input', update);
-  useClip.addEventListener('click', () => {
-    const sel = store.selected?.clip;
-    if (!sel || sel.type !== 'text') return;
-    text.value = sel.text.slice(0, TTS_MAX);
-    fromClip = { id: sel.id, start: sel.start, source: context() };
-    update();
-    text.focus();
-  });
-
-  const current = (task) => !disposed && job === task && !task.controller.signal.aborted && context() === task.source;
-  function finish(task) {
-    if (job !== task) return;
-    const hadFocus = document.activeElement === cancelBtn;
-    job = null;
-    update();
-    if (hadFocus && !disposed) (task.trigger.disabled ? text : task.trigger).focus();
-  }
-  function stopAudio(expected = audio) {
-    if (!expected || audio !== expected) return;
-    expected.pause();
-    URL.revokeObjectURL(audioUrl);
-    audio = audioUrl = previewSource = null;
-    previewBtn.replaceChildren(icon('play', 16), 'Preview');
-    update();
-  }
-  function cancelJob(message = '') {
-    if (!job) return;
-    const task = job;
-    finish(task);
-    task.controller.abort();
-    if (task.kind === 'preview') stopAudio();
-    status.textContent = message;
-    if (message && !disposed) toast(message, { kind: 'info' });
-  }
-  const stopPreview = () => {
-    if (job?.kind === 'preview') cancelJob();
-    stopAudio();
-  };
-  cancelBtn.addEventListener('click', () => cancelJob('Speech cancelled.'));
-
-  async function run(kind) {
-    if (job || disposed || !text.value.trim()) return;
-    const task = {
-      controller: new AbortController(), source: context(), kind, words: text.value, voice,
-      start: (fromClip && findStart(store.project, fromClip.id)) ?? store.time,
-      trigger: kind === 'preview' ? previewBtn : addBtn,
-    };
-    job = task;
-    update();
-    status.replaceChildren(h('span.spinner'), 'Creating speech...');
-    const { signal } = task.controller;
-    try {
-      const blob = await synthesize(task.words, task.voice, { signal });
-      if (!current(task)) return;
-      if (kind === 'preview') {
-        status.replaceChildren();
-        audioUrl = URL.createObjectURL(blob);
-        const playing = new Audio(audioUrl);
-        audio = playing;
-        previewSource = task.source;
-        playing.addEventListener('ended', () => stopAudio(playing), { once: true });
-        previewBtn.replaceChildren(icon('stop', 16), 'Stop');
-        update();
-        await playing.play().catch(() => stopAudio(playing));
-      } else {
-        status.replaceChildren(h('span.spinner'), 'Adding to timeline...');
-        const clip = await addSpeechToTimeline(ctx, blob, task.words, { start: task.start, signal });
-        if (current(task)) status.textContent = clip ? 'Speech added to the timeline.' : '';
-      }
-    } catch (err) {
-      if (current(task) && err?.name !== 'AbortError') {
-        status.replaceChildren();
-        toast(err?.message || "Couldn't create the speech.", { kind: 'error' });
-      }
-    } finally {
-      finish(task);
-    }
-  }
-  previewBtn.addEventListener('click', () => {
-    if (audio) stopPreview();
-    else run('preview');
-  });
-  addBtn.addEventListener('click', () => {
-    if (job || disposed) return;
-    stopAudio();
-    run('add');
-  });
-
-  const offChange = store.on('change', () => {
-    if (!job && !audio && !fromClip) return;
-    const source = context();
-    if (job && job.source !== source) cancelJob('Speech cancelled because the open timeline changed.');
-    if (audio && previewSource !== source) stopAudio();
-    if (fromClip && fromClip.source !== source) {
-      fromClip = null;
-      update();
-    }
-  });
-  const offSel = store.on('select', update);
-  update();
-  const el = h('div.tts-panel',
-    h('div.field',
-      h('div.tts-label-row', h('label.field-label', { for: 'tts-text' }, 'Text'), useClip),
-      text,
-      count,
-    ),
-    h('div.field', h('span.field-label', { id: 'tts-voice-label' }, 'Voice'), voices.el),
-    h('div.tts-actions', previewBtn, addBtn, cancelBtn),
-    where,
-    status,
-  );
-  voices.el.setAttribute('aria-labelledby', 'tts-voice-label');
-  return { el, stop: stopPreview, dispose() {
-    disposed = true;
-    cancelJob();
-    stopAudio();
-    offSel();
-    offChange();
-  } };
-}
-
-function findStart(project, clipId) {
-  for (const t of project.tracks) for (const c of t.clips) if (c.id === clipId) return c.start;
-  return null;
-}
-
 export function audioTab(ctx) {
   const { store, actions } = ctx;
   // The timeline toolbar's microphone button opens the same dialog.
   ctx.openVoiceover ||= () => openVoiceoverDialog(ctx);
   const sfx = sfxPanel(ctx);
   const music = musicPanel(ctx);
-  let tts = null;
   let vo = null;
   const moodPref = () => (MOODS.includes(prefs().musicMood) ? prefs().musicMood : null);
   const matches = (text, q) => !q || text.toLowerCase().includes(q);
@@ -553,7 +376,7 @@ export function audioTab(ctx) {
       {
         id: 'create-group',
         label: 'Create',
-        children: [{ id: 'voiceover', label: 'Voiceover' }, { id: 'tts', label: 'Text to speech' }],
+        children: [{ id: 'voiceover', label: 'Voiceover' }],
       },
     ],
     menu: () => {
@@ -571,7 +394,6 @@ export function audioTab(ctx) {
     menuLabel: 'Filter by mood',
     menuActive: () => Boolean(moodPref()),
     render(cat, q) {
-      if (cat !== 'tts') tts?.stop?.();
       const menuBtn = layout?.el.querySelector('.asset-menu-btn');
       if (menuBtn) menuBtn.hidden = cat !== 'music';
       if (cat === 'favorites') return renderFavorites(q);
@@ -584,7 +406,6 @@ export function audioTab(ctx) {
         return sfx.render(SFX.filter((s) => (!group || s.group === group) && matches(s.label, q)), { hint: !group });
       }
       if (cat === 'voiceover') return (vo ||= voiceoverPanel(ctx));
-      if (cat === 'tts') return (tts ||= ttsPanel(ctx)).el;
       const assets = Object.values(store.project.assets)
         .filter((a) => (cat === 'yours' ? a.kind === 'audio' : a.kind === 'video' && a.hasAudio))
         .filter((a) => !q || a.name.toLowerCase().includes(q));
@@ -619,7 +440,6 @@ export function audioTab(ctx) {
   // Previews don't play on over the timeline or from a tab that is gone.
   const stopPreviews = () => {
     preview.stop();
-    tts?.stop?.();
   };
   const offPlay = ctx.player?.on?.('play', (e) => e?.playing && stopPreviews());
   return {
@@ -631,7 +451,6 @@ export function audioTab(ctx) {
       preview.stop();
       music.dispose();
       layout.dispose();
-      tts?.dispose?.();
     },
   };
 }

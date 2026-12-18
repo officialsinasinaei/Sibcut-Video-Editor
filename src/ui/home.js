@@ -1,7 +1,7 @@
 /**
- * Home screen: a sidebar (Home, Templates, Trash, account and storage) and
+ * Home screen: a sidebar (Home, Templates, Trash, and storage) and
  * three views. Home starts projects (blank by aspect ratio, from media, from
- * a template, from a project file or from a script with AI) and lists recent
+ * a template, or from a project file) and lists recent
  * projects with search, sort, grid or list view, rename, duplicate, export
  * and delete. Deleting
  * moves a project to the Trash, where it can be restored or deleted for good
@@ -19,13 +19,11 @@ import { createProjectFromTemplate } from '../storage/template-project.js';
 import { MEDIA_ACCEPT } from '../media/media-types.js';
 import { showMenu, menuButton } from './menu.js';
 import { confirmDialog, promptDialog, toast, installTooltips, openDialog } from './dialog.js';
-import { accountButton, themeMenuItems } from './topbar.js';
-import { settingsButton, userMenu } from './user-menu.js';
+import { accountButton } from './topbar.js';
 import { prefs, setPref } from './prefs.js';
 import { templateCard, templatesView, openTemplateDialog } from './home-templates.js';
 import { TemplatePreview } from './template-preview.js';
 import { appTitle, isDesktop, getDesktopProjectFiles } from '../desktop/bridge.js';
-import { backupProjectToPuter } from '../desktop/puter-auth.js';
 import { openSibcutProjectFile } from '../storage/desktop-project.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -201,56 +199,26 @@ export class Home {
     this.nav = h('nav.home-nav', { 'aria-label': 'Home sections' });
     this.usageEl = h('p.storage-usage');
     const backend = this.library.backend.kind;
-    const where = backend === 'puter'
-      ? [icon('cloudCheck', 16), 'Saved to your Puter cloud']
-      : backend === 'local'
-        ? [icon('drive', 16), isDesktop() ? 'Saved locally on this PC' : 'Saved in this browser only']
-        : [icon('alert', 16), 'Not saved: temporary storage'];
-    const user = this.account?.user;
-    const desktop = this.account?.env === 'desktop' || isDesktop();
-    const signInLabel = desktop ? 'Sign in to Puter' : 'Sign in to save to Puter';
-    const signIn = !user && this.account?.onSignIn
-      ? h('button.btn.small.primary.block', { type: 'button', onclick: () => this.account.onSignIn() }, icon('cloud', 14), signInLabel)
-      : null;
-    // Where puter.js has <puter-user-menu>, it holds the account at the top of the page, after Settings
-    // for the theme; the sidebar's account row stands down.
-    const sdkMenu = userMenu(this.account || {});
-    const accountBar = sdkMenu ? h('div.home-account', settingsButton(themeMenuItems), sdkMenu) : null;
-    const userLabel = h('span.side-user', user?.username || (desktop ? 'Local (Offline)' : 'Guest'));
-    const acctBtn = sdkMenu ? null : accountButton(this.account || {});
-    const accountRow = sdkMenu ? null : h('div.side-account', acctBtn, userLabel);
-    const storage = h('div.side-storage', h('p.storage-where', ...where), this.usageEl, signIn);
-    let currentSignIn = signIn;
-    this._offAccount?.();
-    this._offAccount = this.account?.onChange?.(() => {
-      if (this.disposed) return;
-      const u = this.account?.user;
-      userLabel.textContent = u?.username || (desktop ? 'Local (Offline)' : 'Guest');
-      if (!u && this.account?.onSignIn && !currentSignIn) {
-        currentSignIn = h('button.btn.small.primary.block', { type: 'button', onclick: () => this.account.onSignIn() }, icon('cloud', 14), signInLabel);
-        storage.append(currentSignIn);
-      } else if (u && currentSignIn) {
-        currentSignIn.remove();
-        currentSignIn = null;
-      }
-    });
-    this._disposeAcctBtn = () => acctBtn?._dispose?.();
+    const where = backend === 'local'
+      ? [icon('drive', 16), isDesktop() ? 'Saved locally on this PC' : 'Saved in this browser only']
+      : [icon('alert', 16), 'Not saved: temporary storage'];
+    const settingsBtn = accountButton();
+    const storage = h('div.side-storage', h('p.storage-where', ...where), this.usageEl);
+    const settingsRow = h('div.side-account', settingsBtn, h('span.side-user', isDesktop() ? 'Local workspace' : 'Browser storage'));
+    this._disposeAcctBtn = () => settingsBtn?._dispose?.();
     this.side = h('aside.home-side',
       h('div.side-brand', appIcon(26), h('span.brand-name', appTitle())),
       this.nav,
       h('div.side-spacer'),
       storage,
-      accountRow,
+      settingsRow,
     );
     // On phones the storage note moves under the content.
     this.mobileStorage = h('div.home-mobile-storage', h('p.storage-where', ...where.map((n) => (typeof n === 'string' ? n : n.cloneNode(true)))), h('p.storage-usage'));
     this.content = h('div.home-content');
-    this.mainEl = h('main#main.home-main', { tabindex: '-1' }, this.content, this.mobileStorage,
-      h('footer.home-footer', h('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Powered by Puter')),
-      this.importInput, this.bundleInput);
+    this.mainEl = h('main#main.home-main', { tabindex: '-1' }, this.content, this.mobileStorage, this.importInput, this.bundleInput);
     this.dropHint = h('div.home-drop', { 'aria-hidden': 'true' }, h('div.home-drop-box', icon('import', 28), h('strong', 'Drop to start'), h('span', 'Media opens in a new project. Project files are added to your projects.')));
-    const page = h('div.home', this.side, accountBar, this.mainEl, this.dropHint);
-    page.classList.toggle('has-user-menu', Boolean(accountBar));
+    const page = h('div.home', this.side, this.mainEl, this.dropHint);
     this.installDrop(page);
     this.root.replaceChildren(page);
     this.root.removeAttribute('aria-busy');
@@ -483,7 +451,6 @@ export class Home {
       { label: 'Rename', icon: 'pencil', onSelect: () => this.rename(p) },
       { label: 'Duplicate', icon: 'copy', onSelect: () => this.duplicate(p) },
       { label: 'Export project file', icon: 'download', onSelect: () => this.exportBundle(p) },
-      (this.account?.env === 'desktop' || isDesktop()) ? { label: 'Back up to Puter cloud', icon: 'cloud', onSelect: () => this.backupToPuter(p) } : null,
       'separator',
       { label: 'Move to Trash', icon: 'trash', danger: true, onSelect: () => this.remove(p) },
     ].filter(Boolean);
@@ -590,23 +557,6 @@ export class Home {
     });
   }
 
-  /** Script to video: the new project opens when it is ready. */
-  scriptToVideo() {
-    if (this.disposed) return Promise.resolve(null);
-    if (this._scriptOpening) return this._scriptOpening;
-    this._scriptOpening = import('./script-video.js')
-      .then(m => m.openScriptVideo(this, { onProject: (id) => this.onOpen(id) }))
-      .catch(err => {
-        if (!this.disposed) {
-          console.error(err);
-          toast("Couldn't open Script to video. Check your connection and try again.", { kind: 'error' });
-        }
-        return null;
-      })
-      .finally(() => { this._scriptOpening = null; });
-    return this._scriptOpening;
-  }
-
   /** A first cover from the template preview (the editor replaces it after editing). */
   async saveTemplateCover(tpl, id) {
     const pv = new TemplatePreview(tpl, { width: 480 });
@@ -711,26 +661,6 @@ export class Home {
     };
   }
 
-  async backupToPuter(p) {
-    let pr = null;
-    try {
-      const res = await backupProjectToPuter(this.library, p.id, {
-        account: this.account,
-        onProgress: ({ done, total, name }) => {
-          if (!pr) pr = this.progress('Back up to Puter cloud', `Packing ${p.name}...`);
-          pr.set(done, total, name ? `Packing ${name}...` : 'Uploading to Puter...');
-        },
-      });
-      pr?.close();
-      if (!res.ok) return;
-      if (res.missing?.length) toast(`${res.missing.length} file${res.missing.length === 1 ? ' was' : 's were'} missing and left out: ${fewNames(res.missing)}`, { kind: 'error' });
-      toast(`Backed up ${res.fileName} to Puter cloud`, { kind: 'success' });
-    } catch (err) {
-      pr?.close();
-      toast(`Could not back up to Puter: ${err?.message || err}`, { kind: 'error' });
-    }
-  }
-
   async exportBundle(p) {
     const pr = this.progress('Export project file', `Packing ${p.name}...`);
     let res;
@@ -749,44 +679,10 @@ export class Home {
     this.deliver(res);
   }
 
-  /** Download the file, or offer to save it to Puter when signed in. */
+  /** Download the project bundle file. */
   deliver({ blob, fileName }) {
-    const canSave = this.library.backend.kind === 'puter' && typeof puter !== 'undefined';
-    if (!canSave) {
-      downloadBlob(blob, fileName);
-      toast(`Downloaded ${fileName}`, { kind: 'success' });
-      return;
-    }
-    const status = h('p.dialog-text', { role: 'status' }, `${fileName} (${formatSize(blob.size)})`);
-    const dl = h('button.btn', { type: 'button' }, icon('download', 16), 'Download');
-    const save = h('button.btn.primary', { type: 'button' }, icon('cloud', 16), 'Save to Puter');
-    const d = openDialog({ title: 'Project file ready', body: status, actions: [dl, save], className: 'small' });
-    dl.addEventListener('click', () => {
-      downloadBlob(blob, fileName);
-      d.close();
-    });
-    save.addEventListener('click', async () => {
-      save.disabled = true;
-      // Puter's file picker never answers when it is dismissed: the button comes back when
-      // this window has focus again, so the file can still be saved.
-      const back = () => (save.disabled = false);
-      if (puter.ui?.showSaveFilePicker) window.addEventListener('focus', back, { once: true });
-      try {
-        let item;
-        if (puter.ui?.showSaveFilePicker) item = await puter.ui.showSaveFilePicker(blob, fileName);
-        else {
-          const user = this.account?.user || (await puter.auth.getUser());
-          item = await puter.fs.write(`/${user.username}/Documents/${fileName}`, blob, { dedupeName: true, createMissingParents: true, overwrite: false });
-        }
-        toast(`Saved to ${item?.path || item?.name || 'Puter'}`, { kind: 'success' });
-        d.close();
-      } catch (err) {
-        toast(`Could not save to Puter: ${err?.message || err}`, { kind: 'error' });
-        save.disabled = false;
-      } finally {
-        window.removeEventListener('focus', back);
-      }
-    });
+    downloadBlob(blob, fileName);
+    toast(`Downloaded ${fileName}`, { kind: 'success' });
   }
 
   async importBundles(files) {

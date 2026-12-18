@@ -5,7 +5,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 import { desktopBackend, desktopStorageAvailable } from '../src/storage/backends.js';
-import { Library, AutoSaver } from '../src/storage/library.js';
+import { Library } from '../src/storage/library.js';
+import { AutoSaver } from '../src/storage/auto-saver.js';
 import { openSibcutProjectFile, saveSibcutProjectFileAs, serializeSibcutProject } from '../src/storage/desktop-project.js';
 import { createProject } from '../src/model/project.js';
 import { EditorStore } from '../src/model/store.js';

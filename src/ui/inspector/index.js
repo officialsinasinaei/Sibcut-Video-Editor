@@ -1,7 +1,6 @@
 /**
  * Details panel (right): properties of the selection, with top tabs per
- * clip type (Video, Audio, Speed, Animation, Effects, Style, Color; Text,
- * Speech; Avatar; ...), the
+ * clip type (Video, Audio, Speed, Animation, Effects, Style, Color; Text; ...), the
  * selected transition, several clips, or the project when nothing is
  * selected.
  *
@@ -21,7 +20,6 @@ import { voiceTab } from './voice.js';
 import { animationTab } from './animation.js';
 import { adjustTab } from './adjust.js';
 import { textTab } from './text.js';
-import { speechTab } from './text-speech.js';
 import { stickerTab } from './sticker.js';
 import { effectTab } from './effect.js';
 import { clipEffectsTab } from './clip-effects.js';
@@ -32,7 +30,6 @@ import { multiView } from './multi.js';
 import { compoundTab } from './compound.js';
 import { groupMotionTab, inheritedPaths } from './group-motion.js';
 import { multicamTab } from './multicam.js';
-import { avatarTab } from './avatar.js';
 import { stylizeTab } from './stylize.js';
 import { angleTracks } from '../../model/multicam.js';
 import { maskEdit } from '../mask-edit-state.js';
@@ -47,14 +44,12 @@ const TABS = {
   animation: { label: 'Animation', make: animationTab },
   adjust: { label: 'Color', make: adjustTab },
   text: { label: 'Text', make: textTab },
-  speech: { label: 'Speech', make: speechTab },
   sticker: { label: 'Graphic', make: stickerTab },
   effect: { label: 'Effect', make: effectTab },
   clipfx: { label: 'Effects', make: clipEffectsTab },
   filter: { label: 'Filter', make: filterClipTab },
   compound: { label: 'Compound', make: compoundTab },
   multicam: { label: 'Angles', make: multicamTab },
-  avatar: { label: 'Avatar', make: avatarTab },
   stylize: { label: 'Style', make: stylizeTab },
 };
 
@@ -85,11 +80,11 @@ function baseTabsFor(project, clip) {
     case 'audio':
       return ['audio', 'voice', 'speed'];
     case 'text':
-      return ['text', 'animation', 'clipfx', 'speech'];
+      return ['text', 'animation', 'clipfx'];
     case 'sticker':
       return ['sticker', 'animation', 'clipfx'];
     case 'avatar':
-      return ['avatar', 'animation', 'clipfx'];
+      return ['animation', 'clipfx'];
     case 'effect':
       return ['effect'];
     case 'filter':
