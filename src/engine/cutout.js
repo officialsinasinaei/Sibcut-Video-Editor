@@ -49,6 +49,7 @@ export function computeDynamicBudget({ totalMemMB = 0, freeMemMB = 0 } = {}) {
 
 const MAX_FRAME_STEP = 0.25;
 const SHOT_CUT_THRESHOLD = 0.14;
+const MAX_RECENT_COHERENT = 16;
 
 let nextPacketVersion = 1;
 
@@ -142,6 +143,7 @@ export class MatteCache {
     this.viewBytes = 0;
     this.alphas = new Map(); // assetFrameKey -> { key, assetId, frameIdx, frameKey, sec, w, h, modelAlpha, thumb, inferenceMs, byteLength }
     this._alphaIndex = new PlayheadIndex();
+    this._recentAlphaByAsset = new Map(); // assetId -> bounded recent keys (max MAX_RECENT_COHERENT)
     this.entries = new Map(); // clipId -> per-clip state & lazy stabilized/stroked view cache
     this.input = null;
     this.inputCtx = null;
@@ -193,6 +195,7 @@ export class MatteCache {
         views: new Map(), // assetFrameKey -> { key, smooth, strokesRef, smoothed, stroked, bytes, version, prevSmoothedRef, byteLength }
         ov: null,
         ovFor: null,
+        ovBytes: 0,
         session: createMatteSession(),
         inFlight: null,
         pending: null,
@@ -215,11 +218,25 @@ export class MatteCache {
     return this.inputCtx;
   }
 
+  _recordRecentAlpha(assetId, key) {
+    const aid = assetId || 'default';
+    let list = this._recentAlphaByAsset.get(aid);
+    if (!list) {
+      list = [];
+      this._recentAlphaByAsset.set(aid, list);
+    }
+    const existing = list.indexOf(key);
+    if (existing >= 0) list.splice(existing, 1);
+    list.push(key);
+    if (list.length > MAX_RECENT_COHERENT) list.shift();
+  }
+
   _touchAlpha(entry) {
     if (!entry || !this.alphas.has(entry.key)) return;
     this.alphas.delete(entry.key);
     this.alphas.set(entry.key, entry);
     this._alphaIndex.touch(entry.key, entry.assetId);
+    this._recordRecentAlpha(entry.assetId, entry.key);
   }
 
   _deleteView(e, key) {
@@ -258,14 +275,30 @@ export class MatteCache {
   }
 
   _enforceBudget(keepKey = null) {
-    // Bound compact alpha tier using O(1) amortized playhead-partitioned index.
-    while ((this.alphaBytes > this.maxAlphaBytes || this.totalBytes > this.maxBytes) && this.alphas.size > 1) {
+    const alphaHigh = this.maxAlphaBytes;
+    const totalHigh = this.maxBytes;
+    if (this.alphaBytes <= alphaHigh && this.totalBytes <= totalHigh) return;
+    // First bring cache strictly within 100% budget.
+    while ((this.alphaBytes > alphaHigh || this.totalBytes > totalHigh) && this.alphas.size > 1) {
+      const evictKey = this._pickEvictAlphaKey(keepKey);
+      if (!evictKey) break;
+      this._deleteAlphaKey(evictKey);
+    }
+    // Evict down to an 85% low-watermark when entries are small relative to budget
+    // to keep headroom clean and prevent 99.9% <-> 100% thrashing.
+    const alphaLow = Math.floor(alphaHigh * 0.85);
+    const totalLow = Math.floor(totalHigh * 0.85);
+    const avgEntry = this.alphas.size ? this.alphaBytes / this.alphas.size : 0;
+    const useLowWatermark = avgEntry > 0 && avgEntry <= totalHigh * 0.1;
+    const targetAlpha = useLowWatermark ? alphaLow : alphaHigh;
+    const targetTotal = useLowWatermark ? totalLow : totalHigh;
+    while ((this.alphaBytes > targetAlpha || this.totalBytes > targetTotal) && this.alphas.size > 1) {
       const evictKey = this._pickEvictAlphaKey(keepKey);
       if (!evictKey) break;
       this._deleteAlphaKey(evictKey);
     }
     // If clip view buffers still overflow, prune oldest frame views across clips.
-    while (this.totalBytes > this.maxBytes) {
+    while (this.totalBytes > targetTotal) {
       let pruned = false;
       for (const e of this.entries.values()) {
         for (const k of e.views.keys()) {
@@ -274,7 +307,7 @@ export class MatteCache {
           pruned = true;
           break;
         }
-        if (this.totalBytes <= this.maxBytes) break;
+        if (this.totalBytes <= targetTotal) break;
       }
       if (!pruned) break;
     }
@@ -285,6 +318,7 @@ export class MatteCache {
     al.byteLength = (al.modelAlpha?.byteLength || 0) + (al.thumb?.byteLength || 0);
     this.alphas.set(al.key, al);
     this._alphaIndex.add(al.key, al.assetId, al.frameIdx);
+    this._recordRecentAlpha(al.assetId, al.key);
     this.alphaBytes += al.byteLength;
     this._enforceBudget(al.key);
   }
@@ -293,6 +327,10 @@ export class MatteCache {
     e.session.dispose();
     for (const k of Array.from(e.views.keys())) this._deleteView(e, k);
     e.lastCoherentByAsset.clear();
+    if (e.ovBytes) {
+      this.viewBytes = Math.max(0, this.viewBytes - e.ovBytes);
+      e.ovBytes = 0;
+    }
     e.ov = null;
     e.ovFor = null;
     this.entries.delete(id);
@@ -347,6 +385,7 @@ export class MatteCache {
   /** Forget cached mattes for an asset when its media file or proxy changes. */
   invalidateAsset(assetId) {
     if (!assetId) return;
+    this._recentAlphaByAsset.delete(assetId);
     const keys = this._alphaIndex.keysForSource(assetId);
     if (!keys) return;
     for (const k of Array.from(keys)) this._deleteAlphaKey(k);
@@ -437,8 +476,11 @@ export class MatteCache {
 
     if (needsStroked) {
       if (e.ovFor !== strokes || e.ov?.length !== len) {
+        const oldOv = e.ovBytes || 0;
         e.ov = strokeOverride(strokes, al.w, al.h, aw / (ah || 1));
         e.ovFor = strokes;
+        e.ovBytes = e.ov?.byteLength || 0;
+        this.viewBytes = Math.max(0, this.viewBytes + (e.ovBytes - oldOv));
       }
       const ov = e.ov;
       const dst = v.stroked && v.stroked.length === len ? v.stroked : (v.stroked = new Uint8Array(len));
@@ -551,14 +593,14 @@ export class MatteCache {
       const tailHit = tryKey(tail);
       if (tailHit) return tailHit;
     }
-    const keys = this._alphaIndex.keysForSource(aid);
-    if (!keys) return null;
-    let bestKey = null;
-    for (const k of keys) {
-      const al = this.alphas.get(k);
-      if (al && resolveFrameCanvas?.(aid, al.frameIdx)?.canvas) bestKey = k;
+    const recent = this._recentAlphaByAsset.get(aid);
+    if (recent?.length) {
+      for (let i = recent.length - 1; i >= 0; i--) {
+        const hit = tryKey(recent[i]);
+        if (hit) return hit;
+      }
     }
-    return bestKey ? tryKey(bestKey) : null;
+    return null;
   }
 
   /**
@@ -753,6 +795,7 @@ export class MatteCache {
     for (const [id, e] of Array.from(this.entries.entries())) this._disposeEntry(id, e);
     for (const key of Array.from(this.alphas.keys())) this._deleteAlphaKey(key);
     this._alphaIndex.clear();
+    this._recentAlphaByAsset.clear();
     this.alphaBytes = 0;
     this.viewBytes = 0;
   }

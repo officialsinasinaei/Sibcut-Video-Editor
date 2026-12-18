@@ -343,4 +343,59 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
     expect(cache.hasAlpha('a1', 53)).toBe(false);
     cache.dispose();
   });
+
+  it('evicts down to 85% low-watermark when hitting 100%, bounds getCoherentAlphaPacket lookup, and accounts e.ov bytes in viewBytes', async () => {
+    const { w, h } = makeFakeCache();
+    // 512x512 alpha + 192B thumb = 262,336 B. 20 entries ≈ 5.25 MB, budget = 5 MB.
+    const maxBytes = 5 * 1024 * 1024;
+    const cache = new MatteCache({ maxBytes });
+    cache.input = { width: w, height: h };
+    cache.inputCtx = { getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4) }) };
+    cache.inputW = w;
+    cache.inputH = h;
+
+    segMocks.segmentFrame.mockImplementation(async () => ({
+      bytes: new Uint8Array(w * h).fill(180),
+      width: w,
+      height: h,
+      inferenceMs: 2,
+    }));
+
+    const layer = { kind: 'media', clip: { id: 'c1', cutout: { feather: 25, shrink: 0, smooth: 0 } } };
+    let sawEvictionDrop = false;
+    let prevBytes = 0;
+    for (let i = 0; i < 21; i++) {
+      await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: { width: 32, height: 32 }, ownsSourceCanvas: false, sec: i / 30, frameIdx: i });
+      if (cache.totalBytes < prevBytes) {
+        // The moment eviction triggered after crossing 100%, budget must drop to <= 85% low-watermark.
+        expect(cache.totalBytes).toBeLessThanOrEqual(Math.floor(maxBytes * 0.85));
+        sawEvictionDrop = true;
+      }
+      prevBytes = cache.totalBytes;
+    }
+    expect(sawEvictionDrop).toBe(true);
+    expect(cache.totalBytes).toBeLessThanOrEqual(maxBytes);
+
+    // getCoherentAlphaPacket must NOT scan all alphas when none match resolveFrameCanvas.
+    let resolveCalls = 0;
+    const miss = cache.getCoherentAlphaPacket('c1', 'a1', () => { resolveCalls++; return null; }, layer, { width: 32, height: 32 });
+    expect(miss).toBeNull();
+    expect(resolveCalls).toBeLessThanOrEqual(18);
+
+    // Stroke override buffer (e.ov) must be accounted in viewBytes and freed on dispose.
+    const strokedLayer = {
+      kind: 'media',
+      clip: { id: 'c-stroke', cutout: { feather: 25, shrink: 0, smooth: 0, strokes: [{ keep: true, size: 0.1, pts: [[0.5, 0.5]] }] } },
+    };
+    const latestIdx = 20;
+    const vbBefore = cache.viewBytes;
+    const pkt = cache.getAlphaPacket('c-stroke', 'a1', latestIdx, strokedLayer, { width: 32, height: 32, sourceCanvas: { width: 32, height: 32 } });
+    expect(pkt).toBeTruthy();
+    const ovBytes = cache.entries.get('c-stroke').ovBytes;
+    expect(ovBytes).toBeGreaterThan(0);
+    expect(cache.viewBytes).toBeGreaterThanOrEqual(vbBefore + ovBytes);
+
+    cache.dispose();
+    expect(cache.viewBytes).toBe(0);
+  });
 });

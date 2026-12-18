@@ -84,7 +84,8 @@ export function bindTimelineInput(ctx, env) {
       return;
     }
     e.preventDefault();
-    player.pause();
+    player.beginScrub?.();
+    if (!player.beginScrub) player.pause();
     ruler.setPointerCapture(e.pointerId);
     const x0 = e.clientX;
     const t0 = m.time;
@@ -111,11 +112,13 @@ export function bindTimelineInput(ctx, env) {
       tip.hide();
       if (!moved) {
         store.seek(m.time);
+        player.endScrub?.();
         return;
       }
       m.time = t0;
       if (to !== t0) actions.moveMarker(m.id, to);
       else drawRulerNow();
+      player.endScrub?.();
     };
     ruler.addEventListener('pointermove', move);
     ruler.addEventListener('pointerup', up);

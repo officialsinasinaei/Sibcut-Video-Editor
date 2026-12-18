@@ -214,3 +214,80 @@ describe('decodeExact transfer ownership', () => {
     fs.dispose();
   });
 });
+
+describe('openStream cleanup and CanvasSink _canvasPool release', () => {
+  it('calls iter.return() and zeroes _canvasPool when openStream pull throws or closes mid-pull', async () => {
+    const mediabunny = await import('mediabunny');
+    const OrigSink = mediabunny.CanvasSink;
+    const poolCanvases = [];
+    const returnCalls = [];
+    let mode = 'throw';
+    let releasePending = null;
+
+    class SpySink {
+      constructor() {
+        const c1 = { width: 64, height: 64 };
+        const c2 = { width: 64, height: 64 };
+        poolCanvases.push(c1, c2);
+        this._canvasPool = [c1, c2];
+      }
+      canvases() {
+        let step = 0;
+        const it = {
+          next: async () => {
+            step++;
+            if (mode === 'throw') throw new Error('decoder crashed');
+            if (mode === 'mid-close' && step === 2) {
+              return new Promise((resolve) => { releasePending = resolve; });
+            }
+            return { done: false, value: { canvas: { width: 64, height: 64 }, timestamp: step * 0.033 } };
+          },
+          return: vi.fn(async () => {
+            returnCalls.push(mode);
+            return { done: true };
+          }),
+        };
+        return it;
+      }
+      async getCanvas(sec) {
+        return { canvas: { width: 64, height: 64 }, timestamp: sec };
+      }
+    }
+
+    // Patch CanvasSink on the mocked module via vi.spyOn on prototype doesn't swap constructor,
+    // so override entry.sink behavior via a dedicated test instance using vi.doMock is unnecessary;
+    // instead test directly through prototype replacement on the imported class.
+    const origCanvases = OrigSink.prototype.canvases;
+    const spyRef = new SpySink();
+    OrigSink.prototype.canvases = function () {
+      this._canvasPool = spyRef._canvasPool;
+      return spyRef.canvases();
+    };
+    try {
+      const fs = new FrameSource({ blobFor: async () => new Blob(['x']) });
+      const asset = { id: 'stream-leak-test' };
+      const sThrow = await fs.openStream(asset, 0);
+      expect(sThrow).toBeNull();
+      expect(returnCalls).toContain('throw');
+      expect(poolCanvases[0].width).toBe(0);
+      expect(poolCanvases[1].height).toBe(0);
+
+      // Now test mid-pull close() on a fresh pool.
+      mode = 'mid-close';
+      const c3 = { width: 32, height: 32 };
+      spyRef._canvasPool = [c3];
+      const openPromise = fs.openStream(asset, 0);
+      await flush();
+      fs.dispose();
+      releasePending?.({ done: false, value: { canvas: { width: 32, height: 32 }, timestamp: 0.066 } });
+      const sMid = await openPromise;
+      expect(sMid).toBeNull();
+      expect(returnCalls).toContain('mid-close');
+      expect(c3.width).toBe(0);
+      expect(c3.height).toBe(0);
+    } finally {
+      if (origCanvases) OrigSink.prototype.canvases = origCanvases;
+      else delete OrigSink.prototype.canvases;
+    }
+  });
+});

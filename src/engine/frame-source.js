@@ -24,9 +24,36 @@ function cloneCanvasSnapshot(srcCanvas) {
 }
 
 function releaseSnap(snap) {
-  if (snap?.canvas && !snap.handedOut) {
-    snap.canvas.width = 0;
-    snap.canvas.height = 0;
+  if (snap?.canvas && snap.cloned !== false && !snap.handedOut) {
+    try {
+      snap.canvas.width = 0;
+      snap.canvas.height = 0;
+    } catch {}
+  }
+}
+
+/**
+ * Release a Mediabunny CanvasSink's pooled backing canvases.
+ * mediabunny@1.61.3 CanvasSink has no `.dispose()` method and retains `_canvasPool`.
+ */
+function releaseCanvasSink(sink) {
+  if (!sink) return;
+  try {
+    if (typeof sink.dispose === 'function') sink.dispose();
+  } catch {}
+  const pool = sink._canvasPool;
+  if (Array.isArray(pool)) {
+    for (let i = 0; i < pool.length; i++) {
+      const c = pool[i];
+      if (c) {
+        try {
+          c.width = 0;
+          c.height = 0;
+        } catch {}
+        pool[i] = null;
+      }
+    }
+    pool.length = 0;
   }
 }
 
@@ -277,20 +304,24 @@ export class FrameSource {
       await this._closeExactIter(e);
       if (typeof exactSink.canvases === 'function') {
         const it = exactSink.canvases(targetSec + FRAME_SLACK);
-        const r1 = await it.next();
-        if (!this._current(asset, e) || (checkActive && !checkActive())) {
-          await it.return?.().catch(() => {});
-          return null;
+        let kept = false;
+        try {
+          const r1 = await it.next();
+          if (!this._current(asset, e) || (checkActive && !checkActive())) {
+            return null;
+          }
+          if (!r1.done && r1.value?.canvas) {
+            e.exactIter = it;
+            e.exactCur = { canvas: cloneCanvasSnapshot(r1.value.canvas), ts: r1.value.timestamp, handedOut: false };
+            e.exactEnded = false;
+            e.exactNext = null;
+            e.exactLastSec = targetSec;
+            kept = true;
+            return takeSnap(e.exactCur, targetSec);
+          }
+        } finally {
+          if (!kept) await it.return?.().catch(() => {});
         }
-        if (!r1.done && r1.value?.canvas) {
-          e.exactIter = it;
-          e.exactCur = { canvas: cloneCanvasSnapshot(r1.value.canvas), ts: r1.value.timestamp, handedOut: false };
-          e.exactEnded = false;
-          e.exactNext = null;
-          e.exactLastSec = targetSec;
-          return takeSnap(e.exactCur, targetSec);
-        }
-        await it.return?.().catch(() => {});
       }
 
       const f = await exactSink.getCanvas(targetSec + FRAME_SLACK);
@@ -316,27 +347,55 @@ export class FrameSource {
     if (this.disposed) return null;
     const e = this._entry(asset, startSec);
     if (!this._usable(e)) return null;
+    let streamSink = null;
+    let iter = null;
+    let cur = null;
+    let next = null;
+    let ended = false;
+    let closed = false;
+    let lastAsked = Math.max(0, startSec);
+
+    const teardown = async () => {
+      if (closed) return;
+      closed = true;
+      releaseSnap(cur);
+      releaseSnap(next);
+      cur = null;
+      next = null;
+      try {
+        await iter?.return?.();
+      } catch {}
+      iter = null;
+      releaseCanvasSink(streamSink);
+      streamSink = null;
+    };
+
     try {
       await this._ready(asset, e);
       if (!this._current(asset, e) || !e.track) return null;
-      const streamSink = new CanvasSink(e.track, { height: e.h, fit: 'contain', poolSize: 3 });
-      const iter = streamSink.canvases(Math.max(0, startSec + FRAME_SLACK));
-      let cur = null;
-      let next = null;
-      let ended = false;
-      let closed = false;
-      let lastAsked = Math.max(0, startSec);
+      streamSink = new CanvasSink(e.track, { height: e.h, fit: 'contain', poolSize: 3 });
+      iter = streamSink.canvases(Math.max(0, startSec + FRAME_SLACK));
       const pull = async () => {
         if (ended || closed || !this._current(asset, e)) return null;
         const r = await iter.next();
+        if (closed || !this._current(asset, e)) return null;
         if (r.done) {
           ended = true;
           return null;
         }
-        return { canvas: cloneCanvasSnapshot(r.value.canvas), ts: r.value.timestamp, handedOut: false };
+        const snap = { canvas: cloneCanvasSnapshot(r.value.canvas), ts: r.value.timestamp, cloned: true, handedOut: false };
+        if (closed || !this._current(asset, e)) {
+          releaseSnap(snap);
+          return null;
+        }
+        return snap;
       };
       cur = await pull();
       next = await pull();
+      if (closed || !this._current(asset, e)) {
+        await teardown();
+        return null;
+      }
       return {
         async at(targetSec) {
           if (closed || !e.input || e.failed) return { jump: true };
@@ -345,27 +404,66 @@ export class FrameSource {
           const refTs = cur?.ts ?? lastAsked;
           if (sec - refTs > 0.35) return { jump: true };
           lastAsked = sec;
-          while (next && next.ts <= sec + FRAME_SLACK) {
-            if (cur && !cur.handedOut) releaseSnap(cur);
-            cur = next;
-            next = await pull();
-            if (closed) return null;
+          let bestRaw = null;
+          try {
+            if (next && next.ts <= sec + FRAME_SLACK) {
+              releaseSnap(cur);
+              cur = null;
+              bestRaw = next;
+              next = null;
+              while (!ended && !closed && !e.failed) {
+                const r = await iter.next();
+                if (closed || !e.input || e.failed) {
+                  if (bestRaw?.cloned) releaseSnap(bestRaw);
+                  bestRaw = null;
+                  return null;
+                }
+                if (r.done) {
+                  ended = true;
+                  break;
+                }
+                const ts = r.value.timestamp;
+                if (ts <= sec + FRAME_SLACK) {
+                  // Skip intermediate frames without cloning their canvas backing store.
+                  if (bestRaw?.cloned) releaseSnap(bestRaw);
+                  bestRaw = { canvas: r.value.canvas, ts, cloned: false, handedOut: false };
+                } else {
+                  if (bestRaw) {
+                    cur = bestRaw.cloned
+                      ? bestRaw
+                      : { canvas: cloneCanvasSnapshot(bestRaw.canvas), ts: bestRaw.ts, cloned: true, handedOut: false };
+                    bestRaw = null;
+                  }
+                  next = { canvas: cloneCanvasSnapshot(r.value.canvas), ts, cloned: true, handedOut: false };
+                  break;
+                }
+              }
+              if (bestRaw) {
+                cur = bestRaw.cloned
+                  ? bestRaw
+                  : { canvas: cloneCanvasSnapshot(bestRaw.canvas), ts: bestRaw.ts, cloned: true, handedOut: false };
+                bestRaw = null;
+              }
+              if (closed) {
+                releaseSnap(cur);
+                releaseSnap(next);
+                cur = next = null;
+                return null;
+              }
+            }
+          } catch {
+            if (bestRaw?.cloned) releaseSnap(bestRaw);
+            await teardown();
+            return { jump: true };
           }
           const hit = cur || next;
           if (!hit?.canvas) return null;
           return takeSnap(hit, sec) || { jump: true };
         },
-        async close() {
-          if (closed) return;
-          closed = true;
-          releaseSnap(cur);
-          releaseSnap(next);
-          cur = next = null;
-          await iter.return?.().catch(() => {});
-          streamSink.dispose?.();
-        },
+        close: teardown,
       };
     } catch {
+      await teardown();
       return null;
     }
   }
@@ -469,9 +567,9 @@ export class FrameSource {
     clearTimeout(e.timer);
     e.track = null;
     void this._closeExactIter(e);
-    e._sink?.dispose?.();
-    e._exactSink?.dispose?.();
-    e._pairSink?.dispose?.();
+    releaseCanvasSink(e._sink);
+    releaseCanvasSink(e._exactSink);
+    releaseCanvasSink(e._pairSink);
     // A decoder still opening is closed by _ready once it is open.
     e.input?.dispose();
   }
@@ -482,9 +580,9 @@ export class FrameSource {
       clearTimeout(e.timer);
       e.track = null;
       void this._closeExactIter(e);
-      e._sink?.dispose?.();
-      e._exactSink?.dispose?.();
-      e._pairSink?.dispose?.();
+      releaseCanvasSink(e._sink);
+      releaseCanvasSink(e._exactSink);
+      releaseCanvasSink(e._pairSink);
       e.input?.dispose();
     }
     this.entries.clear();

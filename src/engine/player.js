@@ -132,6 +132,8 @@ export class Player extends Emitter {
     this._decode = new Map();
     this.canvas = canvas;
     this.state = 'idle'; // 'idle' | 'paused' | 'buffering' | 'playing' | 'scrubbing'
+    this._resumeAfterScrub = false;
+    this._inBeginScrub = false;
     this._epoch = 0;
     this.clock = new TimelineClock();
     this.previewTime = null;
@@ -396,8 +398,17 @@ export class Player extends Emitter {
   }
 
   beginScrub() {
-    if (this.disposed) return;
-    if (this.playing) this.pause();
+    if (this.disposed || this.state === 'scrubbing') return;
+    const wasPlaying = this.playing;
+    this._resumeAfterScrub = wasPlaying;
+    if (wasPlaying) {
+      this._inBeginScrub = true;
+      try {
+        this.pause();
+      } finally {
+        this._inBeginScrub = false;
+      }
+    }
     this._epoch++;
     this.scheduler.cancelBackground();
     this.state = 'scrubbing';
@@ -405,7 +416,13 @@ export class Player extends Emitter {
 
   endScrub() {
     if (this.disposed || this.state !== 'scrubbing') return;
+    const shouldResume = this._resumeAfterScrub;
+    this._resumeAfterScrub = false;
     this.state = 'paused';
+    if (shouldResume && this._stopAt() > 0) {
+      this.play();
+      return;
+    }
     this.scheduler.warmFrameAt(this.time);
     this.scheduler.warmCutoutAt(this.time);
     this.scheduler.scheduleBgPreanalyze();
@@ -478,6 +495,7 @@ export class Player extends Emitter {
   }
 
   pause() {
+    if (!this._inBeginScrub) this._resumeAfterScrub = false;
     if (!this.playing && this.state !== 'scrubbing') return;
     const end = this._stopAt();
     this._epoch++;
@@ -494,7 +512,7 @@ export class Player extends Emitter {
     this.emit('play', { playing: false });
     this.scheduler.warmFrameAt(this.time);
     this.renderFrame(this.time);
-    this.scheduler.scheduleBgPreanalyze();
+    if (!this._inBeginScrub) this.scheduler.scheduleBgPreanalyze();
   }
 
   toggle() {
@@ -728,6 +746,7 @@ export class Player extends Emitter {
 
   dispose() {
     this.disposed = true;
+    this._resumeAfterScrub = false;
     this._epoch++;
     this.scheduler.dispose();
     this.state = 'paused';

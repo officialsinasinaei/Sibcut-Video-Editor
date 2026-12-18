@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { registerCutoutIpc, rgbaToNchw } from '../electron/cutout-ipc.cjs';
+import { registerCutoutIpc, rgbaToNchw, MAX_URGENT_QUEUE, MAX_BG_QUEUE } from '../electron/cutout-ipc.cjs';
 
 function createFakeIpc() {
   const handlers = new Map();
@@ -137,7 +137,7 @@ describe('electron/cutout-ipc.cjs', () => {
       },
     });
 
-    registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger });
+    registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger, probeDml: false });
     await ipc.invoke('sibcut:cutout-ready', { sender });
 
     const bg1 = ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'c1', rgba: makeFrame(), width: 2, height: 2, priority: 'background' });
@@ -175,7 +175,7 @@ describe('electron/cutout-ipc.cjs', () => {
       },
     });
 
-    const ctrl = registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger });
+    const ctrl = registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger, probeDml: false });
     await ipc.invoke('sibcut:cutout-ready', { sender });
 
     const rFirst = ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 's1', rgba: makeFrame(), width: 2, height: 2 });
@@ -225,5 +225,129 @@ describe('electron/cutout-ipc.cjs', () => {
     expect(out[1]).toBeCloseTo(-1, 5);
     expect(out[2]).toBeCloseTo(-1, 5);
     expect(out[3]).toBeCloseTo(1, 5);
+  });
+
+  it('sets DirectML anti-hoarding flags and auto-selects the fastest DML deviceId while releasing the slower session', async () => {
+    const ipc = createFakeIpc();
+    const app = createFakeApp();
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const createOptsByDevice = new Map();
+    const sessionsByDevice = new Map();
+
+    // Simulate deviceId=0 being FASTER than deviceId=1 (e.g. desktop with dGPU at 0).
+    let nowMs = 0;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+    try {
+      const ort = makeFakeOrt({
+        createImpl: async (_modelPath, opts) => {
+          const ep = opts.executionProviders[0];
+          const id = typeof ep === 'object' ? ep.deviceId : 'cpu';
+          createOptsByDevice.set(id, opts);
+          let runs = 0;
+          const sess = {
+            inputNames: ['src'],
+            outputNames: ['pha'],
+            run: vi.fn(async () => {
+              runs++;
+              // 1st call = warmup (0ms), 2nd call = timed probe.
+              if (runs === 2) nowMs += (id === 0 ? 11.2 : 53.8);
+              return { pha: { data: new Float32Array(4).fill(0.5), dispose: vi.fn() } };
+            }),
+            release: vi.fn(async () => {}),
+          };
+          sessionsByDevice.set(id, sess);
+          return sess;
+        },
+      });
+
+      const ctrl = registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger });
+      const res = await ipc.invoke('sibcut:cutout-ready', {});
+
+      for (const id of [0, 1]) {
+        const opts = createOptsByDevice.get(id);
+        expect(opts.executionMode).toBe('sequential');
+        expect(opts.enableMemPattern).toBe(false);
+        expect(opts.enableCpuMemArena).toBe(false);
+      }
+      expect(res.provider).toBe('ort-node-dml-0');
+      expect(ctrl.getStateStats().activeProvider).toBe('ort-node-dml-0');
+      expect(sessionsByDevice.get(1).release).toHaveBeenCalledTimes(1);
+      expect(sessionsByDevice.get(0).release).not.toHaveBeenCalled();
+      expect(logger.info.mock.calls[0][0]).toContain('ort-node-dml-0');
+      expect(logger.info.mock.calls[0][0]).toContain('probe=11.2ms');
+      expect(logger.info.mock.calls[0][0]).toContain('dml(deviceId=1)=53.8ms');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('caps urgentQueue and bgQueue cleanly so IPC requests can never grow unbounded', async () => {
+    const ipc = createFakeIpc();
+    const app = createFakeApp();
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const sender = createFakeSender(21);
+    let releaseFirst;
+    const gate = new Promise((r) => { releaseFirst = r; });
+    let count = 0;
+
+    const ort = makeFakeOrt({
+      runImpl: async () => {
+        if (++count === 1) await gate;
+        return { pha: { data: new Float32Array(4).fill(0.5), dispose: vi.fn() } };
+      },
+    });
+
+    const ctrl = registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger, probeDml: false });
+    await ipc.invoke('sibcut:cutout-ready', { sender });
+
+    // Occupy the active slot.
+    const first = ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'c1', rgba: makeFrame(), width: 2, height: 2, priority: 'normal' });
+    await Promise.resolve();
+
+    // Flood bgQueue past MAX_BG_QUEUE (8).
+    const bgPromises = [];
+    for (let i = 0; i < MAX_BG_QUEUE + 4; i++) {
+      bgPromises.push(ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'c1', rgba: makeFrame(), width: 2, height: 2, priority: 'background' }));
+    }
+    expect(ctrl.getStateStats().bgQueueLength).toBe(MAX_BG_QUEUE);
+
+    // Flood urgentQueue past MAX_URGENT_QUEUE (4).
+    const urgentPromises = [];
+    for (let i = 0; i < MAX_URGENT_QUEUE + 3; i++) {
+      urgentPromises.push(ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'c1', rgba: makeFrame(), width: 2, height: 2, priority: 'urgent', seq: i + 1 }));
+    }
+    expect(ctrl.getStateStats().urgentQueueLength).toBeLessThanOrEqual(MAX_URGENT_QUEUE);
+
+    releaseFirst();
+    const [rFirst, bgRes, urgentRes] = await Promise.all([first, Promise.all(bgPromises), Promise.all(urgentPromises)]);
+    expect(rFirst.bytes).toBeInstanceOf(Uint8Array);
+    expect(bgRes.filter((r) => r?.canceled).length).toBeGreaterThanOrEqual(4);
+    expect(urgentRes.filter((r) => r?.canceled).length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('reuses singleton scratch buffers across multiple clips instead of allocating per-clip buffers', async () => {
+    const ipc = createFakeIpc();
+    const app = createFakeApp();
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const sender = createFakeSender(33);
+    const seenInputBuffers = new Set();
+
+    const ort = makeFakeOrt({
+      runImpl: async (inputs) => {
+        seenInputBuffers.add(inputs.src.data.buffer);
+        return { pha: { data: new Float32Array(4).fill(0.5), dispose: vi.fn() } };
+      },
+    });
+
+    registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger, probeDml: false });
+    await ipc.invoke('sibcut:cutout-ready', { sender });
+
+    const r1 = await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'clip-a', rgba: makeFrame(), width: 2, height: 2 });
+    const r2 = await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'clip-b', rgba: makeFrame(), width: 2, height: 2 });
+    const r3 = await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'clip-c', rgba: makeFrame(), width: 2, height: 2 });
+
+    expect(seenInputBuffers.size).toBe(1);
+    expect(r1.bytes).toBe(r2.bytes);
+    expect(r2.bytes).toBe(r3.bytes);
   });
 });

@@ -33,17 +33,23 @@ function rgbaToNchw(rgba, width, height, out = null) {
   return dst;
 }
 
+const MAX_URGENT_QUEUE = 4;
+const MAX_BG_QUEUE = 8;
+
 function registerCutoutIpc({
   ipcMain,
   app: appArg,
   ort: ortOverride = null,
   modelPath: modelPathOverride = null,
   logger = console,
+  probeDml = true,
 } = {}) {
   let activeProvider = 'ort-node-cpu';
   let ort = ortOverride;
   let inferenceSession = null;
   let initPromise = null;
+  let sharedNchw = null;
+  let sharedMatte = null;
   const clipStates = new Map();
   const watchedSenders = new Set();
 
@@ -54,6 +60,34 @@ function registerCutoutIpc({
   let pumping = false;
   let warmDone = false;
 
+  async function runDummyPass(session, dims = [1, 3, 512, 512]) {
+    const len = dims[1] * dims[2] * dims[3];
+    if (!sharedNchw || sharedNchw.length !== len) sharedNchw = new Float32Array(len);
+    const src = new ort.Tensor('float32', sharedNchw, dims);
+    let out = null;
+    try {
+      out = await session.run({ [session.inputNames[0]]: src });
+    } finally {
+      src.dispose?.();
+      for (const x of Object.values(out || {})) x?.dispose?.();
+    }
+  }
+
+  async function createSessionForEp(modelPath, ep) {
+    const isDml = typeof ep === 'object' && ep?.name === 'dml';
+    const cpuThreads = Math.max(2, Math.min(8, os.cpus()?.length || 4));
+    return ort.InferenceSession.create(modelPath, {
+      executionProviders: [ep],
+      graphOptimizationLevel: 'all',
+      // Per Microsoft ONNX Runtime DirectML docs: sequential + disabled mem pattern/CPU arena prevent memory hoarding.
+      executionMode: isDml ? 'sequential' : 'sequential',
+      enableCpuMemArena: !isDml,
+      enableMemPattern: !isDml,
+      logSeverityLevel: 3,
+      ...(ep === 'cpu' ? { intraOpNumThreads: cpuThreads, interOpNumThreads: 1 } : {}),
+    });
+  }
+
   async function ensureSession() {
     if (inferenceSession) return inferenceSession;
     if (!initPromise) {
@@ -62,34 +96,67 @@ function registerCutoutIpc({
         const modelPath = modelPathOverride || resolveModelPath();
         if (!modelPath) throw new Error('PP-MattingV2 model file not found.');
         const pref = String(process.env.SIBCUT_ORT_EP || '').toLowerCase();
-        const eps = pref === 'cpu'
-          ? ['cpu']
-          : [
-              { name: 'dml', deviceId: 1 },
-              { name: 'dml', deviceId: 0 },
-              'cpu',
-            ];
-        const cpuThreads = Math.max(2, Math.min(8, os.cpus()?.length || 4));
         const failures = [];
-        for (const ep of eps) {
-          try {
-            inferenceSession = await ort.InferenceSession.create(modelPath, {
-              executionProviders: [ep],
-              graphOptimizationLevel: 'all',
-              enableCpuMemArena: true,
-              enableMemPattern: true,
-              logSeverityLevel: 3,
-              ...(ep === 'cpu' ? { intraOpNumThreads: cpuThreads, interOpNumThreads: 1 } : {}),
-            });
-            activeProvider = typeof ep === 'string' ? `ort-node-${ep}` : `ort-node-dml-${ep.deviceId}`;
-            const fallbackNote = failures.length ? ` after fallback from ${failures.join('; ')}` : '';
-            logger?.info?.(`[cutout-ipc] initialized ${activeProvider} (${formatEp(ep)})${fallbackNote}`);
-            return inferenceSession;
-          } catch (err) {
-            const reason = err?.message || String(err);
-            failures.push(`${formatEp(ep)}: ${reason}`);
-            logger?.warn?.(`[cutout-ipc] execution provider ${formatEp(ep)} failed: ${reason}`);
+
+        if (pref !== 'cpu') {
+          const dmlCandidates = [
+            { name: 'dml', deviceId: 1 },
+            { name: 'dml', deviceId: 0 },
+          ];
+          const probed = [];
+          let best = null;
+          for (const ep of dmlCandidates) {
+            let sess = null;
+            try {
+              sess = await createSessionForEp(modelPath, ep);
+              if (!probeDml) {
+                inferenceSession = sess;
+                activeProvider = `ort-node-dml-${ep.deviceId}`;
+                const fallbackNote = failures.length ? ` after fallback from ${failures.join('; ')}` : '';
+                logger?.info?.(`[cutout-ipc] initialized ${activeProvider} (${formatEp(ep)})${fallbackNote}`);
+                return inferenceSession;
+              }
+              // 1 warmup + 1 timed dummy frame so fastest GPU wins regardless of deviceId ordering.
+              await runDummyPass(sess);
+              const t0 = performance.now();
+              await runDummyPass(sess);
+              const ms = performance.now() - t0;
+              probed.push(`${formatEp(ep)}=${ms.toFixed(1)}ms`);
+              if (!best || ms < best.ms) {
+                if (best) await best.session.release?.().catch(() => {});
+                best = { ep, session: sess, ms };
+              } else {
+                await sess.release?.().catch(() => {});
+              }
+            } catch (err) {
+              if (sess) await sess.release?.().catch(() => {});
+              const reason = err?.message || String(err);
+              failures.push(`${formatEp(ep)}: ${reason}`);
+              logger?.warn?.(`[cutout-ipc] execution provider ${formatEp(ep)} failed: ${reason}`);
+            }
           }
+          if (best) {
+            inferenceSession = best.session;
+            warmDone = true;
+            activeProvider = `ort-node-dml-${best.ep.deviceId}`;
+            const others = probed.filter((p) => !p.startsWith(`${formatEp(best.ep)}=`));
+            const cmp = others.length ? `; compared ${others.join(', ')}` : '';
+            const fallbackNote = failures.length ? ` after fallback from ${failures.join('; ')}` : '';
+            logger?.info?.(`[cutout-ipc] initialized ${activeProvider} (${formatEp(best.ep)}, probe=${best.ms.toFixed(1)}ms${cmp})${fallbackNote}`);
+            return inferenceSession;
+          }
+        }
+
+        try {
+          inferenceSession = await createSessionForEp(modelPath, 'cpu');
+          activeProvider = 'ort-node-cpu';
+          const fallbackNote = failures.length ? ` after fallback from ${failures.join('; ')}` : '';
+          logger?.info?.(`[cutout-ipc] initialized ${activeProvider} (cpu)${fallbackNote}`);
+          return inferenceSession;
+        } catch (err) {
+          const reason = err?.message || String(err);
+          failures.push(`cpu: ${reason}`);
+          logger?.warn?.(`[cutout-ipc] execution provider cpu failed: ${reason}`);
         }
         throw new Error(`No ONNX Runtime execution provider available (${failures.join('; ')}).`);
       })().catch((err) => {
@@ -108,15 +175,7 @@ function registerCutoutIpc({
       if (warmDone) return;
       warmDone = true;
       if (urgentQueue.length > 0) return;
-      const t0 = new Float32Array(3 * 512 * 512);
-      const src = new ort.Tensor('float32', t0, [1, 3, 512, 512]);
-      let out = null;
-      try {
-        out = await session.run({ [session.inputNames[0]]: src });
-      } finally {
-        src.dispose?.();
-        for (const x of Object.values(out || {})) x?.dispose?.();
-      }
+      await runDummyPass(session);
     } catch (err) {
       logger?.warn?.(`[cutout-ipc] warmup skipped: ${err?.message || String(err)}`);
     }
@@ -147,11 +206,28 @@ function registerCutoutIpc({
     })();
   }
 
-  function enqueue(fn, { priority = 'normal', shouldSkip = null, senderPrefix = null } = {}) {
+  function enqueue(fn, { priority = 'normal', shouldSkip = null, senderPrefix = null, essential = false } = {}) {
     return new Promise((resolve, reject) => {
-      const item = { fn, resolve, reject, shouldSkip, senderPrefix };
-      if (priority === 'background') bgQueue.push(item);
-      else urgentQueue.push(item);
+      const item = { fn, resolve, reject, shouldSkip, senderPrefix, essential };
+      if (priority === 'background') {
+        if (!essential && bgQueue.length >= MAX_BG_QUEUE) {
+          resolve({ canceled: true });
+          return;
+        }
+        bgQueue.push(item);
+      } else {
+        if (!essential && urgentQueue.length >= MAX_URGENT_QUEUE) {
+          const dropIdx = urgentQueue.findIndex((q) => !q.essential);
+          if (dropIdx >= 0) {
+            const [dropped] = urgentQueue.splice(dropIdx, 1);
+            dropped.resolve({ canceled: true });
+          } else {
+            resolve({ canceled: true });
+            return;
+          }
+        }
+        urgentQueue.push(item);
+      }
       pump();
     });
   }
@@ -176,7 +252,7 @@ function registerCutoutIpc({
       for (const key of Array.from(clipStates.keys())) {
         if (key.startsWith(prefix)) clipStates.delete(key);
       }
-    }, { priority: 'urgent' });
+    }, { priority: 'urgent', essential: true });
   }
 
   function watchSender(sender) {
@@ -197,6 +273,8 @@ function registerCutoutIpc({
     urgentQueue.length = 0;
     bgQueue.length = 0;
     clipStates.clear();
+    sharedNchw = null;
+    sharedMatte = null;
     void inferenceSession?.release?.().catch((err) => {
       logger?.warn?.(`[cutout-ipc] session release failed: ${err?.message || String(err)}`);
     });
@@ -225,7 +303,7 @@ function registerCutoutIpc({
     return enqueue(() => {
       clipStates.delete(key);
       return true;
-    }, { priority: 'urgent' });
+    }, { priority: 'urgent', essential: true });
   });
 
   ipcMain.handle('sibcut:cutout-run', (event, payload = {}) => {
@@ -258,18 +336,21 @@ function registerCutoutIpc({
       const t0 = performance.now();
       let clipState = clipStates.get(key);
       if (!clipState) {
-        clipState = { nchw: null, matte: null };
+        clipState = { lastUsed: Date.now() };
         clipStates.set(key, clipState);
+      } else {
+        clipState.lastUsed = Date.now();
       }
-      clipState.nchw = rgbaToNchw(bytes, width, height, clipState.nchw);
-      const srcTensor = new ort.Tensor('float32', clipState.nchw, [1, 3, height, width]);
+      // Reuse singleton scratch buffers inside the serialized session so native/JS heap stays flat across clips.
+      sharedNchw = rgbaToNchw(bytes, width, height, sharedNchw);
+      const srcTensor = new ort.Tensor('float32', sharedNchw, [1, 3, height, width]);
       let out = null;
       try {
         out = await session.run({ [session.inputNames[0]]: srcTensor });
         const pha = out[session.outputNames[0]].data;
-        const matteBytes = clipState.matte && clipState.matte.length === plane
-          ? clipState.matte
-          : (clipState.matte = new Uint8Array(plane));
+        const matteBytes = sharedMatte && sharedMatte.length === plane
+          ? sharedMatte
+          : (sharedMatte = new Uint8Array(plane));
         for (let y = 0; y < height; y++) {
           const srcRow = y * width;
           const dstRow = (flipY ? height - 1 - y : y) * width;
@@ -302,4 +383,4 @@ function registerCutoutIpc({
   };
 }
 
-module.exports = { registerCutoutIpc, rgbaToNchw, resolveModelPath };
+module.exports = { registerCutoutIpc, rgbaToNchw, resolveModelPath, MAX_URGENT_QUEUE, MAX_BG_QUEUE };

@@ -263,6 +263,8 @@ describe('deterministic unified transport state machine', () => {
     expect([...entries.values()][0].el.paused).toBe(true);
 
     player.endScrub();
+    expect(player.playing).toBe(true);
+    player.pause();
     expect(player.state).toBe('paused');
   });
 
@@ -659,5 +661,106 @@ describe('Audio continuity & scrub-resume (unified WebCodecs mode)', () => {
     expect(pauses).toBe(pausesBefore);
     const res = player._resolve({ kind: 'media', clip: c, asset: p.assets.vid, sourceTime: 170_000, trackIndex: 0 });
     expect(res?.source).toBe(coherentCanvas);
+  });
+
+  it('auto-resumes playback on endScrub() when playing before, stays paused when paused before, and clears resume on explicit pause()', () => {
+    const p = fixture();
+    onMain(p, clip('image', 0, 10));
+    const { player } = setup(p);
+    player.playing = false;
+    player.compositor = makeMockComp();
+
+    // Case 1: Playing before scrub -> resumes from dropped position on endScrub.
+    player.store.seek(s(1));
+    player.play();
+    expect(player.playing).toBe(true);
+    player.beginScrub();
+    // Double beginScrub() must preserve _resumeAfterScrub.
+    player.beginScrub();
+    expect(player.state).toBe('scrubbing');
+    expect(player.playing).toBe(false);
+    player.store.seek(s(4));
+    player.endScrub();
+    expect(player.playing).toBe(true);
+    expect(player.store.time).toBe(s(4));
+    // Double endScrub() is a safe no-op.
+    player.endScrub();
+    expect(player.playing).toBe(true);
+
+    // Case 2: Paused before scrub -> stays paused after endScrub.
+    player.pause();
+    expect(player.state).toBe('paused');
+    player.beginScrub();
+    player.store.seek(s(2));
+    player.endScrub();
+    expect(player.state).toBe('paused');
+    expect(player.store.time).toBe(s(2));
+
+    // Case 3: Explicit pause() clears _resumeAfterScrub when called during scrub.
+    player.play();
+    player.beginScrub();
+    player.pause();
+    player.endScrub();
+    expect(player.state).toBe('paused');
+  });
+
+  it('never freezes startVideoProducer when MatteCache crosses 92%-100% and closes superseded stream pools', async () => {
+    const p = fixture();
+    const c = clip('video', 0, 10, { id: 'c92', assetId: 'vid', cutout: { feather: 12, shrink: 10, smooth: 0 } });
+    onMain(p, c);
+    const { player } = setup(p);
+    player.playing = false;
+
+    const alphas = new Set();
+    const mc = {
+      totalBytes: 95 * 1024 * 1024,
+      maxBytes: 100 * 1024 * 1024, // 95% full! Previously permanently deadlocked startVideoProducer.
+      setPlayhead: vi.fn(),
+      hasAlpha: (aid, idx) => alphas.has(`${aid}|${idx}`),
+      inferFromCanvas: vi.fn(async (_layer, opts) => {
+        alphas.add(`${opts.assetId}|${opts.frameIdx}`);
+        mc.totalBytes = 100 * 1024 * 1024; // Push to 100%
+        return { key: `${opts.assetId}|${opts.frameIdx}`, bytes: new Uint8Array(4), w: 2, h: 2 };
+      }),
+      reconcile: vi.fn(),
+      dispose: vi.fn(),
+    };
+    player.compositor = makeMockComp(mc);
+    let streamCloses = 0;
+    player.frames.isFailed = () => false;
+    player.frames.openStream = async () => ({
+      at: async (sec) => ({ canvas: { width: 64, height: 64 }, ts: sec }),
+      close: async () => { streamCloses++; },
+    });
+
+    player.play();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(mc.inferFromCanvas.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(player.state).toBe('playing');
+
+    // Superseding producer via _restartClock must close the prior stream pool immediately.
+    const closesBefore = streamCloses;
+    player._restartClock(s(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(streamCloses).toBeGreaterThan(closesBefore);
+    player.pause();
+  });
+
+  it('compacts PlayheadIndex lazy heaps on non-playhead buckets and when playheadId is null', () => {
+    const idx = new PlayheadIndex();
+    idx.add('other|0', 'other', 0);
+    idx.add('active|0', 'active', 0);
+    // Churn non-playhead bucket heavily while picking with playheadId = 'active'.
+    for (let i = 1; i <= 200; i++) {
+      idx.add(`other|${i}`, 'other', i);
+      idx.delete(`other|${i - 1}`, 'other');
+    }
+    const otherBucket = idx.buckets.get('other');
+    expect(otherBucket.minHeap.length).toBeLessThanOrEqual(64);
+    expect(otherBucket.maxHeap.length).toBeLessThanOrEqual(64);
+
+    // Also verify compaction on pickEvictKey with playheadId = null.
+    idx.pickEvictKey({ playheadId: null, playheadFrameIdx: -1 });
+    expect(idx.buckets.get('other').minHeap.length).toBeLessThanOrEqual(64);
   });
 });

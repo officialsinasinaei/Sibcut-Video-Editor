@@ -106,6 +106,15 @@ function rebuildHeap(entries, isMax) {
   return heap;
 }
 
+function maybeCompactBucket(bucket) {
+  if (bucket.minHeap.length > 64 && bucket.minHeap.length > bucket.entries.size * 4) {
+    bucket.minHeap = rebuildHeap(bucket.entries, false);
+  }
+  if (bucket.maxHeap.length > 64 && bucket.maxHeap.length > bucket.entries.size * 4) {
+    bucket.maxHeap = rebuildHeap(bucket.entries, true);
+  }
+}
+
 function peekExtreme(bucket, isMax, keepKey) {
   let heap = isMax ? bucket.maxHeap : bucket.minHeap;
   if (heap.length > 64 && heap.length > bucket.entries.size * 4) {
@@ -162,6 +171,7 @@ export class PlayheadIndex {
     const item = { idx: frameIdx, key };
     heapPush(b.minHeap, item, false);
     heapPush(b.maxHeap, item, true);
+    if (had) maybeCompactBucket(b);
   }
 
   touch(key, sourceId) {
@@ -180,8 +190,9 @@ export class PlayheadIndex {
     this.size = Math.max(0, this.size - 1);
     if (b.entries.size === 0) {
       this.buckets.delete(sid);
-    } else if (b.lastKey === key) {
-      b.lastKey = null;
+    } else {
+      if (b.lastKey === key) b.lastKey = null;
+      maybeCompactBucket(b);
     }
   }
 
@@ -205,7 +216,12 @@ export class PlayheadIndex {
   pickEvictKey({ keepKey = null, playheadId = null, playheadFrameIdx = -1, protectedRadius = 48, otherSourcePenalty = 2000 } = {}) {
     if (this.size <= 1) return null;
     if (!playheadId || playheadFrameIdx < 0) {
-      for (const b of this.buckets.values()) {
+      for (const [sid, b] of this.buckets) {
+        if (b.entries.size === 0) {
+          this.buckets.delete(sid);
+          continue;
+        }
+        maybeCompactBucket(b);
         for (const k of b.entries.keys()) {
           if (k !== keepKey) return k;
         }
@@ -216,6 +232,11 @@ export class PlayheadIndex {
     let otherKey = null;
     for (const [sid, b] of this.buckets) {
       if (sid === playheadId) continue;
+      if (b.entries.size === 0) {
+        this.buckets.delete(sid);
+        continue;
+      }
+      maybeCompactBucket(b);
       for (const k of b.entries.keys()) {
         if (k !== keepKey) {
           otherKey = k;

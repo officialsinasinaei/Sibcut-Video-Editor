@@ -80,6 +80,10 @@ export function createStreamPool(frames, maxPerAsset = 4) {
         if (best) {
           best.used = ++useTick;
           const res = await best.stream.at(sec);
+          if (checkActive && !checkActive()) {
+            releaseCanvas(res?.canvas);
+            return null;
+          }
           if (res && !res.jump) {
             best.lastSec = sec;
             return res;
@@ -103,6 +107,11 @@ export function createStreamPool(frames, maxPerAsset = 4) {
             return null;
           }
           const res = await opened.at(sec);
+          if (checkActive && !checkActive()) {
+            releaseCanvas(res?.canvas);
+            await opened.close().catch(() => {});
+            return null;
+          }
           if (res && !res.jump) {
             const entry = { stream: opened, lastSec: sec, used: ++useTick };
             let curList = byAsset.get(asset.id);
@@ -140,6 +149,8 @@ export class PlaybackScheduler {
     this.videoJobs = new Map(); // jobKey -> { inFlight, latest, active }
     this.cutoutJobs = new Map(); // clipId -> { inFlight, latest, active }
     this._producerWake = null;
+    this._producerToken = 0;
+    this._activePool = null;
   }
 
   _matteCache(create = false) {
@@ -401,52 +412,69 @@ export class PlaybackScheduler {
   startVideoProducer(epoch) {
     const h = this.host;
     if (!h.compositor || h.disposed) return;
+    // Supersede any previously active producer loop and immediately close its stream pool.
+    const token = ++this._producerToken;
+    const prevPool = this._activePool;
+    this._activePool = null;
+    if (prevPool) void prevPool.closeAll();
     const pool = createStreamPool(h.frames);
+    this._activePool = pool;
+    const failedCutoutUntil = new Map(); // `${assetId}|${idx}` -> retry-after epoch ms
+    const bufferingStartedAt = h.state === 'buffering' ? Date.now() : 0;
+    const MAX_BUFFERING_WAIT_MS = 2500;
+    const CUTOUT_RETRY_MS = 250;
+    const isAlive = () => !h.disposed && h._epoch === epoch && h.playing && this._producerToken === token;
 
     (async () => {
       try {
-        while (!h.disposed && h._epoch === epoch && h.playing) {
+        while (isAlive()) {
           const fps = Math.max(1, h.store.fps || 30);
           const end = h._stopAt();
           const shouldLoop = (h._loopOverride ?? h.loop) && end - h._startAt() > 50_000;
           const baseT = h.state === 'buffering' ? h.store.time : Math.max(h.store.time, h.time);
           const mc = h._hasCutout ? this._matteCache(true) : null;
-
-          let picked = null;
-          const mcHeadroom = !mc || mc.totalBytes < mc.maxBytes * 0.92 || h.state === 'buffering';
-          if (mcHeadroom) {
-            let prevTk = baseT;
-            for (let k = 0; k <= PREFETCH_AHEAD_FRAMES; k++) {
-              let tk = baseT + Math.round((k * US) / fps);
-              if (tk >= end) {
-                if (!shouldLoop) {
-                  if (prevTk < end - 1 && end > 0) tk = end - 1;
-                  else break;
-                } else {
-                  tk = h._startAt() + (tk - end);
-                }
-              }
-              prevTk = tk;
-              const items = collectVideoLayers(evaluate(h.store.project, tk));
-              for (const item of items) {
-                const asset = h.previewAsset(item.asset);
-                if (h.frames.isFailed(asset)) continue;
-                const sec = (item.sourceTime || 0) / US;
-                const idx = sourceFrameIdx(asset, sec, fps);
-                const needsCut = clipNeedsPersonMatte(item.clip);
-                const hasFc = h.frameCache.has(asset.id, idx);
-                const hasMc = !needsCut || Boolean(mc?.hasAlpha(asset.id, idx));
-                if (!hasFc || (needsCut && !hasMc)) {
-                  picked = { layer: item, asset, assetId: asset.id, idx, sec, needsCut, hasFc };
-                  break;
-                }
-              }
-              if (picked) break;
-              if (tk === end - 1 && !shouldLoop) break;
+          const nowMs = Date.now();
+          if (failedCutoutUntil.size > 64) {
+            for (const [k, until] of failedCutoutUntil) {
+              if (until <= nowMs) failedCutoutUntil.delete(k);
             }
           }
 
-          if (h._epoch !== epoch || !h.playing || h.disposed) break;
+          let picked = null;
+          // Never gate playback on MatteCache < 92%: MatteCache manages its own LRU eviction with low-watermark headroom.
+          let prevTk = baseT;
+          for (let k = 0; k <= PREFETCH_AHEAD_FRAMES; k++) {
+            let tk = baseT + Math.round((k * US) / fps);
+            if (tk >= end) {
+              if (!shouldLoop) {
+                if (prevTk < end - 1 && end > 0) tk = end - 1;
+                else break;
+              } else {
+                tk = h._startAt() + (tk - end);
+              }
+            }
+            prevTk = tk;
+            const items = collectVideoLayers(evaluate(h.store.project, tk));
+            for (const item of items) {
+              const asset = h.previewAsset(item.asset);
+              if (h.frames.isFailed(asset)) continue;
+              const sec = (item.sourceTime || 0) / US;
+              const idx = sourceFrameIdx(asset, sec, fps);
+              const needsCut = clipNeedsPersonMatte(item.clip);
+              const hasFc = h.frameCache.has(asset.id, idx);
+              const failKey = `${asset.id}|${idx}`;
+              const cutBackedOff = needsCut && (failedCutoutUntil.get(failKey) || 0) > nowMs;
+              const hasMc = !needsCut || cutBackedOff || Boolean(mc?.hasAlpha(asset.id, idx));
+              if (!hasFc || (needsCut && !hasMc)) {
+                picked = { layer: item, asset, assetId: asset.id, idx, sec, tk, needsCut: needsCut && !cutBackedOff, hasFc };
+                break;
+              }
+            }
+            if (picked) break;
+            if (tk === end - 1 && !shouldLoop) break;
+          }
+
+          if (!isAlive()) break;
 
           if (!picked) {
             if (h.state === 'buffering') h._enterPlaying(epoch);
@@ -460,10 +488,10 @@ export class PlaybackScheduler {
             const snap = await pool.acquire(
               picked.asset,
               picked.sec,
-              () => !h.disposed && h._epoch === epoch && h.playing,
+              isAlive,
               { canStream: !picked.layer.held && !picked.layer.clip.freeze },
             );
-            if (h._epoch !== epoch || !h.playing || h.disposed) {
+            if (!isAlive()) {
               releaseCanvas(snap?.canvas);
               break;
             }
@@ -476,43 +504,64 @@ export class PlaybackScheduler {
             progressed = true;
           }
 
-          if (picked.needsCut && fcEntry?.canvas) {
+          // If playback has already moved far ahead (> 0.35s) while decoding, skip slow cutout inference on the stale frame
+          // so the producer catches up cleanly to current baseT instead of stalling or thrashing (loop-wrap safe).
+          const advanceSec = h.state === 'buffering' ? 0 : (Math.max(h.store.time, h.time) - baseT) / US;
+          if (picked.needsCut && fcEntry?.canvas && advanceSec <= 0.35) {
             const activeMc = mc || this._matteCache(true);
             if (activeMc) {
-              if (segmenterState() !== 'ready') {
+              if (segmenterState() !== 'ready' && segmenterState() !== 'failed') {
                 await segmenterReady();
-                if (h._epoch !== epoch || !h.playing || h.disposed) break;
+                if (!isAlive()) break;
                 fcEntry = h.frameCache.getExact(picked.assetId, picked.idx);
               }
-              if (fcEntry?.canvas && !activeMc.hasAlpha(picked.assetId, picked.idx)) {
-                const pkt = await activeMc.inferFromCanvas(picked.layer, {
-                  assetId: picked.assetId,
-                  sourceCanvas: fcEntry.canvas,
-                  ownsSourceCanvas: false,
-                  sec: picked.sec,
-                  frameIdx: picked.idx,
-                  width: picked.asset.width || fcEntry.canvas.width,
-                  height: picked.asset.height || fcEntry.canvas.height,
-                  priority: 'urgent',
-                  seq: ++this.urgentSeq,
-                });
-                if (pkt) progressed = true;
+              if (this.urgentInFlight < 2 && fcEntry?.canvas && !activeMc.hasAlpha(picked.assetId, picked.idx)) {
+                this.urgentInFlight++;
+                let pkt = null;
+                try {
+                  pkt = await activeMc.inferFromCanvas(picked.layer, {
+                    assetId: picked.assetId,
+                    sourceCanvas: fcEntry.canvas,
+                    ownsSourceCanvas: false,
+                    sec: picked.sec,
+                    frameIdx: picked.idx,
+                    width: picked.asset.width || fcEntry.canvas.width,
+                    height: picked.asset.height || fcEntry.canvas.height,
+                    priority: 'urgent',
+                    seq: ++this.urgentSeq,
+                  });
+                } finally {
+                  this.urgentInFlight = Math.max(0, this.urgentInFlight - 1);
+                }
+                if (pkt) {
+                  failedCutoutUntil.delete(`${picked.assetId}|${picked.idx}`);
+                  progressed = true;
+                } else {
+                  failedCutoutUntil.set(`${picked.assetId}|${picked.idx}`, Date.now() + CUTOUT_RETRY_MS);
+                }
               }
             }
           }
 
-          if (h._epoch !== epoch || !h.playing || h.disposed) break;
-          if (h.state === 'buffering' && this.allVideoFramesReady(h.store.time, BUFFER_LEAD_FRAMES)) {
-            h._enterPlaying(epoch);
-            progressed = true;
+          if (!isAlive()) break;
+          if (h.state === 'buffering') {
+            const leadReady = this.allVideoFramesReady(h.store.time, BUFFER_LEAD_FRAMES);
+            const bufferTimedOut = bufferingStartedAt > 0 && (Date.now() - bufferingStartedAt) >= MAX_BUFFERING_WAIT_MS;
+            if (leadReady || segmenterState() === 'failed' || bufferTimedOut) {
+              h._enterPlaying(epoch);
+              progressed = true;
+            }
           }
           if (!progressed) {
             await this._waitProducer(16);
+          } else {
+            await this._waitProducer(0);
           }
         }
       } catch (err) {
         console.error('[PlaybackScheduler] startVideoProducer failed:', err);
       } finally {
+        if (this._activePool === pool) this._activePool = null;
         await pool.closeAll();
       }
     })();
@@ -646,6 +695,10 @@ export class PlaybackScheduler {
   }
 
   dispose() {
+    this._producerToken++;
+    const pool = this._activePool;
+    this._activePool = null;
+    if (pool) void pool.closeAll();
     this.cancelBackground();
     this.wakeProducer();
   }
