@@ -116,6 +116,13 @@ describe('resample', () => {
     const src = Float32Array.from([0, 10]);
     expect([...resample(src, 0, 0.25, 4)]).toEqual([0, 2.5, 5, 7.5]);
   });
+
+  it('never emits NaN when floating-point step accumulation approaches the source end', () => {
+    const src = new Float32Array(117).fill(1);
+    const out = resample(src, 0, (116 - 1e-13) / 47999, 48000);
+    expect(Number.isFinite(out[out.length - 1])).toBe(true);
+    for (let i = 0; i < out.length; i++) expect(Number.isFinite(out[i])).toBe(true);
+  });
 });
 
 describe('softClip', () => {

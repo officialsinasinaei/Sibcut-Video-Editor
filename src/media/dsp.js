@@ -68,8 +68,10 @@ export function resample(src, pos, step, count) {
   const len = src.length;
   if (count <= 0 || len === 0) return out;
   const end = pos + (count - 1) * step;
+  const drift = count * Number.EPSILON * (Math.abs(end) + Math.abs(step) + 1) * 4;
   // Fast in-bounds path avoids per-sample negative/tail branches on typical chunks.
-  if (step >= 0 && pos >= 0 && end + 1 < len && end < 0x80000000) {
+  // Reserve drift headroom so repeated `p += step` cannot step past `len - 1` into `undefined`.
+  if (step >= 0 && pos >= 0 && end + 1 + drift < len && end + drift < 0x80000000) {
     let p = pos;
     for (let i = 0; i < count; i++) {
       const idx = p | 0;
