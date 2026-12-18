@@ -1,0 +1,508 @@
+/**
+ * Timeline pointer and touch interactions: clip move, edge trim, keyframe
+ * drag, marquee selection, transition-chip edge trim, touch pinch/long-press,
+ * floating trim readout, and progressive edge auto-scroll.
+ */
+import { h, clamp } from '../../lib/dom.js';
+import { US, timecode, snapToFrame } from '../../lib/time.js';
+import * as T from '../../model/timeline.js';
+import { pref } from '../preferences-dialog.js';
+import { createTimelineTouch } from './timeline-touch.js';
+
+const SNAP_PX = 8;
+const SCROLL_EDGE_PX = 20;
+
+export function createTimelineDrag(ctx, env) {
+  const { store, player, actions } = ctx;
+  const {
+    el, scroller, content, tracksEl, snapLine, insertLine, marquee,
+    getRows, getClipEls, getPps, getTool, getCentered,
+    setActiveId, setPressedId, setPointerFocus,
+    contentPoint, timeToX, xToTime, headerWidth, render, setPps,
+  } = env;
+
+  let drag = null;
+
+  // Floating readout during trims and marker/keyframe drags.
+  const tipEl = h('div.tl-tip', { hidden: true, 'aria-hidden': 'true' });
+  el.append(tipEl);
+  const tip = {
+    show(ev, text) {
+      tipEl.hidden = false;
+      tipEl.textContent = text;
+      const r = el.getBoundingClientRect();
+      tipEl.style.transform = `translate(${ev.clientX - r.left + 12}px, ${ev.clientY - r.top - 30}px)`;
+    },
+    hide() {
+      tipEl.hidden = true;
+    },
+  };
+
+  function rowAt(y) {
+    return getRows().find((r) => y >= r.y && y < r.y + r.h) || null;
+  }
+
+  /** Where a dragged clip of kind would land at content y: an existing row or a new track index. */
+  function dropTarget(kind, y) {
+    const rows = getRows();
+    const row = rowAt(y);
+    if (row && row.track.kind === kind && !row.track.locked) return { trackId: row.track.id, row };
+    if (row && row.track.kind === kind && row.track.locked) return null;
+    // Above the first row or in the top gap: new track at the top of its group.
+    if (!rows.length) return null;
+    if (y < rows[0].y) {
+      if (kind === 'audio') return null;
+      const idx = kind === 'video' ? store.project.tracks.findIndex((t) => t.kind === 'video') : 0;
+      return { newTrackAt: Math.max(0, idx), y: rows[0].y - 6 };
+    }
+    const last = rows[rows.length - 1];
+    if (y >= last.y + last.h) {
+      if (kind !== 'audio') return null;
+      return { newTrackAt: store.project.tracks.length, y: last.y + last.h + 2 };
+    }
+    // Between rows: a new track there if the neighbors allow that kind.
+    for (let i = 0; i < rows.length - 1; i++) {
+      const a = rows[i];
+      const b = rows[i + 1];
+      if (y >= a.y + a.h && y < b.y) {
+        const ok = a.track.kind === kind || b.track.kind === kind;
+        if (ok && !(kind === 'video' && b.index > store.project.tracks.findIndex((t) => t.main))) return { newTrackAt: b.index, y: b.y - 3 };
+      }
+    }
+    return null;
+  }
+
+  function snapThreshold() {
+    return ((pref('snapPx') || SNAP_PX) / getPps()) * US;
+  }
+
+  function showSnap(t) {
+    if (t === null || t === undefined) {
+      snapLine.hidden = true;
+      return;
+    }
+    snapLine.hidden = false;
+    snapLine.style.transform = `translateX(${timeToX(t)}px)`;
+  }
+
+  // Edge auto-scroll while dragging or scrubbing (progressive speed near/past edges).
+  let scrollRaf = 0;
+  let scrollLastTs = 0;
+  let scrollV = 0;
+  let scrollStep = null;
+
+  function isAutoScrolling() {
+    if (!scrollV) return false;
+    if (scrollV < 0) return scroller.scrollLeft > 0;
+    const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+    return maxScroll <= 0 || scroller.scrollLeft < maxScroll;
+  }
+
+  function autoScrollTick(now) {
+    if (!scrollV) {
+      scrollRaf = 0;
+      return;
+    }
+    const dt = scrollLastTs ? Math.min(48, Math.max(4, now - scrollLastTs)) : 16.667;
+    scrollLastTs = now;
+    const prev = scroller.scrollLeft;
+    scroller.scrollLeft += scrollV * (dt / 16.667);
+    if (scroller.scrollLeft !== prev) scrollStep?.();
+    scrollRaf = requestAnimationFrame(autoScrollTick);
+  }
+
+  function autoScroll(ev, onStep = null) {
+    const r = scroller.getBoundingClientRect();
+    const left = r.left + headerWidth();
+    const right = r.left + scroller.clientWidth;
+    if (ev.clientX < left + SCROLL_EDGE_PX) {
+      const d = Math.max(0, left + SCROLL_EDGE_PX - ev.clientX);
+      scrollV = -Math.min(32, 4 + d * 0.4);
+    } else if (ev.clientX > right - SCROLL_EDGE_PX) {
+      const d = Math.max(0, ev.clientX - (right - SCROLL_EDGE_PX));
+      scrollV = Math.min(32, 4 + d * 0.4);
+    } else {
+      scrollV = 0;
+    }
+    scrollStep = onStep;
+    if (scrollV && !scrollRaf) {
+      scrollLastTs = 0;
+      scrollRaf = requestAnimationFrame(autoScrollTick);
+    } else if (!scrollV) {
+      stopAutoScroll();
+    }
+  }
+
+  function stopAutoScroll() {
+    if (scrollRaf) cancelAnimationFrame(scrollRaf);
+    scrollRaf = 0;
+    scrollLastTs = 0;
+    scrollV = 0;
+    scrollStep = null;
+  }
+
+  tracksEl.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') {
+      touchDown(e);
+      return;
+    }
+    if (e.button !== 0 && e.button !== 2) return;
+    const clipNode = e.target.closest('.tl-clip');
+    const p = contentPoint(e);
+    if (e.button === 2) return; // context menu handles it
+    setPressedId(clipNode?.dataset.id ?? null);
+    if (!clipNode) {
+      // Empty area: seek and start a marquee. Focus stays where the view is.
+      // (The browser focuses the lanes again on the mousedown that follows.)
+      setPointerFocus(true);
+      setTimeout(() => {
+        setPointerFocus(false);
+      });
+      tracksEl.focus?.({ preventScroll: true });
+      startMarquee(e, p);
+      return;
+    }
+    const id = clipNode.dataset.id;
+    const found = T.findClip(store.project, id);
+    if (!found) return;
+    setActiveId(id);
+    const tool = getTool();
+    if (tool === 'split') {
+      const t = snapToFrame(xToTime(p.x), store.fps);
+      store.update('Split', (proj) => Boolean(T.splitClip(proj, id, t)));
+      return;
+    }
+    const dot = e.target.closest('.kf-dot');
+    if (dot && store.selection.has(id) && !found.track.locked) {
+      e.preventDefault();
+      tracksEl.setPointerCapture(e.pointerId);
+      startKeyDrag(e, id, Number(dot.dataset.t), p);
+      return;
+    }
+    if (tool === 'forwardTrack' || tool === 'forwardAll') {
+      store.select(T.expandGroups(store.project, T.clipsFrom(store.project, id, { allTracks: tool === 'forwardAll' })));
+      if (found.track.locked) return;
+      e.preventDefault();
+      tracksEl.setPointerCapture(e.pointerId);
+      startMove(e, id, p);
+      return;
+    }
+    const edge = e.target.closest('.clip-trim')?.dataset.edge;
+    const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+    // Grouped clips are picked together; Alt picks a single member.
+    const members = e.altKey ? [id] : T.groupMembers(store.project, id);
+    if (additive) {
+      const on = !store.selection.has(id);
+      const next = new Set(store.selection);
+      for (const m of members) on ? next.add(m) : next.delete(m);
+      store.select([...next]);
+    } else if (!store.selection.has(id)) store.select(members);
+    if (found.track.locked) return;
+    e.preventDefault();
+    clipNode.focus({ preventScroll: true });
+    tracksEl.setPointerCapture(e.pointerId);
+    if (edge) startTrim(e, id, edge, p);
+    else startMove(e, id, p);
+  });
+
+  /** Drag a keyframe (every property keyed at that time) along its clip. */
+  function startKeyDrag(e, id, from, p0) {
+    const { clip } = T.findClip(store.project, id);
+    const dot = e.target.closest('.kf-dot');
+    let moved = false;
+    let to = from;
+    drag = { type: 'key' };
+    const move = (ev) => {
+      const pps = getPps();
+      const p = contentPoint(ev);
+      if (!moved && Math.abs(p.x - p0.x) < 3) return;
+      moved = true;
+      player.pause();
+      to = Math.round(clamp(from + ((p.x - p0.x) / pps) * US, 0, clip.duration));
+      to = snapToFrame(clip.start + to, store.fps) - clip.start;
+      if (dot) dot.style.left = `${(to / US) * pps}px`;
+      tip.show(ev, `Keyframe ${timecode(clip.start + to, store.fps)}`);
+    };
+    const up = () => {
+      tracksEl.removeEventListener('pointermove', move);
+      tracksEl.removeEventListener('pointerup', up);
+      tracksEl.removeEventListener('pointercancel', up);
+      tip.hide();
+      drag = null;
+      if (!moved) {
+        // A click on a keyframe moves the playhead to it.
+        store.seek(clip.start + from);
+        return;
+      }
+      if (to !== from) actions.moveKeyframe(id, from, to);
+      else render();
+    };
+    tracksEl.addEventListener('pointermove', move);
+    tracksEl.addEventListener('pointerup', up);
+    tracksEl.addEventListener('pointercancel', up);
+  }
+
+  function startMarquee(e, p0) {
+    const startT = xToTime(p0.x);
+    let moved = false;
+    const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+    const base = additive ? new Set(store.selection) : new Set();
+    tracksEl.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      const p = contentPoint(ev);
+      if (!moved && Math.hypot(p.x - p0.x, p.y - p0.y) < 4) return;
+      moved = true;
+      const x0 = Math.min(p0.x, p.x);
+      const x1 = Math.max(p0.x, p.x);
+      const y0 = Math.min(p0.y, p.y);
+      const y1 = Math.max(p0.y, p.y);
+      Object.assign(marquee.style, { left: `${x0}px`, top: `${y0}px`, width: `${x1 - x0}px`, height: `${y1 - y0}px` });
+      marquee.hidden = false;
+      const ta = xToTime(x0);
+      const tbb = xToTime(x1);
+      const ids = new Set(base);
+      for (const row of getRows()) {
+        if (row.y + row.h < y0 || row.y > y1) continue;
+        for (const c of row.track.clips) if (T.clipEnd(c) > ta && c.start < tbb) ids.add(c.id);
+      }
+      store.select(T.expandGroups(store.project, [...ids]));
+    };
+    const up = () => {
+      marquee.hidden = true;
+      tracksEl.removeEventListener('pointermove', move);
+      tracksEl.removeEventListener('pointerup', up);
+      tracksEl.removeEventListener('pointercancel', up);
+      if (!moved) {
+        if (!additive) store.clearSelection();
+        store.seek(snapToFrame(startT, store.fps));
+      }
+    };
+    tracksEl.addEventListener('pointermove', move);
+    tracksEl.addEventListener('pointerup', up);
+    tracksEl.addEventListener('pointercancel', up);
+  }
+
+  function startMove(e, id, p0, { withGroup = false } = {}) {
+    const { clip, track } = T.findClip(store.project, id);
+    const kind = track.kind;
+    // A finger picks one clip (the phone's clip tools are for one), but a group still moves as one.
+    const group = withGroup ? new Set(T.groupMembers(store.project, id)) : null;
+    // Where each moving clip starts, found in one pass (selections can hold thousands of clips).
+    const starts = new Map();
+    for (const t of store.project.tracks) {
+      if (t.locked) continue;
+      for (const c of t.clips) if (store.selection.has(c.id) || c.id === id || group?.has(c.id)) starts.set(c.id, c.start);
+    }
+    const moving = [...starts.keys()];
+    const exclude = new Set(moving);
+    drag = { type: 'move', ids: exclude, cls: '', move: (ev) => move(ev), last: null };
+    const points = T.snapPoints(store.project, { exclude, playhead: store.time });
+    let nodes = [];
+    const origStart = clip.start;
+    const startRow = getRows().find((r) => r.track === track);
+    let minStart = origStart;
+    for (const st of starts.values()) minStart = Math.min(minStart, st);
+    let moved = false;
+    let target = { start: origStart, trackId: track.id };
+    const move = (ev) => {
+      const pps = getPps();
+      drag.last = ev;
+      const p = contentPoint(ev);
+      if (!moved && Math.abs(p.x - p0.x) < 3 && Math.abs(p.y - p0.y) < 3) return;
+      autoScroll(ev); // reads layout, so before the writes below
+      if (!moved) {
+        moved = true;
+        // Builds the off-screen moving clips too (drag.ids keeps them), then holds them all.
+        render();
+        const clipEls = getClipEls();
+        nodes = moving.map((mid) => clipEls.get(mid)?.node).filter(Boolean);
+        drag.cls = 'dragging';
+        player.pause();
+        nodes.forEach((n) => n.classList.add('dragging'));
+      }
+      let start = origStart + ((p.x - p0.x) / pps) * US;
+      start = Math.max(origStart - minStart, start); // keep the group at or after 0
+      let snapAt = null;
+      if (store.toggles.snap !== ev.altKey && !isAutoScrolling()) {
+        const s = T.snapRange(start, clip.duration, points, snapThreshold());
+        if (s.snapped) {
+          start = s.start;
+          snapAt = s.at;
+        }
+      }
+      start = Math.max(0, Math.round(start));
+      showSnap(snapAt);
+      const dt = start - origStart;
+      let dy = 0;
+      insertLine.hidden = true;
+      const dropT = moving.length === 1 ? dropTarget(kind, p.y) : null;
+      if (dropT?.row) {
+        dy = dropT.row.y - startRow.y;
+        target = { start, trackId: dropT.row.track.id };
+        if (dropT.row.track.main && store.toggles.ripple) {
+          // Show where the clip will be inserted.
+          const idx = T.mainInsertIndex(store.project, start, id);
+          const others = dropT.row.track.clips.filter((c) => c.id !== id);
+          const at = idx < others.length ? others[idx].start : others.length ? T.clipEnd(others[others.length - 1]) : 0;
+          insertLine.hidden = false;
+          Object.assign(insertLine.style, { transform: `translateX(${timeToX(at)}px)`, top: `${dropT.row.y - 2}px`, height: `${dropT.row.h + 4}px`, width: '' });
+        }
+      } else if (dropT && dropT.newTrackAt !== undefined) {
+        dy = dropT.y - startRow.y - startRow.h / 2;
+        target = { start, newTrackAt: dropT.newTrackAt };
+        insertLine.hidden = false;
+        Object.assign(insertLine.style, { transform: `translateX(${timeToX(start)}px)`, top: `${dropT.y}px`, height: '3px', width: `${(clip.duration / US) * pps}px` });
+      } else {
+        target = { start, trackId: track.id };
+      }
+      for (const n of nodes) {
+        const st = starts.get(n.dataset.id);
+        if (st === undefined) continue;
+        n.style.transform = `translate(${timeToX(st + dt)}px, ${n.dataset.id === id ? dy : 0}px)`;
+      }
+    };
+    const up = () => {
+      tracksEl.removeEventListener('pointermove', move);
+      tracksEl.removeEventListener('pointerup', up);
+      tracksEl.removeEventListener('pointercancel', up);
+      showSnap(null);
+      insertLine.hidden = true;
+      drag = null;
+      stopAutoScroll();
+      nodes.forEach((n) => n.classList.remove('dragging'));
+      if (!moved) return;
+      const ok = store.update(moving.length > 1 ? 'Move clips' : 'Move clip', (proj) => T.moveClip(proj, id, target, { ...store.opts, with: moving }));
+      if (!ok) render(true);
+    };
+    tracksEl.addEventListener('pointermove', move);
+    tracksEl.addEventListener('pointerup', up);
+    tracksEl.addEventListener('pointercancel', up);
+  }
+
+  function startTrim(e, id, edge, p0) {
+    const { clip } = T.findClip(store.project, id);
+    const bounds = T.trimBounds(store.project, id, edge, store.opts);
+    const points = T.snapPoints(store.project, { exclude: new Set([id]), playhead: store.time });
+    const node = getClipEls().get(id).node;
+    const origEdge = edge === 'start' ? clip.start : T.clipEnd(clip);
+    let at = origEdge;
+    let moved = false;
+    drag = { type: 'trim', ids: new Set([id]), cls: '', move: (ev) => move(ev), last: null };
+    const move = (ev) => {
+      const pps = getPps();
+      drag.last = ev;
+      const p = contentPoint(ev);
+      if (!moved && Math.abs(p.x - p0.x) < 2) return;
+      autoScroll(ev); // reads layout, so before the writes below
+      if (!moved) {
+        moved = true;
+        drag.cls = 'trimming';
+        player.pause();
+        node.classList.add('trimming');
+      }
+      let t = origEdge + ((p.x - p0.x) / pps) * US;
+      let snapAt = null;
+      if (store.toggles.snap !== ev.altKey && !isAutoScrolling()) {
+        const s = T.snap(t, points, snapThreshold());
+        if (s.snapped) {
+          t = s.time;
+          snapAt = s.time;
+        }
+      }
+      at = Math.round(clamp(t, bounds.lo, bounds.hi));
+      if (snapAt !== null && at !== snapAt) snapAt = null;
+      showSnap(snapAt);
+      const start = edge === 'start' ? at : clip.start;
+      const end = edge === 'end' ? at : T.clipEnd(clip);
+      node.style.transform = `translateX(${timeToX(start)}px)`;
+      node.style.width = `${Math.max(2, ((end - start) / US) * pps)}px`;
+      // Preview the frame at the new edge.
+      player.setPreview(edge === 'start' ? at : Math.max(start, at - Math.round(US / store.fps)));
+      tip.show(ev, `${edge === 'start' ? 'Start' : 'End'} ${timecode(at, store.fps)}  Duration ${timecode(end - start, store.fps)}`);
+    };
+    const up = () => {
+      tracksEl.removeEventListener('pointermove', move);
+      tracksEl.removeEventListener('pointerup', up);
+      tracksEl.removeEventListener('pointercancel', up);
+      node.classList.remove('trimming');
+      showSnap(null);
+      tip.hide();
+      drag = null;
+      stopAutoScroll();
+      player.setPreview(null);
+      if (!moved || at === origEdge) {
+        render();
+        return;
+      }
+      store.update('Trim', (proj) => T.trimClip(proj, id, edge, at, store.opts));
+    };
+    tracksEl.addEventListener('pointermove', move);
+    tracksEl.addEventListener('pointerup', up);
+    tracksEl.addEventListener('pointercancel', up);
+  }
+
+  /**
+   * The transition chip sits on the trim grips of the clips either side of
+   * its cut. A click is the chip's; a drag trims the edge on the side it
+   * started (the right clip's start, or the left clip's end), as the grip would.
+   */
+  function chipDown(e, aId) {
+    if (e.button !== 0 || getTool() === 'split' || drag || touch.isTouchDrag()) return;
+    const a = T.findClip(store.project, aId);
+    const b = a && T.nextAdjacent(store.project, aId);
+    if (!b) return;
+    const p0 = contentPoint(e);
+    const left = p0.x < timeToX(T.clipEnd(a.clip));
+    const id = left ? aId : b.id;
+    const f = T.findClip(store.project, id);
+    // On touch only the selected clip's grips trim (see touchDown).
+    if (f.track.locked || (e.pointerType === 'touch' && !store.selection.has(id))) return;
+    const chip = e.currentTarget;
+    try {
+      chip.setPointerCapture(e.pointerId);
+    } catch {
+      /* the pointer already ended */
+    }
+    const off = () => {
+      chip.removeEventListener('pointermove', move);
+      chip.removeEventListener('pointerup', off);
+      chip.removeEventListener('pointercancel', off);
+    };
+    const move = (ev) => {
+      if (ev.pointerId !== e.pointerId || Math.abs(contentPoint(ev).x - p0.x) < 3) return;
+      off();
+      if (!store.selection.has(id)) store.select(e.altKey ? [id] : T.groupMembers(store.project, id));
+      setActiveId(id);
+      if (e.pointerType === 'touch') touch.holdTouch(e.pointerId);
+      else tracksEl.setPointerCapture(e.pointerId);
+      startTrim(e, id, left ? 'end' : 'start', p0);
+      drag.move(ev);
+    };
+    chip.addEventListener('pointermove', move);
+    chip.addEventListener('pointerup', off);
+    chip.addEventListener('pointercancel', off);
+  }
+
+  const touch = createTimelineTouch({
+    content, scroller, tracksEl, store,
+    getPps, setPps, getTool, getCentered, setActiveId,
+    contentPoint, xToTime, headerWidth, startTrim, startMove,
+  });
+  const touchDown = touch.touchDown;
+
+  return {
+    tip,
+    getDrag: () => drag,
+    rowAt,
+    dropTarget,
+    snapThreshold,
+    chipDown,
+    autoScroll,
+    stopAutoScroll,
+    isAutoScrolling,
+    dispose() {
+      stopAutoScroll();
+      touch.dispose();
+    },
+  };
+}

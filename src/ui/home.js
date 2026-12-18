@@ -3,83 +3,40 @@
  * three views. Home starts projects (blank by aspect ratio, from media, from
  * a template, or from a project file) and lists recent
  * projects with search, sort, grid or list view, rename, duplicate, export
- * and delete. Deleting
- * moves a project to the Trash, where it can be restored or deleted for good
- * (and is purged automatically after TRASH_DAYS).
+ * and delete. Deleting moves a project to the Trash, where it can be restored
+ * or deleted for good (and is purged automatically after TRASH_DAYS).
  */
-import { createElement, LayoutTemplate, ArchiveRestore, PackageOpen } from 'lucide';
+import { LayoutTemplate, PackageOpen } from 'lucide';
 import { h, announce } from '../lib/dom.js';
 import { icon, appIcon } from '../lib/icons.js';
 import { clock } from '../lib/time.js';
 import { RATIOS } from '../model/project.js';
 import { TEMPLATES } from '../model/templates.js';
 import { TRASH_DAYS } from '../storage/library.js';
-import { exportProjectBundle, importProjectBundle, downloadBlob, BUNDLE_ACCEPT } from '../storage/bundle.js';
+import { BUNDLE_ACCEPT } from '../storage/bundle.js';
 import { createProjectFromTemplate } from '../storage/template-project.js';
 import { MEDIA_ACCEPT } from '../media/media-types.js';
 import { showMenu, menuButton } from './menu.js';
-import { confirmDialog, promptDialog, toast, installTooltips, openDialog } from './dialog.js';
+import { promptDialog, toast, installTooltips } from './dialog.js';
 import { accountButton } from './topbar.js';
 import { prefs, setPref } from './prefs.js';
 import { templateCard, templatesView, openTemplateDialog } from './home-templates.js';
 import { TemplatePreview } from './template-preview.js';
 import { appTitle, isDesktop, getDesktopProjectFiles } from '../desktop/bridge.js';
 import { openSibcutProjectFile } from '../storage/desktop-project.js';
+import { lucide, relTime, formatSize, daysLeft, ratioGlyph } from './home-common.js';
+import { createCoverCache } from './home-covers.js';
+import { renderTrashView, restoreProject, deleteForever, emptyTrash } from './home-trash.js';
+import { exportBundle, importBundles, installHomeDrop } from './home-bundles.js';
 
-const DAY = 24 * 60 * 60 * 1000;
-/** "a, b, c and 2 more" for toasts. */
-const fewNames = (list) => `${list.slice(0, 3).join(', ')}${list.length > 3 ? ` and ${list.length - 3} more` : ''}`;
+export { formatSize, daysLeft };
+
 const QUICK_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '4:5', '21:9'];
 const VIEWS = [
   { id: 'home', label: 'Home', icon: () => icon('home', 18) },
   { id: 'templates', label: 'Templates', icon: () => lucide(LayoutTemplate, 18) },
   { id: 'trash', label: 'Trash', icon: () => icon('trash', 18) },
 ];
-
-function lucide(node, size = 16) {
-  const el = createElement(node);
-  el.setAttribute('width', size);
-  el.setAttribute('height', size);
-  el.setAttribute('aria-hidden', 'true');
-  el.setAttribute('focusable', 'false');
-  el.classList.add('icon');
-  return el;
-}
-
-function relTime(ts, now = Date.now()) {
-  const d = now - ts;
-  const m = Math.round(d / 60000);
-  if (m < 1) return 'Just now';
-  if (m < 60) return `${m} min ago`;
-  const hr = Math.round(m / 60);
-  if (hr < 24) return `${hr} hour${hr === 1 ? '' : 's'} ago`;
-  return new Date(ts).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
-}
-
-export function formatSize(n) {
-  if (!Number.isFinite(n) || n <= 0) return '0 KB';
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let v = n / 1024;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
-}
-
-/** Days left before a trashed project is deleted for good. */
-export function daysLeft(deletedAt, now = Date.now()) {
-  return Math.max(0, Math.ceil((deletedAt + TRASH_DAYS * DAY - now) / DAY));
-}
-
-function ratioGlyph(id, max = 18) {
-  const r = RATIOS.find((x) => x.id === id);
-  const w = r ? r.w : 16;
-  const hh = r ? r.h : 9;
-  const k = max / Math.max(w, hh);
-  return h('span.ratio-glyph', { style: { width: `${Math.round(w * k)}px`, height: `${Math.round(hh * k)}px` } });
-}
 
 function viewFromHash() {
   const m = /^#(templates|trash)$/.exec(location.hash);
@@ -101,9 +58,7 @@ export class Home {
     this.disposed = false;
     this.listRequest = 0;
     this.usageRequest = 0;
-    this.coverUrls = new Map();
-    this.coverLoads = new Map();
-    this.noCover = new Set(); // projects without a cover, so redraws (search) don't ask again
+    this.covers = createCoverCache(library, () => this.mainEl, () => this.disposed);
     this.view = viewFromHash();
     this.onHash = () => {
       const v = viewFromHash();
@@ -219,7 +174,7 @@ export class Home {
     this.mainEl = h('main#main.home-main', { tabindex: '-1' }, this.content, this.mobileStorage, this.importInput, this.bundleInput);
     this.dropHint = h('div.home-drop', { 'aria-hidden': 'true' }, h('div.home-drop-box', icon('import', 28), h('strong', 'Drop to start'), h('span', 'Media opens in a new project. Project files are added to your projects.')));
     const page = h('div.home', this.side, this.mainEl, this.dropHint);
-    this.installDrop(page);
+    installHomeDrop(page, { onBundles: (files) => this.importBundles(files), onMedia: (files) => this.onImportFiles(files) });
     this.root.replaceChildren(page);
     this.root.removeAttribute('aria-busy');
     installTooltips();
@@ -252,7 +207,7 @@ export class Home {
   renderView() {
     if (this.disposed) return;
     // Cards drawn before are gone: stop waiting to load their covers.
-    this.coverObserver?.disconnect();
+    this.covers.disconnect();
     this.renderNav();
     const appName = appTitle();
     const titles = { home: appName, templates: 'Templates', trash: 'Trash' };
@@ -263,7 +218,7 @@ export class Home {
       return;
     }
     if (this.view === 'trash') {
-      this.content.replaceChildren(this.trashView());
+      this.content.replaceChildren(renderTrashView(this));
       return;
     }
     this.content.replaceChildren(this.homeView());
@@ -300,10 +255,6 @@ export class Home {
       h('span.quick-icon', lucide(LayoutTemplate, 20)),
       h('span.quick-text', h('strong', 'Browse templates'), h('span', `${TEMPLATES.length} ready-made projects to make your own`)));
     tplCard.addEventListener('click', () => this.show('templates'));
-    const scriptCard = h('button.quick-card.wide', { type: 'button' },
-      h('span.quick-icon', icon('script', 20)),
-      h('span.quick-text', h('strong', 'Script to video'), h('span', 'Turn a script or a topic into a narrated video with AI')));
-    scriptCard.addEventListener('click', () => this.scriptToVideo());
     const ratios = QUICK_RATIOS.map((id) => {
       const r = RATIOS.find((x) => x.id === id);
       const b = h('button.quick-card.ratio', { type: 'button', 'aria-label': `${r.label} ${r.hint}, new project` },
@@ -363,7 +314,7 @@ export class Home {
       h('h1.sr-only', 'Video Studio'),
       h('section.home-start', { 'aria-label': 'Start a project' },
         banner,
-        h('div.quick-row', { role: 'group', 'aria-label': 'Quick start' }, importCard, fileCard, tplCard, scriptCard),
+        h('div.quick-row', { role: 'group', 'aria-label': 'Quick start' }, importCard, fileCard, tplCard),
         h('div.ratio-group', { role: 'group', 'aria-labelledby': 'ratio-h' }, h('h2#ratio-h.group-label', 'Blank project by shape'), h('div.ratio-grid', ratios))),
       h('section.home-section', { 'aria-labelledby': 'tpl-strip-h' },
         h('div.section-head', h('h2#tpl-strip-h', 'Start from a template'), allTemplates),
@@ -390,9 +341,8 @@ export class Home {
   }
 
   renderGrid() {
-    if (this.disposed) return;
-    if (!this.grid) return;
-    this.coverObserver?.disconnect();
+    if (this.disposed || !this.grid) return;
+    this.covers.disconnect();
     if (!this.loaded) {
       this.grid.replaceChildren(h('div.home-loading', { role: 'status' }, h('div.spinner'), 'Loading projects...'));
       return;
@@ -412,37 +362,8 @@ export class Home {
     this.grid.replaceChildren(...list.map((p) => this.card(p)));
   }
 
-  cover(p) {
-    const cover = h('div.project-cover', h('span.cover-fallback', icon('film', 22)));
-    this.watchCover(p.id, cover);
-    return cover;
-  }
-
-  /**
-   * Load a cover once its card is close to being scrolled into view: with
-   * many projects, reading every cover at once (a download each from the
-   * cloud) would hold up the ones on screen.
-   */
-  watchCover(id, el) {
-    if (this.coverUrls.has(id) || this.noCover.has(id) || typeof IntersectionObserver !== 'function') {
-      this.loadCover(id, el);
-      return;
-    }
-    this.coverIds ||= new WeakMap();
-    this.coverIds.set(el, id);
-    this.coverObserver ||= new IntersectionObserver((entries) => {
-      for (const e of entries) {
-        if (!e.isIntersecting) continue;
-        this.coverObserver.unobserve(e.target);
-        this.loadCover(this.coverIds.get(e.target), e.target);
-      }
-    }, { root: this.mainEl, rootMargin: '400px 0px' });
-    this.coverObserver.observe(el);
-  }
-
   card(p) {
-    const cover = this.cover(p);
-    const open = h('button.project-open', { type: 'button', 'aria-label': `Open ${p.name}, ${clock(p.duration || 0)}, edited ${relTime(p.modified)}` }, cover,
+    const open = h('button.project-open', { type: 'button', 'aria-label': `Open ${p.name}, ${clock(p.duration || 0)}, edited ${relTime(p.modified)}` }, this.covers.cover(p),
       h('span.project-meta', h('span.project-title', p.name), h('span.project-sub', `${clock(p.duration || 0)}  ·  ${relTime(p.modified)}`)));
     open.addEventListener('click', () => this.onOpen(p.id));
     const more = h('button.icon-btn.project-more', { type: 'button', 'aria-label': `More actions for ${p.name}` }, icon('more', 16));
@@ -461,36 +382,6 @@ export class Home {
       showMenu({ x: e.clientX, y: e.clientY }, items(), { label: p.name });
     });
     return li;
-  }
-
-  async loadCover(id, el) {
-    if (this.disposed) return;
-    let url = this.coverUrls.get(id);
-    if (!url) {
-      if (this.noCover.has(id)) return;
-      let pending = this.coverLoads.get(id);
-      if (!pending) {
-        pending = (async () => {
-          const blob = await this.library.coverBlob(id);
-          if (this.disposed) return null;
-          if (!blob) {
-            this.noCover.add(id);
-            return null;
-          }
-          const loaded = URL.createObjectURL(blob);
-          this.coverUrls.set(id, loaded);
-          return loaded;
-        })();
-        this.coverLoads.set(id, pending);
-      }
-      try {
-        url = await pending;
-      } finally {
-        if (this.coverLoads.get(id) === pending) this.coverLoads.delete(id);
-      }
-      if (!url || this.disposed) return;
-    }
-    el.replaceChildren(h('img', { src: url, alt: '', loading: 'lazy', decoding: 'async' }));
   }
 
   /**
@@ -534,7 +425,7 @@ export class Home {
       toast(`${p.name} moved to the Trash`, {
         kind: 'success',
         duration: 6000,
-        action: { label: 'Undo', onClick: () => this.restore(p, { quiet: true }) },
+        action: { label: 'Undo', onClick: () => restoreProject(this, p, { quiet: true }) },
       });
     } catch {
       toast("Couldn't move the project to the Trash.", { kind: 'error' });
@@ -565,181 +456,32 @@ export class Home {
     if (blob) await this.library.saveCover(id, blob);
   }
 
-  /* Trash view ------------------------------------------------------------------ */
-
-  trashView() {
-    const empty = h('button.btn.small', { type: 'button', disabled: !this.trash.length }, icon('trash', 14), 'Empty Trash');
-    empty.addEventListener('click', () => this.emptyTrash());
-    const list = h('div.project-grid.trash-grid', { role: 'list', 'aria-label': 'Projects in the Trash' });
-    if (!this.loaded) list.append(h('div.home-loading', { role: 'status' }, h('div.spinner'), 'Loading...'));
-    else if (this.loadError) list.append(h('div.home-empty', { role: 'listitem' }, icon('cloudOff', 28), h('p', "Couldn't load the Trash."), h('button.btn', { type: 'button', onclick: () => this.load() }, 'Try again')));
-    else if (!this.trash.length) list.append(h('div.home-empty', { role: 'listitem' }, icon('trash', 28), h('p', 'The Trash is empty.')));
-    else list.append(...this.trash.map((p) => this.trashCard(p)));
-    return h('section.home-section', { 'aria-labelledby': 'trash-h' },
-      h('div.section-head',
-        h('div', h('h1#trash-h.view-title', 'Trash'), h('p.view-sub', `Projects in the Trash are deleted for good after ${TRASH_DAYS} days. Media files stay in your storage.`)),
-        h('div.section-tools', empty)),
-      list);
+  exportBundle(p) {
+    return exportBundle(this.library, p);
   }
 
-  trashCard(p) {
-    const left = daysLeft(p.deletedAt);
-    const restore = h('button.btn.small', { type: 'button', 'aria-label': `Restore ${p.name}` }, lucide(ArchiveRestore, 14), 'Restore');
-    restore.addEventListener('click', () => this.restore(p));
-    const del = h('button.btn.small.ghost.danger-text', { type: 'button', 'aria-label': `Delete ${p.name} forever` }, 'Delete forever');
-    del.addEventListener('click', () => this.deleteForever(p));
-    const items = () => [
-      { label: 'Restore', icon: 'undo', onSelect: () => this.restore(p) },
-      { label: 'Export project file', icon: 'download', onSelect: () => this.exportBundle(p) },
-      'separator',
-      { label: 'Delete forever', icon: 'trash', danger: true, onSelect: () => this.deleteForever(p) },
-    ];
-    const li = h('div.project-card.trashed', { role: 'listitem' },
-      h('div.project-open.static', this.cover(p),
-        h('span.project-meta', h('span.project-title', p.name), h('span.project-sub', `Deleted ${relTime(p.deletedAt)}  ·  ${left} day${left === 1 ? '' : 's'} left`))),
-      h('div.trash-actions', restore, del));
-    li.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      showMenu({ x: e.clientX, y: e.clientY }, items(), { label: p.name });
-    });
-    return li;
+  importBundles(files) {
+    return importBundles(this, files);
   }
 
-  async restore(p, { quiet = false } = {}) {
-    try {
-      await this.library.restoreProject(p.id);
-      await this.refreshLists();
-      if (quiet) announce(`${p.name} restored`);
-      else toast(`${p.name} restored`, { kind: 'success', action: { label: 'Open', onClick: () => this.onOpen(p.id) } });
-    } catch {
-      toast("Couldn't restore the project.", { kind: 'error' });
-    }
+  restore(p, opts) {
+    return restoreProject(this, p, opts);
   }
 
-  async deleteForever(p) {
-    if (await this.openElsewhere(p, 'delete it')) return;
-    const ok = await confirmDialog({ title: 'Delete forever?', message: `${p.name} will be deleted permanently. This can't be undone.`, confirm: 'Delete forever', danger: true });
-    if (!ok) return;
-    try {
-      await this.library.deleteProject(p.id);
-      await this.refreshLists();
-      announce(`${p.name} deleted`);
-    } catch {
-      toast("Couldn't delete the project.", { kind: 'error' });
-    }
+  deleteForever(p) {
+    return deleteForever(this, p);
   }
 
-  async emptyTrash() {
-    const n = this.trash.length;
-    if (!n) return;
-    const ok = await confirmDialog({ title: 'Empty the Trash?', message: `${n} project${n === 1 ? '' : 's'} will be deleted permanently. This can't be undone.`, confirm: 'Empty Trash', danger: true });
-    if (!ok) return;
-    let emptied = true;
-    try {
-      await this.library.emptyTrash();
-    } catch {
-      emptied = false;
-      toast("Couldn't empty the Trash.", { kind: 'error' });
-    }
-    await this.refreshLists().catch(() => {});
-    if (emptied) announce('Trash emptied');
+  emptyTrash() {
+    return emptyTrash(this);
   }
 
-  /* Project files ------------------------------------------------------------------ */
-
-  progress(title, text) {
-    const bar = h('progress.home-progress', { max: 1, value: 0, 'aria-label': title });
-    const label = h('p.dialog-text', { role: 'status' }, text);
-    const d = openDialog({ title, body: h('div', label, bar), className: 'small', closeOnBackdrop: false });
-    return {
-      set(done, total, msg) {
-        bar.max = Math.max(1, total);
-        bar.value = done;
-        if (msg) label.textContent = msg;
-      },
-      close: () => d.close(),
-    };
+  loadCover(id, el) {
+    return this.covers.loadCover(id, el);
   }
 
-  async exportBundle(p) {
-    const pr = this.progress('Export project file', `Packing ${p.name}...`);
-    let res;
-    try {
-      res = await exportProjectBundle(this.library, p.id, {
-        onProgress: ({ done, total, name }) => pr.set(done, total, name ? `Packing ${name}...` : 'Finishing...'),
-      });
-    } catch (err) {
-      console.error(err);
-      pr.close();
-      toast(err?.message || "Couldn't export the project.", { kind: 'error' });
-      return;
-    }
-    pr.close();
-    if (res.missing.length) toast(`${res.missing.length} file${res.missing.length === 1 ? ' was' : 's were'} missing and left out: ${fewNames(res.missing)}`, { kind: 'error' });
-    this.deliver(res);
-  }
-
-  /** Download the project bundle file. */
-  deliver({ blob, fileName }) {
-    downloadBlob(blob, fileName);
-    toast(`Downloaded ${fileName}`, { kind: 'success' });
-  }
-
-  async importBundles(files) {
-    let last = null;
-    for (const file of files) {
-      const pr = this.progress('Open project file', `Reading ${file.name}...`);
-      try {
-        const { project, missing } = await importProjectBundle(this.library, file, {
-          onProgress: ({ done, total, name }) => pr.set(done, total, name ? `Adding ${name}...` : 'Saving...'),
-        });
-        last = project;
-        pr.close();
-        if (missing.length) toast(`${project.name}: ${missing.length} file${missing.length === 1 ? ' is' : 's are'} not in the project file: ${fewNames(missing)}`, { kind: 'error' });
-      } catch (err) {
-        pr.close();
-        toast(`${file.name}: ${err?.message || "Couldn't open this project file."}`, { kind: 'error' });
-      }
-    }
-    if (!last) return;
-    if (this.view !== 'home') this.show('home');
-    await this.refreshLists();
-    const p = last;
-    toast(`Added ${p.name}`, { kind: 'success', action: { label: 'Open', onClick: () => this.onOpen(p.id) } });
-  }
-
-  /* Drag and drop ------------------------------------------------------------------ */
-
-  installDrop(page) {
-    let depth = 0;
-    const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
-    page.addEventListener('dragenter', (e) => {
-      if (!hasFiles(e)) return;
-      e.preventDefault();
-      depth++;
-      page.classList.add('dropping');
-    });
-    page.addEventListener('dragover', (e) => {
-      if (!hasFiles(e)) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'copy';
-    });
-    page.addEventListener('dragleave', () => {
-      depth = Math.max(0, depth - 1);
-      if (!depth) page.classList.remove('dropping');
-    });
-    page.addEventListener('drop', async (e) => {
-      if (!hasFiles(e)) return;
-      e.preventDefault();
-      depth = 0;
-      page.classList.remove('dropping');
-      const files = [...e.dataTransfer.files];
-      const bundles = files.filter((f) => /\.zip$/i.test(f.name));
-      const media = files.filter((f) => !bundles.includes(f));
-      // Both at once: the project files are added, then the media opens in a new project.
-      if (bundles.length) await this.importBundles(bundles);
-      if (media.length) this.onImportFiles(media);
-    });
+  get coverUrls() {
+    return this.covers.coverUrls;
   }
 
   /* Storage readout ---------------------------------------------------------------- */
@@ -770,14 +512,8 @@ export class Home {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
-    this._offAccount?.();
     this._disposeAcctBtn?.();
-    this._scriptLifetime?.abort();
     window.removeEventListener('hashchange', this.onHash);
-    this.coverObserver?.disconnect();
-    for (const u of this.coverUrls.values()) URL.revokeObjectURL(u);
-    this.coverUrls.clear();
-    this.coverLoads.clear();
-    this.noCover.clear();
+    this.covers.dispose();
   }
 }

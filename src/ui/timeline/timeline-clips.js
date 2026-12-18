@@ -1,0 +1,277 @@
+/**
+ * Timeline clip elements, badges, multi-camera angle labels/cuts, transition
+ * chips, and roving focus restoration after re-renders.
+ */
+import { h } from '../../lib/dom.js';
+import { icon } from '../../lib/icons.js';
+import { US, timecode, spokenDuration } from '../../lib/time.js';
+import * as T from '../../model/timeline.js';
+import { hasCurve } from '../../model/speed-curve.js';
+import { keyTimes } from '../../model/keyframes.js';
+import { TRANSITIONS } from '../../model/catalog.js';
+import { LABEL_COLORS, easeLabel } from '../organize-actions.js';
+import { angleAt, angleName, visibleCuts } from '../../model/multicam.js';
+import { trackNames } from './timeline-headers.js';
+
+const TYPE_LABEL = { video: 'Video', image: 'Photo', audio: 'Audio', text: 'Text', sticker: 'Graphic', avatar: 'Avatar', effect: 'Effect', filter: 'Filter', adjust: 'Color layer', compound: 'Compound clip' };
+
+function iconForClip(c) {
+  if (c.multicam) return 'multicam';
+  return { video: 'film', image: 'image', audio: 'music', text: 'text', sticker: 'sticker', avatar: 'avatar', effect: 'effects', filter: 'filters', adjust: 'adjust', compound: 'layers' }[c.type];
+}
+
+/**
+ * A clip's spoken name. It starts with the text shown on the clip (name,
+ * length, badges), so speech input and screen readers match what is seen.
+ */
+function clipAria(clip, track, e) {
+  const visible = [e.name.textContent, e.dur.textContent, e.badges.textContent].filter(Boolean).join(' ');
+  const bits = [visible, TYPE_LABEL[clip.type], `starts at ${spokenDuration(clip.start)}`, `length ${spokenDuration(clip.duration)}`];
+  if (track.main) bits.push('base track');
+  if (hasCurve(clip)) bits.push('speed curve');
+  else if (clip.speed && clip.speed !== 1) bits.push(`speed ${clip.speed}x`);
+  if (clip.muted) bits.push('muted');
+  if (track.locked) bits.push('locked');
+  return bits.join(', ');
+}
+
+export function createClipsRenderer(ctx, env) {
+  const { store, actions } = ctx;
+  const { content, tracksEl, clipEls, trChips, timeToX, getPps, getRows, getDrag, getActiveId, setActiveId, render, chipDown } = env;
+  // Multi-camera clips on screen: their label names the angle at the playhead.
+  let multicams = [];
+
+  function clipEl(clip) {
+    let e = clipEls.get(clip.id);
+    if (!e) {
+      const name = h('span.clip-name');
+      const dur = h('span.clip-dur');
+      const badges = h('span.clip-badges');
+      const cv = h('canvas.clip-canvas', { 'aria-hidden': 'true' });
+      const kf = h('div.clip-kf', { 'aria-hidden': 'true' });
+      const cuts = h('div.clip-cuts', { 'aria-hidden': 'true' });
+      const node = h('div.tl-clip', { role: 'option', tabindex: '-1', 'data-id': clip.id },
+        cv,
+        cuts,
+        // The spaces are not laid out (flex) but keep the words apart in the clip's text.
+        h('div.clip-head', h('span.clip-type', icon(iconForClip(clip), 12)), name, ' ', dur, ' ', badges),
+        kf,
+        h('div.clip-trim.l', { 'data-edge': 'start', 'aria-hidden': 'true' }),
+        h('div.clip-trim.r', { 'data-edge': 'end', 'aria-hidden': 'true' }),
+      );
+      e = { node, name, dur, badges, cv, kf, cuts, sig: '', cutSig: '' };
+      clipEls.set(clip.id, e);
+    }
+    return e;
+  }
+
+  /** Clip name, plus the angle showing at the playhead on a multi-camera clip. */
+  function clipText(clip) {
+    const label = T.clipLabel(store.project, clip);
+    if (!clip.multicam) return label;
+    const inner = Math.min(clip.in + clip.duration - 1, Math.max(clip.in, store.time - clip.start + clip.in));
+    return `${label} · ${angleName(clip, angleAt(clip.multicam, inner))}`;
+  }
+
+  function refreshAngleLabels() {
+    for (const clip of multicams) {
+      const e = clipEls.get(clip.id);
+      const text = clipText(clip);
+      if (!e || e.name.textContent === text) continue;
+      e.name.textContent = text;
+      const track = T.findClip(store.project, clip.id)?.track;
+      if (track) e.node.setAttribute('aria-label', clipAria(clip, track, e));
+    }
+  }
+
+  /** A multi-camera clip's angle cuts: a mark with the angle number where each run starts. */
+  function renderCuts(e, clip, pps) {
+    const mc = clip.multicam;
+    const sig = mc ? `${pps}|${clip.in}|${clip.duration}|${JSON.stringify(mc.cuts)}` : '';
+    if (sig === e.cutSig) return;
+    e.cutSig = sig;
+    if (!mc) {
+      e.cuts.replaceChildren();
+      return;
+    }
+    const runs = [{ t: clip.in, angle: angleAt(mc, clip.in) }, ...visibleCuts(clip)];
+    e.cuts.replaceChildren(...runs.map((c, i) => h(`span.mc-mark${i ? '' : '.first'}`, { style: { left: `${((c.t - clip.in) / US) * pps}px` } }, String(c.angle + 1))));
+  }
+
+  /** Transition chips on the cuts in view (t0..t1), plus a selected or focused one. */
+  function renderTransitions(t0, t1) {
+    const rows = getRows();
+    const pps = getPps();
+    const keep = new Set();
+    rows.forEach((row) => {
+      if (row.track.kind !== 'video') return;
+      const clips = row.track.clips;
+      for (let i = 0; i < clips.length - 1; i++) {
+        const a = clips[i];
+        const b = clips[i + 1];
+        const cut = T.clipEnd(a);
+        if (Math.abs(b.start - cut) > 2000) continue;
+        // Only cuts a transition can go on (not next to compound clips or graphics).
+        if (!a.transition && ((a.type !== 'video' && a.type !== 'image') || b.type === 'compound')) continue;
+        const id = a.id;
+        let chip = trChips.get(id);
+        if ((cut < t0 || cut > t1) && store.transition !== id && !(chip && chip === document.activeElement)) continue;
+        const has = Boolean(a.transition);
+        // Show chips for existing transitions; others appear on hover as "add" targets.
+        keep.add(id);
+        if (!chip) {
+          chip = h('button.tl-transition', { type: 'button' }, icon('transition', 12));
+          chip.addEventListener('pointerdown', (e) => chipDown(e, id));
+          chip.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const clip = T.findClip(store.project, id)?.clip;
+            if (clip?.transition) store.selectTransition(id);
+            else {
+              ctx.assets.show('transitions');
+              actions.applyTransition('mix', { clipId: id });
+              store.selectTransition(id);
+            }
+          });
+          trChips.set(id, chip);
+        }
+        const name = has ? TRANSITIONS.find((t) => t.id === a.transition.id)?.label || 'Transition' : null;
+        const label = has ? `${name} transition between ${T.clipLabel(store.project, a)} and ${T.clipLabel(store.project, b)}` : `Add transition after ${T.clipLabel(store.project, a)}`;
+        const w = has ? Math.max(18, (a.transition.duration / US) * pps) : 18;
+        const sig = `${has}|${store.transition === id}|${label}|${name}|${timeToX(cut) - w / 2}|${row.y + row.h / 2 - 9}|${w}`;
+        if (chip._sig !== sig) {
+          chip._sig = sig;
+          chip.className = `tl-transition${has ? ' has' : ''}${store.transition === id ? ' selected' : ''}`;
+          chip.setAttribute('aria-label', label);
+          chip.setAttribute('data-tip', has ? name : 'Add transition');
+          chip.style.left = `${timeToX(cut) - w / 2}px`;
+          chip.style.top = `${row.y + row.h / 2 - 9}px`;
+          chip.style.width = `${w}px`;
+        }
+        if (chip.parentNode !== content) content.append(chip);
+      }
+    });
+    for (const [id, chip] of trChips) {
+      if (!keep.has(id)) {
+        chip.remove();
+        trChips.delete(id);
+      }
+    }
+  }
+
+  /**
+   * The focused clip's node was rebuilt or its clip is gone (deleted, cut,
+   * nested, undone): focus it again, or the clip now in its place on its
+   * track, so keyboard users stay in the timeline instead of on the page.
+   */
+  function keepFocus(id, at) {
+    let target = T.findClip(store.project, id) ? id : null;
+    if (!target && at) {
+      const track = T.findTrack(store.project, at.track) || T.mainTrack(store.project);
+      const clips = track?.clips || [];
+      target = (clips.find((c) => T.clipEnd(c) > at.start) || clips.at(-1))?.id || null;
+    }
+    if (!target) {
+      tracksEl.focus({ preventScroll: true });
+      return;
+    }
+    setActiveId(target);
+    if (!clipEls.get(target)?.node.isConnected) render();
+    const node = clipEls.get(target)?.node;
+    if (!node?.isConnected) return;
+    node.tabIndex = 0;
+    node.focus({ preventScroll: true });
+  }
+
+  function renderClips(t0, t1, force) {
+    const rows = getRows();
+    const pps = getPps();
+    const drag = getDrag();
+    const activeId = getActiveId();
+    const keep = new Set();
+    const live = new Set();
+    multicams = [];
+    const fps = store.fps;
+    // Track rows (lanes).
+    let lanes = tracksEl.querySelectorAll(':scope > .tl-lane');
+    if (lanes.length !== rows.length || force || [...lanes].some((l, i) => l.dataset.track !== rows[i].track.id)) {
+      tracksEl.replaceChildren(...rows.map(({ track, y, h: hgt }) => h(`div.tl-lane.kind-${track.kind}${track.main ? '.main' : ''}`, { role: 'listbox', 'aria-multiselectable': 'true', 'aria-orientation': 'horizontal', 'data-track': track.id, style: { top: `${y}px`, height: `${hgt}px` } })));
+      lanes = tracksEl.querySelectorAll(':scope > .tl-lane');
+      clipEls.forEach((v) => v.node.remove());
+    }
+    const names = trackNames(rows);
+    rows.forEach((row, i) => {
+      const lane = lanes[i];
+      lane.style.top = `${row.y}px`;
+      lane.style.height = `${row.h}px`;
+      // The same name as its header, a renamed track's own included.
+      const name = names[i];
+      if (lane.getAttribute('aria-label') !== name) lane.setAttribute('aria-label', name);
+      lane.classList.toggle('locked', row.track.locked);
+      lane.classList.toggle('hidden-track', row.track.hidden);
+      for (const clip of row.track.clips) {
+        live.add(clip.id);
+        const visible = T.clipEnd(clip) >= t0 && clip.start <= t1;
+        // Off-screen clips are only kept while dragged (they move into view with the drag).
+        if (!visible && !drag?.ids?.has(clip.id) && clip.id !== activeId) continue;
+        keep.add(clip.id);
+        const e = clipEl(clip);
+        e.at = { track: row.track.id, start: clip.start };
+        if (e.node.parentNode !== lane) lane.append(e.node);
+        const x = timeToX(clip.start);
+        const w = Math.max(2, (clip.duration / US) * pps);
+        // Clips being dragged or trimmed keep their preview position.
+        const held = drag?.cls && drag.ids.has(clip.id);
+        if (!held) {
+          e.node.style.transform = `translateX(${x}px)`;
+          e.node.style.width = `${w}px`;
+        }
+        e.node.className = `tl-clip type-${clip.type}${store.selection.has(clip.id) ? ' selected' : ''}${row.track.locked ? ' locked' : ''}${w < 40 ? ' narrow' : ''}${clip.caption ? ' caption' : ''}${clip.disabled ? ' disabled' : ''}${clip.group ? ' grouped' : ''}${clip.label ? ' labeled' : ''}${held ? ` ${drag.cls}` : ''}`;
+        if (clip.label) e.node.style.setProperty('--clip-tag', LABEL_COLORS[clip.label]);
+        else e.node.style.removeProperty('--clip-tag');
+        e.node.setAttribute('aria-selected', String(store.selection.has(clip.id)));
+        e.node.tabIndex = clip.id === activeId ? 0 : -1;
+        const label = clipText(clip);
+        if (clip.multicam) multicams.push(clip);
+        const sig = `${label}|${clip.duration}|${clip.speed}|${clip.muted}|${row.track.locked}|${clip.start}|${clip.disabled}|${clip.group}|${clip.label}|${hasCurve(clip)}|${Boolean(clip.filter)}|${clip.effects?.length || 0}`;
+        if (e.sig !== sig) {
+          e.sig = sig;
+          e.name.textContent = label;
+          e.dur.textContent = clip.type === 'video' || clip.type === 'audio' || clip.type === 'image' ? timecode(clip.duration, fps) : '';
+          const badges = [];
+          if (hasCurve(clip)) badges.push(h('span.badge.curve-badge', { title: 'Speed curve' }, icon('speedCurve', 10)));
+          else if (clip.speed && clip.speed !== 1) badges.push(h('span.badge', `${+clip.speed.toFixed(2)}x`));
+          if (clip.freeze) badges.push(h('span.badge', icon('freeze', 10)));
+          if (clip.muted) badges.push(h('span.badge', icon('mute', 10)));
+          if (clip.filter) badges.push(h('span.badge', icon('filters', 10)));
+          if (clip.effects?.length) badges.push(h('span.badge', { title: `${clip.effects.length} clip ${clip.effects.length === 1 ? 'effect' : 'effects'}` }, icon('effects', 10), clip.effects.length > 1 ? String(clip.effects.length) : null));
+          if (clip.group) badges.push(h('span.badge', { title: 'Grouped' }, icon('group', 10)));
+          if (clip.disabled) badges.push(h('span.badge', { title: 'Disabled' }, icon('powerOff', 10)));
+          e.badges.replaceChildren(...badges);
+          e.node.setAttribute('aria-label', clipAria(clip, row.track, e));
+        }
+        if (clip.multicam || e.cutSig) renderCuts(e, clip, pps);
+        // Keyframe diamonds for the selected clip.
+        if (store.selection.has(clip.id) && clip.keyframes && Object.keys(clip.keyframes).length) {
+          const local = store.time - clip.start;
+          const near = Math.round(US / store.fps / 2);
+          e.kf.replaceChildren(...keyTimes(clip.keyframes).map((t) => h(`span.kf-dot${Math.abs(t - local) <= near ? '.current' : ''}`, { 'data-t': String(t), 'data-ease': T.keyEaseAt(clip, t) || 'linear', title: `Keyframe at ${timecode(clip.start + t, fps)} (${T.keyEaseAt(clip, t) ? easeLabel(T.keyEaseAt(clip, t)) : 'Mixed easing'})`, style: { left: `${(t / US) * pps}px` } })));
+        } else if (e.kf.childNodes.length) e.kf.replaceChildren();
+      }
+    });
+    for (const [id, e] of clipEls) {
+      if (!keep.has(id)) {
+        e.node.remove();
+        if (!live.has(id)) clipEls.delete(id);
+      }
+    }
+    return live.size;
+  }
+
+  return {
+    renderClips,
+    renderTransitions,
+    refreshAngleLabels,
+    keepFocus,
+    hasMulticams: () => multicams.length > 0,
+  };
+}

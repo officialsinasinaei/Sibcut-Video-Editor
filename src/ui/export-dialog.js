@@ -12,137 +12,20 @@ import { audibleClips } from '../engine/scene.js';
 import {
   RESOLUTIONS, FRAME_RATES, BITRATE_LEVELS, QUALITY_MODES, SPEED_PRESETS, BIT_DEPTHS, ENCODER_BACKENDS, EXPORT_PRESETS,
   VIDEO_CODECS, CONTAINERS, AUDIO_FORMATS, DEFAULT_SETTINGS,
-  outputSize, videoBitrate, estimateSize, reconcile, audioCodecFor, detectCapabilities, exportProject, renderStill,
-  describeError, formatBytes, safeFileName, renderFrames, WAV_MAX_US, WAV_TOO_LONG,
+  outputSize, videoBitrate, estimateSize, reconcile, audioCodecFor, detectCapabilities, renderStill,
+  describeError, formatBytes, safeFileName, WAV_MAX_US, WAV_TOO_LONG,
 } from '../engine/exporter.js';
-import { exportHybrid, routeExportBackend } from '../engine/hybrid-exporter.js';
-import { isNativeFfmpegAvailable, detectFfmpegCapabilities, exportWithFfmpeg } from '../engine/ffmpeg-exporter.js';
+import { isNativeFfmpegAvailable, detectFfmpegCapabilities } from '../engine/ffmpeg-exporter.js';
 import { getFfmpegExportBridge } from '../desktop/bridge.js';
 import { sliceProject, exportSpan } from '../model/slice.js';
-import { GifWriter } from '../media/gif.js';
-import { captionCues, toSrt } from '../media/transcribe.js';
-import { openDialog, toast } from './dialog.js';
-import { prefs, setPref } from './prefs.js';
-
-let seq = 0;
-
-/** Frame rates picked in the dialog this session, by project and timeline; otherwise exports use the timeline's own. */
-const pickedFps = new Map();
-
-/**
- * Settings worth remembering on this device: not the per-project name, and not what to
- * export. A remembered "Selected clip" would quietly export only part of the next video.
- */
-function remember(s) {
-  const { name, scope, ...rest } = s;
-  void name;
-  void scope;
-  setPref('exportSettings', rest);
-}
-
-function secondsLabel(sec) {
-  if (!Number.isFinite(sec)) return '--:--';
-  return clock(Math.max(0, sec) * US);
-}
-
-const BACKEND_LABELS = {
-  webcodecs: 'WebCodecs GPU',
-  ffmpeg_hw: 'FFmpeg Hardware',
-  ffmpeg_sw: 'FFmpeg Software',
-  gif: 'FFmpeg GIF',
-  gif_browser: 'Browser GIF',
-  captions: 'SRT Captions',
-};
-
-function formatBackendBadge(backend, encoder) {
-  const label = BACKEND_LABELS[backend] || backend || 'Auto';
-  return encoder ? `${label} · ${encoder}` : label;
-}
-
-function formatSpeed({ fps, targetFps, fraction, durationUs, elapsed }) {
-  if (fps > 0 && targetFps > 0) {
-    const nx = fps / targetFps;
-    return `${nx.toFixed(1)}x (${fps.toFixed(0)} fps)`;
-  }
-  if (elapsed > 0 && fraction > 0 && durationUs > 0) {
-    const nx = (fraction * (durationUs / US)) / elapsed;
-    return `${nx.toFixed(1)}x`;
-  }
-  return '--';
-}
-
-/** A labeled native select with stable id. */
-function select(label, options, value, onChange) {
-  const id = `exp-${++seq}`;
-  const el = h('select.select', { id }, options.map((o) => h('option', { value: String(o.value) }, o.label)));
-  el.value = String(value);
-  el.addEventListener('change', () => onChange(el.value));
-  const row = h('div.export-row', h('label.export-label', { for: id }, label), el);
-  return {
-    row,
-    el,
-    setOptions(opts, v) {
-      el.replaceChildren(...opts.map((o) => h('option', { value: String(o.value) }, o.label)));
-      el.value = String(v);
-    },
-    set(v) {
-      el.value = String(v);
-    },
-  };
-}
-
-/** Section with a checkbox heading (Video, Audio) that turns that output on or off. */
-function checkSection(title, checked, onChange, body) {
-  const id = `exp-${++seq}`;
-  const box = h('input.export-check', { type: 'checkbox', id, checked });
-  const content = h('div.export-section-body', { id: `${id}-body` }, body);
-  box.setAttribute('aria-controls', `${id}-body`);
-  box.addEventListener('change', () => {
-    content.classList.toggle('off', !box.checked);
-    content.inert = !box.checked;
-    onChange(box.checked);
-  });
-  content.classList.toggle('off', !checked);
-  content.inert = !checked;
-  const el = h('section.export-section', h('div.export-section-head', box, h('label.export-section-title', { for: id }, title)), content);
-  return { el, box };
-}
-
-const GIF_WIDTHS = [240, 320, 480, 640, 800, 1080];
-const GIF_FPS = [8, 10, 12, 15, 20, 25];
-const EXTRA_DEFAULTS = { scope: 'all', gif: false, gifWidth: 480, gifFps: 12, gifLoop: true, captions: false };
-
-/** Encode [project] as an animated GIF. */
-async function exportGif(project, library, s, { signal, onProgress }) {
-  const { width: pw, height: ph } = project.settings;
-  const width = Math.min(s.gifWidth, pw);
-  const height = Math.max(2, Math.round((ph * width) / pw / 2) * 2);
-  const gif = new GifWriter(width, height, { loop: s.gifLoop ? 0 : null });
-  const scratch = document.createElement('canvas');
-  scratch.width = width;
-  scratch.height = height;
-  const g = scratch.getContext('2d', { willReadFrequently: true });
-  const started = performance.now();
-  const duration = projectDuration(project);
-  let n = 0;
-  for await (const f of renderFrames(project, library, { width, height, fps: s.gifFps, signal })) {
-    g.drawImage(f.canvas, 0, 0, width, height);
-    gif.addFrame(g.getImageData(0, 0, width, height).data, 1000 / s.gifFps);
-    n = f.index + 1;
-    const elapsed = (performance.now() - started) / 1000;
-    let preview = null;
-    if (onProgress && n % 10 === 1 && typeof createImageBitmap === 'function') {
-      try {
-        preview = await createImageBitmap(scratch);
-      } catch {
-        // A progress thumbnail is optional; the encoded GIF is still valid.
-      }
-    }
-    onProgress?.({ fraction: n / f.total, done: n, total: f.total, elapsed, remaining: (elapsed / n) * (f.total - n), fps: n / Math.max(0.001, elapsed), preview });
-  }
-  const blob = new Blob([gif.finish()], { type: 'image/gif' });
-  return { kind: 'gif', blob, fileName: `${safeFileName(s.name || project.name)}.gif`, width, height, duration, elapsed: (performance.now() - started) / 1000 };
-}
+import { captionCues } from '../media/transcribe.js';
+import { openDialog } from './dialog.js';
+import { prefs } from './prefs.js';
+import {
+  nextExportId, pickedFps, GIF_WIDTHS, GIF_FPS, EXTRA_DEFAULTS,
+  rememberExportSettings, selectField, checkSection,
+} from './export-helpers.js';
+import { createProgressView, renderDoneView, runExportJobs } from './export-runner-ui.js';
 
 export function openExportDialog(ctx) {
   const { store, library } = ctx;
@@ -219,7 +102,7 @@ export function openExportDialog(ctx) {
   const aside = h('div.export-aside', stillWrap, stillMeta);
 
   /* Settings form ---------------------------------------------------------- */
-  const nameId = `exp-${++seq}`;
+  const nameId = nextExportId();
   const nameInput = h('input.input', { id: nameId, type: 'text', value: s.name, maxLength: 120, spellcheck: false, autocomplete: 'off' });
   nameInput.addEventListener('input', () => {
     s.name = nameInput.value;
@@ -256,7 +139,7 @@ export function openExportDialog(ctx) {
   const scopeOptions = [{ value: 'all', label: 'Whole timeline' }];
   if (full.range) scopeOptions.push({ value: 'range', label: 'In to out points' });
   if (selection.length) scopeOptions.push({ value: 'selection', label: selection.length === 1 ? 'Selected clip' : `Selected clips (${selection.length})` });
-  const scope = select('Export', scopeOptions, s.scope, (v) => {
+  const scope = selectField('Export', scopeOptions, s.scope, (v) => {
     s.scope = v;
     project = source();
     duration = projectDuration(project);
@@ -267,7 +150,7 @@ export function openExportDialog(ctx) {
 
   // Projects with several timelines export the open one; picking another opens it.
   const timelines = ctx.timelines?.list() || [];
-  const timelineSel = select('Timeline', timelines.map((t) => ({ value: t.id, label: t.name })), timelines.find((t) => t.active)?.id, (id) => {
+  const timelineSel = selectField('Timeline', timelines.map((t) => ({ value: t.id, label: t.name })), timelines.find((t) => t.active)?.id, (id) => {
     dlg.close();
     ctx.timelines.open(id);
     ctx.openExport();
@@ -299,17 +182,17 @@ export function openExportDialog(ctx) {
   });
   const presetGrid = h('div.export-presets', { role: 'group', 'aria-label': 'Export presets' }, presetButtons);
 
-  const res = select('Resolution', RESOLUTIONS, s.resolution, (v) => {
+  const res = selectField('Resolution', RESOLUTIONS, s.resolution, (v) => {
     s.resolution = Number(v);
     s.preset = 'custom';
     refreshCaps();
   });
-  const bitrate = select('Quality', BITRATE_LEVELS, s.bitrate, (v) => {
+  const bitrate = selectField('Quality', BITRATE_LEVELS, s.bitrate, (v) => {
     s.bitrate = v;
     s.preset = 'custom';
     update();
   });
-  const customId = `exp-${++seq}`;
+  const customId = nextExportId();
   const customInput = h('input', { type: 'range', id: customId, min: 1, max: 150, step: 1, value: s.customMbps });
   const customNum = h('output.export-custom-value', { for: customId });
   const setCustomPct = () => customInput.style.setProperty('--pct', `${((customInput.value - 1) / 149) * 100}%`);
@@ -322,12 +205,12 @@ export function openExportDialog(ctx) {
   setCustomPct();
   const customRow = h('div.export-row.export-custom', h('label.export-label', { for: customId }, 'Custom bitrate'), h('div.export-custom-ctl', customInput, customNum));
 
-  const qualityMode = select('Quality mode', QUALITY_MODES, s.qualityMode, (v) => {
+  const qualityMode = selectField('Quality mode', QUALITY_MODES, s.qualityMode, (v) => {
     s.qualityMode = v;
     s.preset = 'custom';
     update();
   });
-  const crfId = `exp-${++seq}`;
+  const crfId = nextExportId();
   const crfInput = h('input', { type: 'range', id: crfId, min: 0, max: 51, step: 1, value: s.crf ?? 20 });
   const crfNum = h('output.export-custom-value', { for: crfId });
   const setCrfPct = () => crfInput.style.setProperty('--pct', `${(crfInput.value / 51) * 100}%`);
@@ -340,42 +223,42 @@ export function openExportDialog(ctx) {
   setCrfPct();
   const crfRow = h('div.export-row.export-custom', h('label.export-label', { for: crfId }, 'CRF'), h('div.export-custom-ctl', crfInput, crfNum));
 
-  const speedPreset = select('Speed preset', SPEED_PRESETS, s.speedPreset, (v) => {
+  const speedPreset = selectField('Speed preset', SPEED_PRESETS, s.speedPreset, (v) => {
     s.speedPreset = v;
     s.preset = 'custom';
     update();
   });
-  const bitDepth = select('Bit depth', BIT_DEPTHS, s.bitDepth, (v) => {
+  const bitDepth = selectField('Bit depth', BIT_DEPTHS, s.bitDepth, (v) => {
     s.bitDepth = Number(v);
     s.preset = 'custom';
     update();
   });
-  const encoderBackend = select('Encoder backend', ENCODER_BACKENDS, s.encoderBackend, (v) => {
+  const encoderBackend = selectField('Encoder backend', ENCODER_BACKENDS, s.encoderBackend, (v) => {
     s.encoderBackend = v;
     s.preset = 'custom';
     update();
   });
 
-  const codec = select('Codec', VIDEO_CODECS, s.codec, (v) => {
+  const codec = selectField('Codec', VIDEO_CODECS, s.codec, (v) => {
     s.codec = v;
     s.preset = 'custom';
     s = reconcile(s, caps, 'codec');
     update();
   });
-  const format = select('Format', Object.entries(CONTAINERS).map(([k, c]) => ({ value: k, label: c.label })), s.format, (v) => {
+  const format = selectField('Format', Object.entries(CONTAINERS).map(([k, c]) => ({ value: k, label: c.label })), s.format, (v) => {
     s.format = v;
     s.preset = 'custom';
     s = reconcile(s, caps, 'format');
     update();
   });
-  const fps = select('Frame rate', FRAME_RATES.map((f) => ({ value: f, label: `${f} fps` })), s.fps, (v) => {
+  const fps = selectField('Frame rate', FRAME_RATES.map((f) => ({ value: f, label: `${f} fps` })), s.fps, (v) => {
     s.fps = Number(v);
     if (s.fps === ownFps) pickedFps.delete(fpsKey);
     else pickedFps.set(fpsKey, s.fps);
     s.preset = 'custom';
     refreshCaps();
   });
-  const audioSwitchId = `exp-${++seq}`;
+  const audioSwitchId = nextExportId();
   const audioSwitch = h('button.switch', { type: 'button', role: 'switch', id: audioSwitchId, 'aria-checked': String(s.includeAudio), 'aria-labelledby': `${audioSwitchId}-l` });
   audioSwitch.addEventListener('click', () => {
     s.includeAudio = !s.includeAudio;
@@ -402,7 +285,7 @@ export function openExportDialog(ctx) {
     update();
   }, [presetGrid, res.row, fps.row, audioRow, codecNote, advancedDetails]);
 
-  const audioFormat = select('Format', Object.entries(AUDIO_FORMATS).map(([k, f]) => ({ value: k, label: f.label })), s.audioFormat, (v) => {
+  const audioFormat = selectField('Format', Object.entries(AUDIO_FORMATS).map(([k, f]) => ({ value: k, label: f.label })), s.audioFormat, (v) => {
     s.audioFormat = v;
     update();
   });
@@ -412,15 +295,15 @@ export function openExportDialog(ctx) {
     update();
   }, [audioFormat.row, audioHint]);
 
-  const gifWidth = select('Width', GIF_WIDTHS.map((w) => ({ value: w, label: `${w} px` })), s.gifWidth, (v) => {
+  const gifWidth = selectField('Width', GIF_WIDTHS.map((w) => ({ value: w, label: `${w} px` })), s.gifWidth, (v) => {
     s.gifWidth = Number(v);
     update();
   });
-  const gifFps = select('Frame rate', GIF_FPS.map((f) => ({ value: f, label: `${f} fps` })), s.gifFps, (v) => {
+  const gifFps = selectField('Frame rate', GIF_FPS.map((f) => ({ value: f, label: `${f} fps` })), s.gifFps, (v) => {
     s.gifFps = Number(v);
     update();
   });
-  const gifLoop = select('Playback', [{ value: 'loop', label: 'Loop forever' }, { value: 'once', label: 'Play once' }], s.gifLoop ? 'loop' : 'once', (v) => {
+  const gifLoop = selectField('Playback', [{ value: 'loop', label: 'Loop forever' }, { value: 'once', label: 'Play once' }], s.gifLoop ? 'loop' : 'once', (v) => {
     s.gifLoop = v === 'loop';
   });
   const gifHint = h('p.export-hint');
@@ -552,32 +435,12 @@ export function openExportDialog(ctx) {
   }
 
   /* Export run --------------------------------------------------------------- */
-  const progressCanvas = h('canvas.export-still-canvas', { 'aria-hidden': 'true' });
-  const pct = h('div.export-pct', '0%');
-  const bar = h('div.export-bar-fill');
-  const barEl = h('div.export-bar', { role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0', 'aria-label': 'Export progress' }, bar);
-  const phaseEl = h('h3.export-phase');
-  const backendBadge = h('span.export-badge');
-  const stat = (label) => {
-    const dd = h('dd', '--');
-    return { dd, el: [h('dt', label), dd] };
-  };
-  const stFrames = stat('Frames');
-  const stElapsed = stat('Elapsed');
-  const stRemain = stat('ETA');
-  const stSpeed = stat('Speed');
-  const progressView = h('div.export-layout.export-running',
-    h('div.export-aside', h('div.export-still.ready', { style: { aspectRatio: `${projW} / ${projH}` } }, progressCanvas)),
-    h('div.export-progress',
-      h('div.export-progress-head', phaseEl, backendBadge),
-      pct,
-      barEl,
-      h('dl.export-stats', stFrames.el, stElapsed.el, stRemain.el, stSpeed.el)));
+  const pv = createProgressView(projW, projH);
 
   async function start() {
     if (state === 'running' || exportBtn.disabled) return;
     s.name = safeFileName(nameInput.value || project.name);
-    remember(s);
+    rememberExportSettings(s);
     const jobs = [];
     if (s.video) jobs.push('video');
     if (s.audio) jobs.push('audio');
@@ -603,11 +466,11 @@ export function openExportDialog(ctx) {
 
     state = 'running';
     controller = new AbortController();
-    body.replaceChildren(progressView);
+    body.replaceChildren(pv.el);
     if (stillCanvas.width) {
-      progressCanvas.width = stillCanvas.width;
-      progressCanvas.height = stillCanvas.height;
-      progressCanvas.getContext('2d').drawImage(stillCanvas, 0, 0);
+      pv.progressCanvas.width = stillCanvas.width;
+      pv.progressCanvas.height = stillCanvas.height;
+      pv.progressCanvas.getContext('2d').drawImage(stillCanvas, 0, 0);
     }
     const stopBtn = h('button.btn', { type: 'button' }, 'Cancel');
     stopBtn.addEventListener('click', () => controller.abort());
@@ -617,119 +480,13 @@ export function openExportDialog(ctx) {
     titleEl.textContent = 'Exporting';
     announce('Export started');
     results = [];
-    let lastAnnounced = 0;
-    let jobName = '';
-    try {
-      for (let j = 0; j < jobs.length; j++) {
-        const kind = jobs[j];
-        const jobLabel = { video: 'Video', audio: 'Audio', gif: 'GIF', captions: 'Captions' }[kind];
-        jobName = { video: 'video', audio: 'audio file', gif: 'GIF', captions: 'captions file' }[kind];
-        phaseEl.textContent = jobs.length > 1 ? `${jobLabel} (${j + 1} of ${jobs.length})` : { video: 'Rendering video', audio: 'Mixing audio', gif: 'Rendering GIF', captions: 'Writing captions' }[kind];
-        stFrames.dd.textContent = '--';
-        stSpeed.dd.textContent = '--';
-        let activeBackend = kind === 'gif'
-          ? (nativePaths.gif ? 'gif' : 'gif_browser')
-          : kind === 'captions'
-            ? 'captions'
-            : routeExportBackend(s, {
-              webcodecs: Boolean(wcCaps?.video?.length),
-              ffmpeg: useNativeFfmpeg ? { available: true, hardware: caps?.hardware || [] } : { available: false, hardware: [] },
-            });
-        backendBadge.textContent = formatBackendBadge(activeBackend);
-        backendBadge.title = '';
-
-        if (kind === 'captions') {
-          const blob = new Blob([toSrt(captionCues(project))], { type: 'application/x-subrip' });
-          results.push({ kind, blob, fileName: `${s.name}.srt`, duration, elapsed: 0, backend: activeBackend });
-          continue;
-        }
-
-        const targetFps = kind === 'gif' ? s.gifFps : s.fps;
-        const pausePlayer = () => {
-          if (ctx.player?.playing && typeof ctx.player.pause === 'function') {
-            ctx.player.pause();
-          }
-        };
-        const run = kind === 'gif'
-          ? (o) => {
-            pausePlayer();
-            return nativePaths.gif
-              ? exportWithFfmpeg(project, library, s, { kind: 'gif', outputPath: nativePaths.gif, ...o })
-              : exportGif(project, library, s, o);
-          }
-          : (o) => exportHybrid(project, library, s, {
-            kind,
-            outputPath: nativePaths[kind],
-            player: ctx.player,
-            onFallback: ({ to, reason }) => {
-              activeBackend = to;
-              backendBadge.textContent = formatBackendBadge(to);
-              backendBadge.title = reason || '';
-            },
-            ...o,
-          });
-        const r = await run({
-          signal: controller.signal,
-          onProgress: (p) => {
-            if (p.preview) {
-              progressCanvas.width = p.preview.width;
-              progressCanvas.height = p.preview.height;
-              progressCanvas.getContext('2d').drawImage(p.preview, 0, 0);
-              p.preview.close();
-            }
-            const overall = (j + p.fraction) / jobs.length;
-            const n = Math.min(100, Math.floor(overall * 100));
-            pct.textContent = p.phase === 'finalizing' && j === jobs.length - 1 ? 'Finishing...' : `${n}%`;
-            bar.style.width = `${overall * 100}%`;
-            barEl.setAttribute('aria-valuenow', String(n));
-            if (kind === 'video' || kind === 'gif') {
-              stFrames.dd.textContent = `${p.done} / ${p.total}`;
-            } else {
-              stFrames.dd.textContent = 'Audio';
-            }
-            const speedText = formatSpeed({
-              fps: p.fps,
-              targetFps: kind === 'video' || kind === 'gif' ? targetFps : 0,
-              fraction: p.fraction,
-              durationUs: duration,
-              elapsed: p.elapsed,
-            });
-            if (speedText !== '--') stSpeed.dd.textContent = speedText;
-            stElapsed.dd.textContent = secondsLabel(p.elapsed);
-            stRemain.dd.textContent = p.done > 0 ? secondsLabel(p.remaining) : '--:--';
-            if (n >= lastAnnounced + 25) {
-              lastAnnounced = n - (n % 25);
-              announce(`Export ${lastAnnounced}% done`);
-            }
-          },
-        });
-        // Finishing a file doesn't stop for Cancel or a closed dialog: drop what it made.
-        if (controller.signal.aborted) {
-          r?.release?.();
-          throw new DOMException('Export canceled', 'AbortError');
-        }
-        if (r?.backend || r?.encoder) {
-          backendBadge.textContent = formatBackendBadge(r.backend || activeBackend, r.encoder);
-        }
-        results.push({ ...r, backend: r.backend || activeBackend, targetFps });
-      }
-      finish();
-    } catch (err) {
-      const canceled = err?.name === 'AbortError';
-      if (canceled && !dlg.el.isConnected) return;
-      if (!canceled) console.error(err);
-      // Files finished before the one that stopped are still offered.
-      if (results.length) {
-        finish({ canceled, message: canceled ? `The ${jobName} was canceled.` : `The ${jobName} could not be exported. ${describeError(err, s)}` });
-        return;
-      }
-      if (canceled) {
-        announce('Export canceled');
-        backToSettings();
-        return;
-      }
-      fail(err);
-    }
+    await runExportJobs({
+      ctx, project, library, settings: s, duration, jobs, nativePaths, useNativeFfmpeg,
+      caps, wcCaps, pv, controller, results, dlgEl: dlg.el,
+      onFinish: finish,
+      onCancel: backToSettings,
+      onFail: fail,
+    });
   }
 
   function backToSettings() {
@@ -768,35 +525,7 @@ export function openExportDialog(ctx) {
   function finish(stopped = null) {
     state = 'done';
     titleEl.textContent = stopped ? (stopped.canceled ? 'Export canceled' : 'Export failed') : 'Export complete';
-    const rows = results.map((r) => {
-      const status = h('p.export-file-status', { role: 'status' }, r.filePath ? `Saved to ${r.filePath}` : '');
-      // Several files each have these buttons: their spoken names say which file.
-      const dl = r.filePath ? null : h('button.btn', { type: 'button', 'aria-label': `Download ${r.fileName}` }, icon('download', 16), 'Download');
-      dl?.addEventListener('click', () => download(r));
-      const byteSize = r.size ?? r.blob?.size ?? 0;
-      const meta = r.kind === 'video' || r.kind === 'gif'
-        ? `${r.width} x ${r.height}, ${clock(r.duration)}, ${formatBytes(byteSize)}`
-        : r.kind === 'captions' ? formatBytes(byteSize) : `${clock(r.duration)}, ${formatBytes(byteSize)}`;
-      const row = h('li.export-file', h('span.export-file-icon', icon({ video: 'fileVideo', audio: 'fileAudio', gif: 'fileImage', captions: 'subtitles' }[r.kind] || 'fileVideo', 20)),
-        h('div.export-file-text', h('span.export-file-name', r.fileName), h('span.export-file-meta', meta), status),
-        h('div.export-file-actions', dl));
-      return row;
-    });
-    const took = results.reduce((a, r) => a + (r.elapsed || 0), 0);
-    const mainRes = results.find((r) => r.kind === 'video') || results[0];
-    const doneBadge = mainRes?.backend ? h('span.export-badge', formatBackendBadge(mainRes.backend, mainRes.encoder)) : null;
-    const speedSummary = mainRes
-      ? formatSpeed({ fps: mainRes.fps, targetFps: mainRes.targetFps, fraction: 1, durationUs: mainRes.duration, elapsed: mainRes.elapsed })
-      : '--';
-    const doneMeta = speedSummary !== '--' ? `Finished in ${secondsLabel(took)} · ${speedSummary}.` : `Finished in ${secondsLabel(took)}.`;
-    const doneView = h('div.export-layout.export-done',
-      h('div.export-aside', h('div.export-still.ready', { style: { aspectRatio: `${projW} / ${projH}` } }, progressCanvas)),
-      h('div.export-progress',
-        h('div.export-done-head', h('span.export-done-icon', icon('check', 18)), h('h3.export-phase', stopped ? (results.length > 1 ? 'These files are ready' : 'This file is ready') : 'Your export is ready'), doneBadge),
-        stopped ? h('p.export-hint', { role: stopped.canceled ? 'status' : 'alert' }, stopped.message) : null,
-        h('p.export-hint', doneMeta),
-        h('ul.export-files', rows)));
-    body.replaceChildren(doneView);
+    body.replaceChildren(renderDoneView({ projW, projH, progressCanvas: pv.progressCanvas, results, stopped, download }));
     const doneBtn = h('button.btn.primary', { type: 'button' }, 'Done');
     doneBtn.addEventListener('click', () => dlg.close());
     footerInfo.replaceChildren();
