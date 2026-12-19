@@ -1,12 +1,16 @@
 /**
- * On-device foreground person matting powered by PP-MattingV2 (512x512,
- * Apache-2.0). Runs on native `onnxruntime-node` (DirectML GPU with CPU SIMD
- * fallback) via `electron/cutout-ipc.cjs` in the Electron Desktop Shell.
+ * On-device foreground person matting powered by RobustVideoMatting ResNet50 FP32
+ * (`rvm_resnet50_fp32.onnx`, GPL-3.0, recurrent `r1..r4`). Runs on native
+ * `onnxruntime-node` (DirectML GPU with CPU SIMD fallback) via
+ * `electron/cutout-ipc.cjs` in the Electron Desktop Shell.
  */
 import { lazyModel } from './lazy-model.js';
 
-/** Fixed model input resolution for PP-MattingV2 (512x512). */
-export const SEG_SIZE = 512;
+/** Maximum long-side resolution sent to RVM ResNet50 FP32 (native aspect ratio). */
+export const SEG_SIZE = 720;
+
+/** Default downsample ratio for ~720p RVM inference. */
+export const DEFAULT_DOWNSAMPLE_RATIO = 0.4;
 
 let activeProvider = null;
 let memoryInfo = { totalMemMB: 0, freeMemMB: 0 };
@@ -40,12 +44,22 @@ export function warmSegmenter() {
 /** Load the model (once). Resolves to true when segmentFrame() can be used. */
 export const ready = (opts) => model.ready(opts);
 
-/** Compute PP-MattingV2 fixed 512x512 input dimensions. */
-export function computeMatteDims() {
-  return { width: SEG_SIZE, height: SEG_SIZE, downsampleRatio: 1.0 };
+/**
+ * Compute native-aspect-ratio even input dimensions for RVM ResNet50 FP32,
+ * capped at `maxLongSide` (default 720p).
+ */
+export function computeMatteDims(srcW = 640, srcH = 360, maxLongSide = SEG_SIZE) {
+  const sw = Math.max(2, Number.isFinite(+srcW) && +srcW > 0 ? +srcW : 640);
+  const sh = Math.max(2, Number.isFinite(+srcH) && +srcH > 0 ? +srcH : 360);
+  const cap = Math.max(2, Number.isFinite(+maxLongSide) && +maxLongSide > 0 ? +maxLongSide : SEG_SIZE);
+  const longSide = Math.max(sw, sh);
+  const scale = longSide > cap ? cap / longSide : 1;
+  const width = Math.max(2, Math.round((sw * scale) / 2) * 2);
+  const height = Math.max(2, Math.round((sh * scale) / 2) * 2);
+  return { width, height, downsampleRatio: DEFAULT_DOWNSAMPLE_RATIO };
 }
 
-/** Per-clip session handle for cutout inference cleanup. */
+/** Per-clip session handle for cutout inference cleanup and recurrent state resets. */
 export function createMatteSession() {
   const id = `cutout-${nextSessionId++}`;
   return {
@@ -68,19 +82,20 @@ export function createMatteSession() {
 }
 
 /**
- * Run PP-MattingV2 on an upright RGBA frame buffer and return a continuous alpha
- * matte `{ bytes: Uint8Array, width, height, inferenceMs }`, or null if not ready.
+ * Run RVM ResNet50 FP32 on a native-aspect upright RGBA frame buffer and return
+ * a continuous alpha matte `{ bytes: Uint8Array, width, height, inferenceMs }`,
+ * or null if not ready.
  */
 export function segmentFrame(
   rgba,
   width,
   height,
   clipState,
-  { downsampleRatio = 1.0, flipY = true, priority = 'normal', seq = 0 } = {},
+  { downsampleRatio = DEFAULT_DOWNSAMPLE_RATIO, frameIdx = null, reset = undefined, flipY = true, priority = 'normal', seq = 0 } = {},
 ) {
   const inst = model.instance;
   if (!inst || clipState?.disposed) return Promise.resolve(null);
-  const reset = Boolean(clipState?.pendingReset);
+  const shouldReset = reset !== undefined ? Boolean(reset) : Boolean(clipState?.pendingReset);
   const bytes = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
   return inst.desktop.run({
     sessionId: clipState?.id || 'default',
@@ -88,12 +103,13 @@ export function segmentFrame(
     width,
     height,
     downsampleRatio,
-    reset,
+    frameIdx: Number.isInteger(frameIdx) ? frameIdx : null,
+    reset: shouldReset,
     flipY,
     priority,
     seq,
   }).then((res) => {
-    if (clipState && reset && !clipState.disposed) clipState.pendingReset = false;
+    if (clipState && shouldReset && !clipState.disposed) clipState.pendingReset = false;
     if (!res || res.canceled) return null;
     return res;
   });

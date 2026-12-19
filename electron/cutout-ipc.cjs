@@ -2,13 +2,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const MODEL_FILENAME = 'rvm_resnet50_fp32.onnx';
+const DEFAULT_DOWNSAMPLE_RATIO = 0.4;
+const DML_CORRECTNESS_MAX_ABS = 0.01;
+const DML_FAST_ACCEPT_MS = 40;
+const MAX_URGENT_QUEUE = 4;
+const MAX_BG_QUEUE = 8;
+
 function resolveModelPath() {
   if (process.env.SIBCUT_CUTOUT_MODEL_PATH && fs.existsSync(process.env.SIBCUT_CUTOUT_MODEL_PATH)) {
     return process.env.SIBCUT_CUTOUT_MODEL_PATH;
   }
   const candidates = [
-    path.join(__dirname, '..', 'src', 'media', 'models', 'ppmattingv2-human.onnx'),
-    path.join(process.resourcesPath || '', 'models', 'ppmattingv2-human.onnx'),
+    path.join(__dirname, '..', 'build', 'rvm', MODEL_FILENAME),
+    path.join(process.resourcesPath || '', 'models', MODEL_FILENAME),
   ];
   return candidates.find((p) => p && fs.existsSync(p)) || null;
 }
@@ -17,8 +24,9 @@ function formatEp(ep) {
   return typeof ep === 'string' ? ep : `${ep.name}(deviceId=${ep.deviceId})`;
 }
 
+// RVM expects RGB normalized to [0, 1].
 const NORM_LUT = new Float32Array(256);
-for (let i = 0; i < 256; i++) NORM_LUT[i] = (i / 255 - 0.5) * 2;
+for (let i = 0; i < 256; i++) NORM_LUT[i] = i / 255;
 
 function rgbaToNchw(rgba, width, height, out = null) {
   const plane = width * height;
@@ -52,18 +60,19 @@ function buildProbeInput(width = 512, height = 512) {
       const inHead = dxHead * dxHead + dyHead * dyHead <= 1;
       const inTorso = dxTorso * dxTorso + dyTorso * dyTorso <= 1;
       const i = y * width + x;
+      // Values normalized in RGB [0, 1] for RVM ResNet50 FP32.
       if (inHead) {
-        out[i] = 0.62 - nx * 0.12;
-        out[gOff + i] = 0.32 - ny * 0.10;
-        out[bOff + i] = 0.12 + nx * 0.08;
+        out[i] = 0.81 - nx * 0.06;
+        out[gOff + i] = 0.66 - ny * 0.05;
+        out[bOff + i] = 0.56 + nx * 0.04;
       } else if (inTorso) {
-        out[i] = -0.35 + ny * 0.18;
-        out[gOff + i] = -0.25 + nx * 0.15;
-        out[bOff + i] = 0.10 + ny * 0.12;
+        out[i] = 0.32 + ny * 0.09;
+        out[gOff + i] = 0.38 + nx * 0.08;
+        out[bOff + i] = 0.55 + ny * 0.06;
       } else {
-        out[i] = -0.75 + ny * 0.35;
-        out[gOff + i] = -0.70 + nx * 0.30;
-        out[bOff + i] = -0.60 + (nx + ny) * 0.15;
+        out[i] = 0.12 + ny * 0.18;
+        out[gOff + i] = 0.15 + nx * 0.15;
+        out[bOff + i] = 0.20 + (nx + ny) * 0.08;
       }
     }
   }
@@ -86,10 +95,36 @@ function compareMatteOutputs(a, b) {
   return { maxAbs, meanAbs: sumAbs / a.length, badRatio: bad / a.length };
 }
 
-const DML_CORRECTNESS_MAX_ABS = 0.01;
-const DML_FAST_ACCEPT_MS = 40;
-const MAX_URGENT_QUEUE = 4;
-const MAX_BG_QUEUE = 8;
+function isRecurrentSession(session) {
+  return Array.isArray(session?.inputNames) && session.inputNames.includes('r1i');
+}
+
+function createZeroRecurrent(ort) {
+  return {
+    r1: new ort.Tensor('float32', new Float32Array(1), [1, 1, 1, 1]),
+    r2: new ort.Tensor('float32', new Float32Array(1), [1, 1, 1, 1]),
+    r3: new ort.Tensor('float32', new Float32Array(1), [1, 1, 1, 1]),
+    r4: new ort.Tensor('float32', new Float32Array(1), [1, 1, 1, 1]),
+  };
+}
+
+function disposeRecurrent(state) {
+  if (!state) return;
+  state.r1?.dispose?.();
+  state.r2?.dispose?.();
+  state.r3?.dispose?.();
+  state.r4?.dispose?.();
+  state.r1 = null;
+  state.r2 = null;
+  state.r3 = null;
+  state.r4 = null;
+}
+
+function normalizeDownsampleRatio(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_DOWNSAMPLE_RATIO;
+  return Math.min(1, Math.max(0.05, n));
+}
 
 function registerCutoutIpc({
   ipcMain,
@@ -105,6 +140,7 @@ function registerCutoutIpc({
   let initPromise = null;
   let sharedNchw = null;
   let sharedMatte = null;
+  let sharedDsBuf = new Float32Array([DEFAULT_DOWNSAMPLE_RATIO]);
   const clipStates = new Map();
   const watchedSenders = new Set();
 
@@ -115,16 +151,37 @@ function registerCutoutIpc({
   let pumping = false;
   let warmDone = false;
 
-  async function runProbePass(session, inputBuf, dims = [1, 3, 512, 512], capture = false) {
+  function releaseClipState(key) {
+    const state = clipStates.get(key);
+    if (!state) return;
+    disposeRecurrent(state);
+    clipStates.delete(key);
+  }
+
+  function clearAllClipStates() {
+    for (const state of clipStates.values()) disposeRecurrent(state);
+    clipStates.clear();
+  }
+
+  async function runProbePass(session, inputBuf, dims = [1, 3, 512, 512], capture = false, dsRatio = DEFAULT_DOWNSAMPLE_RATIO) {
     const src = new ort.Tensor('float32', inputBuf, dims);
+    const recurrent = isRecurrentSession(session);
+    const rec = recurrent ? createZeroRecurrent(ort) : null;
+    const ds = recurrent ? new ort.Tensor('float32', new Float32Array([dsRatio]), [1]) : null;
     let out = null;
     try {
-      out = await session.run({ [session.inputNames[0]]: src });
+      const feeds = recurrent
+        ? { src, r1i: rec.r1, r2i: rec.r2, r3i: rec.r3, r4i: rec.r4, downsample_ratio: ds }
+        : { [session.inputNames[0]]: src };
+      out = await session.run(feeds);
       if (!capture) return null;
-      const data = out[session.outputNames[0]]?.data;
+      const phaTensor = out.pha || out[session.outputNames[0]];
+      const data = phaTensor?.data;
       return data ? new Float32Array(data) : null;
     } finally {
       src.dispose?.();
+      ds?.dispose?.();
+      disposeRecurrent(rec);
       for (const x of Object.values(out || {})) x?.dispose?.();
     }
   }
@@ -140,7 +197,6 @@ function registerCutoutIpc({
     const cpuThreads = Math.max(2, Math.min(8, os.cpus()?.length || 4));
     return ort.InferenceSession.create(modelPath, {
       executionProviders: [ep],
-      // Measured on DirectML RTX 3050: 'basic' runs ~11.8-12.6ms vs ~23.5ms for 'all'.
       graphOptimizationLevel: isDml ? 'basic' : 'all',
       // Per Microsoft ONNX Runtime DirectML docs: sequential + disabled mem pattern/CPU arena prevent memory hoarding.
       executionMode: 'sequential',
@@ -157,7 +213,7 @@ function registerCutoutIpc({
       initPromise = (async () => {
         if (!ort) ort = require('onnxruntime-node');
         const modelPath = modelPathOverride || resolveModelPath();
-        if (!modelPath) throw new Error('PP-MattingV2 model file not found.');
+        if (!modelPath) throw new Error('RVM ResNet50 model file not found.');
         const pref = String(process.env.SIBCUT_ORT_EP || '').toLowerCase();
         const failures = [];
         let cpuSession = null;
@@ -349,7 +405,7 @@ function registerCutoutIpc({
     }
     return enqueue(() => {
       for (const key of Array.from(clipStates.keys())) {
-        if (key.startsWith(prefix)) clipStates.delete(key);
+        if (key.startsWith(prefix)) releaseClipState(key);
       }
     }, { priority: 'urgent', essential: true });
   }
@@ -367,17 +423,24 @@ function registerCutoutIpc({
     });
   }
 
-  const electronApp = appArg || (() => { try { return require('electron').app; } catch { return null; } })();
-  electronApp?.once?.('will-quit', () => {
+  function disposeAll() {
     urgentQueue.length = 0;
     bgQueue.length = 0;
-    clipStates.clear();
+    latestUrgentSeq.clear();
+    clearAllClipStates();
     sharedNchw = null;
     sharedMatte = null;
-    void inferenceSession?.release?.().catch((err) => {
-      logger?.warn?.(`[cutout-ipc] session release failed: ${err?.message || String(err)}`);
-    });
+    const sess = inferenceSession;
     inferenceSession = null;
+    initPromise = null;
+    return sess?.release?.().catch((err) => {
+      logger?.warn?.(`[cutout-ipc] session release failed: ${err?.message || String(err)}`);
+    }) || Promise.resolve();
+  }
+
+  const electronApp = appArg || (() => { try { return require('electron').app; } catch { return null; } })();
+  electronApp?.once?.('will-quit', () => {
+    void disposeAll();
   });
 
   ipcMain.handle('sibcut:cutout-ready', async () => {
@@ -400,19 +463,32 @@ function registerCutoutIpc({
     const key = `${senderId}:${String(sessionId)}`;
     latestUrgentSeq.delete(key);
     return enqueue(() => {
-      clipStates.delete(key);
+      releaseClipState(key);
       return true;
     }, { priority: 'urgent', essential: true });
   });
 
   ipcMain.handle('sibcut:cutout-run', (event, payload = {}) => {
-    const { sessionId = 'default', rgba, width, height, flipY = true, priority = 'normal', seq = 0 } = payload;
+    const {
+      sessionId = 'default',
+      rgba,
+      width,
+      height,
+      downsampleRatio = DEFAULT_DOWNSAMPLE_RATIO,
+      frameIdx = null,
+      reset = false,
+      flipY = true,
+      priority = 'normal',
+      seq = 0,
+    } = payload;
     if (!rgba || !Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) return null;
     const bytes = rgba instanceof Uint8Array
       ? rgba
       : new Uint8Array(rgba.buffer || rgba, rgba.byteOffset || 0, rgba.byteLength || rgba.length);
     const plane = width * height;
     if (bytes.byteLength < plane * 4) return null;
+    const dsRatio = normalizeDownsampleRatio(downsampleRatio);
+    const hasFrameIdx = Number.isInteger(frameIdx);
     const sender = event?.sender;
     watchSender(sender);
     const senderId = sender?.id ?? 0;
@@ -433,20 +509,58 @@ function registerCutoutIpc({
       const session = await ensureSession();
       warmDone = true;
       const t0 = performance.now();
+      const recurrent = isRecurrentSession(session);
       let clipState = clipStates.get(key);
       if (!clipState) {
-        clipState = { lastUsed: Date.now() };
+        clipState = {
+          r1: null,
+          r2: null,
+          r3: null,
+          r4: null,
+          width: 0,
+          height: 0,
+          downsampleRatio: 0,
+          lastFrameIdx: null,
+          lastUsed: Date.now(),
+        };
         clipStates.set(key, clipState);
       } else {
         clipState.lastUsed = Date.now();
       }
+
+      if (recurrent) {
+        const jumped = hasFrameIdx && Number.isInteger(clipState.lastFrameIdx)
+          && frameIdx !== clipState.lastFrameIdx + 1
+          && frameIdx !== clipState.lastFrameIdx;
+        const dimsChanged = clipState.width !== width || clipState.height !== height;
+        const dsChanged = clipState.downsampleRatio !== dsRatio;
+        const needsReset = Boolean(reset) || !clipState.r1 || jumped || dimsChanged || dsChanged;
+        if (needsReset) {
+          disposeRecurrent(clipState);
+          const zeros = createZeroRecurrent(ort);
+          clipState.r1 = zeros.r1;
+          clipState.r2 = zeros.r2;
+          clipState.r3 = zeros.r3;
+          clipState.r4 = zeros.r4;
+        }
+      }
+
       // Reuse singleton scratch buffers inside the serialized session so native/JS heap stays flat across clips.
       sharedNchw = rgbaToNchw(bytes, width, height, sharedNchw);
       const srcTensor = new ort.Tensor('float32', sharedNchw, [1, 3, height, width]);
+      sharedDsBuf[0] = dsRatio;
+      const dsTensor = recurrent ? new ort.Tensor('float32', sharedDsBuf, [1]) : null;
+      const prevRec = recurrent
+        ? { r1: clipState.r1, r2: clipState.r2, r3: clipState.r3, r4: clipState.r4 }
+        : null;
+      let adoptedRec = false;
       let out = null;
       try {
-        out = await session.run({ [session.inputNames[0]]: srcTensor });
-        const pha = out[session.outputNames[0]].data;
+        const feeds = recurrent
+          ? { src: srcTensor, r1i: prevRec.r1, r2i: prevRec.r2, r3i: prevRec.r3, r4i: prevRec.r4, downsample_ratio: dsTensor }
+          : { [session.inputNames[0]]: srcTensor };
+        out = await session.run(feeds);
+        const pha = (out.pha || out[session.outputNames[0]]).data;
         const matteBytes = sharedMatte && sharedMatte.length === plane
           ? sharedMatte
           : (sharedMatte = new Uint8Array(plane));
@@ -458,21 +572,47 @@ function registerCutoutIpc({
             matteBytes[dstRow + x] = v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) | 0;
           }
         }
+        if (recurrent && out.r1o && out.r2o && out.r3o && out.r4o) {
+          clipState.r1 = out.r1o;
+          clipState.r2 = out.r2o;
+          clipState.r3 = out.r3o;
+          clipState.r4 = out.r4o;
+          clipState.width = width;
+          clipState.height = height;
+          clipState.downsampleRatio = dsRatio;
+          clipState.lastFrameIdx = hasFrameIdx ? frameIdx : null;
+          adoptedRec = true;
+          disposeRecurrent(prevRec);
+        } else {
+          clipState.width = width;
+          clipState.height = height;
+          clipState.lastFrameIdx = hasFrameIdx ? frameIdx : null;
+        }
         return {
           bytes: matteBytes,
           width,
           height,
           inferenceMs: performance.now() - t0,
         };
+      } catch (err) {
+        if (recurrent) disposeRecurrent(clipState);
+        throw err;
       } finally {
         srcTensor.dispose?.();
-        for (const t of Object.values(out || {})) t?.dispose?.();
+        dsTensor?.dispose?.();
+        if (out) {
+          for (const [name, t] of Object.entries(out)) {
+            if (adoptedRec && (name === 'r1o' || name === 'r2o' || name === 'r3o' || name === 'r4o')) continue;
+            t?.dispose?.();
+          }
+        }
       }
     }, { priority, shouldSkip, senderPrefix: `${senderId}:` });
   });
 
   return {
     warmUp: () => enqueue(() => warmUpSession(), { priority: 'background' }),
+    dispose: disposeAll,
     getStateStats: () => ({
       clipStateCount: clipStates.size,
       urgentQueueLength: urgentQueue.length,
@@ -488,7 +628,9 @@ module.exports = {
   resolveModelPath,
   buildProbeInput,
   compareMatteOutputs,
+  DEFAULT_DOWNSAMPLE_RATIO,
   DML_CORRECTNESS_MAX_ABS,
+  DML_FAST_ACCEPT_MS,
   MAX_URGENT_QUEUE,
   MAX_BG_QUEUE,
 };

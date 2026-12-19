@@ -68,14 +68,14 @@ describe('cutout architecture invariants', () => {
     expect(LAYER_FS).toMatch(/samplePersonMatte/);
   });
 
-  it('computes fixed 512x512 matte dimensions for PP-MattingV2', () => {
-    expect(computeMatteDims(1920, 1080)).toEqual({ width: 512, height: 512, downsampleRatio: 1.0 });
-    expect(computeMatteDims(1080, 1920)).toEqual({ width: 512, height: 512, downsampleRatio: 1.0 });
-    expect(computeMatteDims(1280, 720)).toEqual({ width: 512, height: 512, downsampleRatio: 1.0 });
-    expect(computeMatteDims(320, 240)).toEqual({ width: 512, height: 512, downsampleRatio: 1.0 });
+  it('computes native-aspect even matte dimensions capped at 720p for RVM ResNet50 FP32', () => {
+    expect(computeMatteDims(1920, 1080)).toEqual({ width: 720, height: 406, downsampleRatio: 0.4 });
+    expect(computeMatteDims(1080, 1920)).toEqual({ width: 406, height: 720, downsampleRatio: 0.4 });
+    expect(computeMatteDims(1280, 720)).toEqual({ width: 720, height: 406, downsampleRatio: 0.4 });
+    expect(computeMatteDims(320, 240)).toEqual({ width: 320, height: 240, downsampleRatio: 0.4 });
   });
 
-  it('converts RGBA Uint8ClampedArray to normalized NCHW Float32Array [-1, 1]', () => {
+  it('converts RGBA Uint8ClampedArray to normalized NCHW Float32Array [0, 1]', () => {
     const rgba = new Uint8ClampedArray([
       255, 0, 0, 255,
       0, 255, 0, 255,
@@ -83,11 +83,11 @@ describe('cutout architecture invariants', () => {
     const nchw = rgbaToNchw(rgba, 2, 1);
     expect(nchw.length).toBe(6);
     expect(nchw[0]).toBeCloseTo(1, 5);
-    expect(nchw[1]).toBeCloseTo(-1, 5);
-    expect(nchw[2]).toBeCloseTo(-1, 5);
+    expect(nchw[1]).toBeCloseTo(0, 5);
+    expect(nchw[2]).toBeCloseTo(0, 5);
     expect(nchw[3]).toBeCloseTo(1, 5);
-    expect(nchw[4]).toBeCloseTo(-1, 5);
-    expect(nchw[5]).toBeCloseTo(-1, 5);
+    expect(nchw[4]).toBeCloseTo(0, 5);
+    expect(nchw[5]).toBeCloseTo(0, 5);
   });
 });
 
@@ -311,7 +311,7 @@ describe('MatteCache integration: enclosed holes, soft alpha, seek reset, coales
     }));
 
     const layer = { kind: 'media', clip: { id: 'c1', cutout: { feather: 25, shrink: 0, smooth: 0 } } };
-    const makeFakeCanvas = () => ({ width: 50, height: 50 });
+    const makeFakeCanvas = () => ({ width: 512, height: 512 });
 
     await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.67, frameIdx: 50, priority: 'urgent', seq: 1 });
     await cache.inferFromCanvas(layer, { assetId: 'a1', sourceCanvas: makeFakeCanvas(), ownsSourceCanvas: false, sec: 1.70, frameIdx: 51, priority: 'urgent', seq: 2 });

@@ -19,3 +19,11 @@ This project (Sibcut, licensed under **AGPL-3.0-only**) incorporates or bundles 
 ## FFmpeg
 - **Source:** https://github.com/FFmpeg-Builds/FFmpeg-Builds
 - **License:** GPL-3.0 (bundled sidecar binary `ffmpeg.exe`, fetched at build time by `tools/fetch-ffmpeg.mjs`).
+
+## RobustVideoMatting (RVM ResNet50 FP32)
+- **Source:** https://github.com/PeterL1n/RobustVideoMatting
+- **Model:** https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_resnet50_fp32.onnx
+- **Author:** PeterL1n (Shanchuan Lin et al.)
+- **License:** GPL-3.0
+- **File:** Bundled resource `models/rvm_resnet50_fp32.onnx` (fetched at build time by `tools/fetch-cutout-model.mjs`).
+- **Note:** Used for 100% offline temporal human video matting with recurrent states (`r1..r4`) on Windows Desktop DirectML/CPU via `onnxruntime-node`.

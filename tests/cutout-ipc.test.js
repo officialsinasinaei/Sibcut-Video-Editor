@@ -216,15 +216,107 @@ describe('electron/cutout-ipc.cjs', () => {
     expect(ctrl.getStateStats().clipStateCount).toBe(0);
   });
 
-  it('reuses the destination buffer in rgbaToNchw when dimensions match', () => {
+  it('converts RGBA to normalized NCHW Float32Array [0, 1] and reuses destination buffer', () => {
     const rgba = new Uint8Array([255, 0, 128, 255, 0, 255, 0, 255]);
     const buf = new Float32Array(6);
     const out = rgbaToNchw(rgba, 2, 1, buf);
     expect(out).toBe(buf);
     expect(out[0]).toBeCloseTo(1, 5);
-    expect(out[1]).toBeCloseTo(-1, 5);
-    expect(out[2]).toBeCloseTo(-1, 5);
+    expect(out[1]).toBeCloseTo(0, 5);
+    expect(out[2]).toBeCloseTo(0, 5);
     expect(out[3]).toBeCloseTo(1, 5);
+    expect(out[4]).toBeCloseTo(128 / 255, 5);
+    expect(out[5]).toBeCloseTo(0, 5);
+  });
+
+  it('maintains recurrent r1..r4 state, resets on jump/reset, and disposes previous tensors every frame', async () => {
+    const ipc = createFakeIpc();
+    const app = createFakeApp();
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const sender = createFakeSender(42);
+    const calls = [];
+    const createdOutputs = [];
+
+    class TrackedTensor {
+      constructor(type, data, dims) {
+        this.type = type;
+        this.data = data;
+        this.dims = dims;
+        this.disposed = false;
+      }
+      dispose() {
+        this.disposed = true;
+      }
+    }
+
+    const ort = {
+      Tensor: TrackedTensor,
+      InferenceSession: {
+        create: vi.fn(async () => ({
+          inputNames: ['src', 'r1i', 'r2i', 'r3i', 'r4i', 'downsample_ratio'],
+          outputNames: ['fgr', 'pha', 'r1o', 'r2o', 'r3o', 'r4o'],
+          run: vi.fn(async (feeds) => {
+            calls.push({
+              r1i: feeds.r1i,
+              r2i: feeds.r2i,
+              r3i: feeds.r3i,
+              r4i: feeds.r4i,
+              ds: feeds.downsample_ratio.data[0],
+              dims: feeds.src.dims,
+            });
+            const step = calls.length;
+            const plane = feeds.src.dims[2] * feeds.src.dims[3];
+            const out = {
+              fgr: new TrackedTensor('float32', new Float32Array(plane * 3), [1, 3, feeds.src.dims[2], feeds.src.dims[3]]),
+              pha: new TrackedTensor('float32', new Float32Array(plane).fill(0.5), [1, 1, feeds.src.dims[2], feeds.src.dims[3]]),
+              r1o: new TrackedTensor('float32', new Float32Array([step]), [1, 16, 1, 1]),
+              r2o: new TrackedTensor('float32', new Float32Array([step]), [1, 32, 1, 1]),
+              r3o: new TrackedTensor('float32', new Float32Array([step]), [1, 64, 1, 1]),
+              r4o: new TrackedTensor('float32', new Float32Array([step]), [1, 128, 1, 1]),
+            };
+            createdOutputs.push(out);
+            return out;
+          }),
+          release: vi.fn(async () => {}),
+        })),
+      },
+    };
+
+    const ctrl = registerCutoutIpc({ ipcMain: ipc, app, ort, modelPath: 'fake.onnx', logger, probeDml: false });
+    await ipc.invoke('sibcut:cutout-ready', { sender });
+
+    // Frame 0: fresh zero [1, 1, 1, 1] recurrent state.
+    await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'rvm1', rgba: makeFrame(4, 2), width: 4, height: 2, downsampleRatio: 0.4, frameIdx: 0 });
+    expect(calls[0].r1i.dims).toEqual([1, 1, 1, 1]);
+    expect(calls[0].r1i.data[0]).toBe(0);
+    expect(calls[0].ds).toBeCloseTo(0.4, 5);
+    expect(createdOutputs[0].fgr.disposed).toBe(true);
+    expect(createdOutputs[0].pha.disposed).toBe(true);
+    expect(createdOutputs[0].r1o.disposed).toBe(false);
+    expect(calls[0].r1i.disposed).toBe(true);
+
+    // Frame 1 (sequential): reuses frame 0's r1o..r4o and disposes them after frame 1 finishes!
+    await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'rvm1', rgba: makeFrame(4, 2), width: 4, height: 2, downsampleRatio: 0.4, frameIdx: 1 });
+    expect(calls[1].r1i).toBe(createdOutputs[0].r1o);
+    expect(createdOutputs[0].r1o.disposed).toBe(true);
+    expect(createdOutputs[0].r2o.disposed).toBe(true);
+    expect(createdOutputs[0].r3o.disposed).toBe(true);
+    expect(createdOutputs[0].r4o.disposed).toBe(true);
+    expect(createdOutputs[1].r1o.disposed).toBe(false);
+
+    // Frame 10 (non-sequential jump): disposes frame 1's r1o..r4o and resets to zeros!
+    await ipc.invoke('sibcut:cutout-run', { sender }, { sessionId: 'rvm1', rgba: makeFrame(4, 2), width: 4, height: 2, downsampleRatio: 0.4, frameIdx: 10 });
+    expect(createdOutputs[1].r1o.disposed).toBe(true);
+    expect(calls[2].r1i.dims).toEqual([1, 1, 1, 1]);
+    expect(calls[2].r1i.data[0]).toBe(0);
+
+    // Reset disposes active r1..r4 tensors cleanly.
+    await ipc.invoke('sibcut:cutout-reset', { sender }, 'rvm1');
+    expect(createdOutputs[2].r1o.disposed).toBe(true);
+    expect(createdOutputs[2].r2o.disposed).toBe(true);
+    expect(createdOutputs[2].r3o.disposed).toBe(true);
+    expect(createdOutputs[2].r4o.disposed).toBe(true);
+    expect(ctrl.getStateStats().clipStateCount).toBe(0);
   });
 
   it('sets DirectML anti-hoarding flags and auto-selects the fastest DML deviceId while releasing the slower session', async () => {

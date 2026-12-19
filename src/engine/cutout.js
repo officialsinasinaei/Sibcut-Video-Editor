@@ -1,12 +1,12 @@
 /**
  * Compositor side of automatic background removal (model/cutout.js) and
- * skin retouch (model/retouch.js): runs PP-MattingV2 via media/segmenter.js
+ * skin retouch (model/retouch.js): runs RVM ResNet50 FP32 via media/segmenter.js
  * and binds alpha mattes paired with FrameCache canvases for LAYER_FS.
  *
- * Alpha-only byte-budgeted cache architecture (<= 256 MB total):
+ * Alpha-only byte-budgeted cache architecture (<= 192 MB RAM sliding window):
  *  - `alphas`: immutable single-channel uint8 neural alpha mattes keyed by
- *    `(assetId, frameIdx)` (~262 KB/frame at 512x512). Survives clip splits,
- *    trims, speed changes, copies, and undo/redo with 0 re-inference.
+ *    `(assetId, frameIdx)` at native aspect ratio (capped at 720p). Survives
+ *    clip splits, trims, speed changes, copies, and undo/redo with 0 re-inference.
  *  - Video pixel frames live solely in `FrameCache` (no duplicate canvas tier).
  *
  * Per-clip temporal stabilization (`smooth`) and brush overrides (`strokes`)
@@ -20,9 +20,6 @@ import {
   stabilizeBytes,
   strokeOverride,
   quantizeMatte,
-  computeLetterboxRect,
-  applyEdgeFadeBlack,
-  unpadMatteBytes,
   cleanupLargestCC,
   CUTOUT_DEFAULT,
   MATTE_MAX_FPS,
@@ -46,8 +43,8 @@ import { getDesktopMatteCache } from '../desktop/bridge.js';
 export const MATTE_UNIT = 7;
 
 /** Model & preprocess version tags used to key the compact disk-backed matte cache. */
-export const MATTE_MODEL_VERSION = 'ppmattingv2-1';
-export const MATTE_PREPROCESS_VERSION = 'lb-ef-cc-2';
+export const MATTE_MODEL_VERSION = 'rvm-rn50-1';
+export const MATTE_PREPROCESS_VERSION = 'native-cc-1';
 
 /** Compact sliding-window RAM byte budget (disk cache makes re-reads instant). */
 export const MAX_CACHE_BYTES = 160 * 1024 * 1024;
@@ -550,6 +547,7 @@ export class MatteCache {
         lastH: 0,
         lastThumb: null,
         lastAssetId: null,
+        lastFrameIdx: null,
         lastCoherentByAsset: new Map(), // assetId -> assetFrameKey
         views: new Map(), // assetFrameKey -> { key, smooth, strokesRef, smoothed, stroked, bytes, version, prevSmoothedRef, byteLength }
         ov: null,
@@ -762,32 +760,10 @@ export class MatteCache {
     const srcW = info?.width || src?.videoWidth || src?.naturalWidth || src?.width || 640;
     const srcH = info?.height || src?.videoHeight || src?.naturalHeight || src?.height || 360;
     const { width, height, downsampleRatio } = computeMatteDims(srcW, srcH);
-    const rect = computeLetterboxRect(srcW, srcH, width);
-    const isFull = rect.x === 0 && rect.y === 0 && rect.w === width && rect.h === height;
     const ctx = this._input(width, height);
-    if (isFull) {
-      if (!drawUpright(ctx, src, width, height)) return null;
-    } else {
-      ctx.save();
-      ctx.clearRect(0, 0, width, height);
-      const flipped = typeof ImageBitmap !== 'undefined' && src instanceof ImageBitmap;
-      if (flipped) {
-        ctx.translate(0, height);
-        ctx.scale(1, -1);
-      }
-      try {
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(src, rect.x, flipped ? height - rect.y - rect.h : rect.y, rect.w, rect.h);
-      } catch {
-        ctx.restore();
-        return null;
-      }
-      ctx.restore();
-    }
+    if (!drawUpright(ctx, src, width, height)) return null;
     const rgba = ctx.getImageData(0, 0, width, height).data;
-    if (!isFull) applyEdgeFadeBlack(rgba, width, height, rect);
-    return { rgba, width, height, downsampleRatio, rect };
+    return { rgba, width, height, downsampleRatio };
   }
 
   _resolveRequest(layer, info) {
@@ -1079,14 +1055,23 @@ export class MatteCache {
       }
       return null;
     }
-    const { rgba, width, height, downsampleRatio, rect } = cap;
+    const { rgba, width, height, downsampleRatio } = cap;
     const { assetId = 'default', frameKey, frameIdx, sec, priority = 'normal', seq = 0 } = job;
     const thumb = sampleThumb(rgba, width, height);
     const cutDetected = isShotCut(e.lastThumb, thumb);
-    const contiguous = !cutDetected && e.lastAssetId === assetId && e.lastW === width && e.lastH === height && sec >= e.lastSec && (sec - e.lastSec) <= MAX_FRAME_STEP;
+    const seqFrame = Number.isInteger(frameIdx) && Number.isInteger(e.lastFrameIdx)
+      ? (frameIdx === e.lastFrameIdx + 1 || frameIdx === e.lastFrameIdx)
+      : (sec >= e.lastSec && (sec - e.lastSec) <= MAX_FRAME_STEP);
+    const contiguous = !cutDetected && e.lastAssetId === assetId && e.lastW === width && e.lastH === height && seqFrame;
     if (!contiguous) e.session.reset();
 
-    const m = await segmentFrame(rgba, width, height, e.session, { downsampleRatio, priority, seq });
+    const m = await segmentFrame(rgba, width, height, e.session, {
+      downsampleRatio,
+      frameIdx,
+      reset: !contiguous,
+      priority,
+      seq,
+    });
     if (job.releaseInputCanvas) {
       job.releaseInputCanvas.width = 0;
       job.releaseInputCanvas.height = 0;
@@ -1095,20 +1080,21 @@ export class MatteCache {
     e.lastThumb = thumb;
 
     const rawLen = m.width * m.height;
-    let rawBytes = null;
+    let modelAlpha = null;
     if (m.bytes) {
-      rawBytes = m.bytes;
+      // Copy out of the singleton IPC scratch buffer before caching or post-processing.
+      modelAlpha = new Uint8Array(m.bytes.subarray(0, rawLen));
     } else if (m.data) {
-      rawBytes = new Uint8Array(rawLen);
-      quantizeMatte(m.data, rawBytes, null, m.width, m.height);
+      modelAlpha = new Uint8Array(rawLen);
+      quantizeMatte(m.data, modelAlpha, null, m.width, m.height);
     }
-    if (!rawBytes) return null;
+    if (!modelAlpha) return null;
 
-    // Slice exact aspect-preserving content rect (no resampling blur) and remove detached islands.
-    const unpadded = unpadMatteBytes(rawBytes, m.width, m.height, rect, { bottomUp: true });
-    const modelAlpha = cleanupLargestCC(unpadded.bytes, unpadded.width, unpadded.height, { thresh: 0.35, dilateRadius: 3 });
+    // Light cleanup removes any rare detached island without distorting native-aspect edges.
+    cleanupLargestCC(modelAlpha, m.width, m.height, { thresh: 0.35, dilateRadius: 3 });
 
     e.lastSec = sec;
+    e.lastFrameIdx = Number.isInteger(frameIdx) ? frameIdx : null;
     e.lastW = m.width;
     e.lastH = m.height;
     e.lastAssetId = assetId;
@@ -1120,8 +1106,8 @@ export class MatteCache {
       frameIdx,
       frameKey,
       sec,
-      w: unpadded.width,
-      h: unpadded.height,
+      w: m.width,
+      h: m.height,
       modelAlpha,
       thumb,
       version: ++nextPacketVersion,

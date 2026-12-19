@@ -42,6 +42,7 @@ vi.mock('../src/engine/face-render.js', async (importOriginal) => {
 import { US } from '../src/lib/time.js';
 import {
   MATTE_MAX_FPS,
+  MATTE_MODEL_VERSION,
   MATTE_PREPROCESS_VERSION,
   matteFpsFor,
   matteFrameIdx,
@@ -140,9 +141,10 @@ function makeHost({ project, mc, fps = 60, duration = 0, time = 0, frameCache = 
 }
 
 describe('canonical 30fps matte indexing', () => {
-  it('bumps preprocess version and caps 60fps -> 30fps while keeping 24/25/30fps exact', () => {
+  it('bumps model/preprocess versions and caps 60fps -> 30fps while keeping 24/25/30fps exact', () => {
     expect(MATTE_MAX_FPS).toBe(30);
-    expect(MATTE_PREPROCESS_VERSION).toBe('lb-ef-cc-2');
+    expect(MATTE_MODEL_VERSION).toBe('rvm-rn50-1');
+    expect(MATTE_PREPROCESS_VERSION).toBe('native-cc-1');
     expect(PREFETCH_AHEAD_FRAMES).toBeGreaterThanOrEqual(24);
     expect(BG_RESUME_DEBOUNCE_MS).toBe(250);
 
@@ -401,7 +403,10 @@ describe('full-clip disk bake and zero-ONNX disk prefetch', () => {
     scheduler.requestCutoutFrame(layer, asset, 0, 0, 0);
 
     // Wait for urgent frame + debounce timer + background bake to finish.
-    await new Promise((r) => setTimeout(r, BG_RESUME_DEBOUNCE_MS + 250));
+    const deadline = Date.now() + 2000;
+    while (diskCache.store.size < 6 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     await mc.waitForDiskQueue(0);
 
     expect(scheduleSpy).toHaveBeenCalled();

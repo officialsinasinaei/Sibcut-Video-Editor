@@ -17,6 +17,7 @@
     "build:desktop:nsis": "node tools/check-desktop-lock.mjs && npm run build && electron-builder --win nsis --x64 --publish never",
     "build:desktop:release": "npm run build && electron-builder --win nsis --x64 --publish always",
     "fetch:ffmpeg": "node tools/fetch-ffmpeg.mjs",
+    "fetch:cutout-model": "node tools/fetch-cutout-model.mjs",
     "fetch:tinyasr": "node tools/fetch-tinyasr.mjs",
     "preview": "vite preview",
     "test": "vitest run",
@@ -83,10 +84,10 @@
         ]
       },
       {
-        "from": "src/media/models",
+        "from": "build/rvm",
         "to": "models",
         "filter": [
-          "ppmattingv2-human.onnx"
+          "rvm_resnet50_fp32.onnx"
         ]
       },
       {
