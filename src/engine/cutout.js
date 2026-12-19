@@ -315,6 +315,15 @@ export class MatteCache {
     return this._assetDiskKey.get(id) || matteCacheKeyForAsset(id);
   }
 
+  _forgetCachedFrame(diskKey, frameIdx) {
+    if (!diskKey) return;
+    const set = this._knownFramesByKey.get(diskKey);
+    if (!set || !set.delete(frameIdx)) return;
+    const total = this._totalFramesByKey.get(diskKey) || 0;
+    const resolvedFps = this._fpsByKey.get(diskKey) || MATTE_MAX_FPS;
+    setCutoutProgress(diskKey, { done: set.size, total, fps: resolvedFps, cachedFrames: set });
+  }
+
   _recordCachedFrame(diskKey, frameIdx, totalFrames = 0, fps = 0) {
     if (!diskKey || !Number.isInteger(frameIdx) || frameIdx < 0) return;
     let set = this._knownFramesByKey.get(diskKey);
@@ -370,7 +379,8 @@ export class MatteCache {
           this._notifyDiskQueueWaiters();
           const curDc = this._diskCache();
           if (!curDc?.write) break;
-          await curDc.write(job.diskKey, job.frameIdx, job.bytes, job.width, job.height).catch(() => {});
+          const ok = await curDc.write(job.diskKey, job.frameIdx, job.bytes, job.width, job.height).catch(() => false);
+          if (ok === false) this._forgetCachedFrame(job.diskKey, job.frameIdx);
         }
       } finally {
         this._diskWriting = false;
@@ -465,11 +475,17 @@ export class MatteCache {
     if (!dc?.read || !diskKey) return null;
     try {
       const hit = await dc.read(diskKey, frameIdx);
-      if (!hit?.bytes || !hit.width || !hit.height) return null;
+      if (!hit?.bytes || !hit.width || !hit.height) {
+        this._forgetCachedFrame(diskKey, frameIdx);
+        return null;
+      }
       const expected = hit.width * hit.height;
       const modelAlpha = new Uint8Array(expected);
       const src = hit.bytes instanceof Uint8Array ? hit.bytes : new Uint8Array(hit.bytes);
-      if (src.byteLength < expected) return null;
+      if (src.byteLength < expected) {
+        this._forgetCachedFrame(diskKey, frameIdx);
+        return null;
+      }
       modelAlpha.set(src.subarray(0, expected));
       const al = {
         key: this.assetFrameKey(assetId, frameIdx),
@@ -490,6 +506,7 @@ export class MatteCache {
       this._recordCachedFrame(diskKey, frameIdx);
       return al;
     } catch {
+      this._forgetCachedFrame(diskKey, frameIdx);
       return null;
     }
   }

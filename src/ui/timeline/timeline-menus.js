@@ -6,6 +6,7 @@ import * as T from '../../model/timeline.js';
 import { CLIP_LABELS } from '../../model/project.js';
 import { showMenu } from '../menu.js';
 import { saveClipPreset, presetMenu } from '../clip-presets.js';
+import { SUPPORTED_CLIP_TYPES as RENDER_IN_PLACE_TYPES } from '../render-in-place-dialog.js';
 import { LABEL_COLORS, LABEL_NAMES, EASE_LABELS } from '../organize-actions.js';
 
 export function openTrackMenu({ store, actions }, anchor, track, trackNames) {
@@ -90,6 +91,7 @@ export function openClipMenu(ctx, anchor, id) {
       const list = Object.values(store.project.assets).filter((a) => a.id !== c.assetId && (c.type === 'audio' ? a.kind !== 'image' : a.kind !== 'audio'));
       return list.length ? list.map((a) => ({ label: a.name, icon: a.kind === 'image' ? 'image' : a.kind === 'audio' ? 'music' : 'film', onSelect: () => actions.replaceClip(id, a) })) : [{ label: 'Import media first', disabled: true }];
     } } : null,
+    RENDER_IN_PLACE_TYPES.has(c.type) ? { label: 'Render in place...', icon: 'layers', disabled: f.track.locked || !RENDER_IN_PLACE_TYPES.has(c.type), onSelect: () => actions.renderInPlace(id) } : null,
     'separator',
     { label: 'Create compound clip', icon: 'layers', shortcut: k('compound'), onSelect: () => actions.createCompound() },
     c.type === 'compound' ? { label: 'Open compound clip', icon: 'layers', onSelect: () => actions.openCompound(id) } : null,

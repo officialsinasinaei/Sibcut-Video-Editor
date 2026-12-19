@@ -141,7 +141,27 @@ export const WAV_MAX_US = Math.floor(((Math.floor((0xffffffff - 36) / 4) - 1) / 
 export const WAV_TOO_LONG = 'A WAV file can hold at most about 6 hours of sound. Choose M4A or OGG, or export a shorter part.';
 
 /** Default container for a codec (when the codec is chosen first). */
-export const CODEC_HOME = { avc: 'mp4', hevc: 'mp4', av1: 'mp4', vp9: 'webm', prores: 'mov', prores_hq: 'mov' };
+export const CODEC_HOME = { avc: 'mp4', hevc: 'mp4', av1: 'mp4', vp9: 'webm', prores: 'mov', prores_hq: 'mov', prores_4444: 'mov' };
+
+/**
+ * Alpha-preserving outputs (Render in place). Kept apart from VIDEO_CODECS /
+ * CONTAINERS so the Export dialog's codec list and presets are unchanged.
+ * `previewable`: decodes natively in Electron/Chromium for smooth playback.
+ */
+export const ALPHA_OUTPUTS = {
+  webm_vp9: { id: 'webm_vp9', format: 'webm', codec: 'vp9', label: 'WebM / VP9 (with alpha)', pixelFormat: 'yuva420p', previewable: true },
+  mov_prores_4444: { id: 'mov_prores_4444', format: 'mov', codec: 'prores_4444', label: 'MOV / ProRes 4444 (alpha master)', pixelFormat: 'yuva444p10le', previewable: false },
+};
+
+/** Whether a container/codec pair can carry an alpha channel through the FFmpeg engine. */
+export function supportsAlpha(format, codec) {
+  return Object.values(ALPHA_OUTPUTS).some((o) => o.format === format && o.codec === codec);
+}
+
+/** Whether the codec is a ProRes flavour (10-bit, PCM audio, no GOP). */
+export function isProresCodec(codec) {
+  return codec === 'prores' || codec === 'prores_hq' || codec === 'prores_4444';
+}
 
 /** Rough compression efficiency relative to H.264 at equal visual quality. */
 const CODEC_EFFICIENCY = { avc: 1, hevc: 0.6, vp9: 0.65, av1: 0.5 };

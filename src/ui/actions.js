@@ -21,6 +21,7 @@ import { createMediaActions, importErrorText } from './media-actions.js';
 import { allClipsDeep, removeAssetClips } from '../model/compound.js';
 import { defaultLength } from './preferences-dialog.js';
 import { createClipEffectActions } from './clip-effects-actions.js';
+import { openRenderInPlaceDialog } from './render-in-place-dialog.js';
 
 
 /** Copies of clips for the clipboard, marked with whether they were on the base track. */
@@ -663,6 +664,11 @@ export function createActions(ctx) {
       }));
       if (mark) store.endBatch(mark, 'Reverse');
       if (ok) announce('Clip reversed');
+    },
+
+    /** Render a single clip into the project cache and replace it in one undo step. */
+    renderInPlace(id = store.selected?.clip.id) {
+      return openRenderInPlaceDialog(ctx, id);
     },
 
     /** Swap the media of a clip, keeping its timing, effects and keyframes. */
