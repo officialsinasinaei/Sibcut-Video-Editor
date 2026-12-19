@@ -322,6 +322,7 @@ export class PlaybackScheduler {
       } finally {
         job.active = null;
         job.inFlight = null;
+        this._maybeScheduleBgAfterUrgent();
       }
     })();
   }
@@ -493,6 +494,7 @@ export class PlaybackScheduler {
       } finally {
         job.active = null;
         job.inFlight = null;
+        this._maybeScheduleBgAfterUrgent();
       }
     })();
   }
@@ -749,10 +751,23 @@ export class PlaybackScheduler {
     }, delayMs);
   }
 
+  _maybeScheduleBgAfterUrgent() {
+    const h = this.host;
+    if (h.disposed || h.playing || h.state === 'scrubbing' || !h.compositor) return;
+    if (this.urgentInFlight > 0 || this.urgentVideoInFlight > 0) return;
+    for (const j of this.cutoutJobs.values()) if (j.inFlight) return;
+    for (const j of this.videoJobs.values()) if (j.inFlight) return;
+    this.scheduleBgPreanalyze();
+  }
+
   async runBgPreanalyze(gen) {
     const h = this.host;
     const hasCutout = segmenterState() === 'ready' && h._hasCutout;
-    if (h.disposed || this.bgGen !== gen || h.playing || h.state === 'scrubbing' || this.urgentInFlight > 0 || this.urgentVideoInFlight > 0) return;
+    if (h.disposed || this.bgGen !== gen || h.playing || h.state === 'scrubbing') return;
+    if (this.urgentInFlight > 0 || this.urgentVideoInFlight > 0) {
+      this.scheduleBgPreanalyze();
+      return;
+    }
     if (!h.compositor) return;
     const mc = hasCutout ? this._matteCache(true) : null;
     const dur = h.store.duration;

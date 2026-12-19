@@ -124,10 +124,13 @@ export function cutoutTab(view) {
       const count = prog.total > 0 ? ` (${prog.done}/${prog.total})` : '';
       const fpsLabel = `${Number.isInteger(prog.fps) ? prog.fps : Number((prog.fps || 30).toFixed(2))} fps`;
       const stopped = prog.bakeState === 'canceled' || prog.bakeState === 'paused';
+      const idle = prog.bakeState === 'idle';
       bakeLabel.textContent = stopped
         ? `${prog.bakeState === 'canceled' ? 'Canceled' : 'Paused'} · ${pct}%${count} · ${fpsLabel}`
-        : `Caching ${pct}%${count} · ${fpsLabel}`;
-      bakeBtn.textContent = stopped ? 'Resume' : 'Cancel';
+        : idle
+          ? `Cached ${pct}%${count} · ${fpsLabel}`
+          : `Caching ${pct}%${count} · ${fpsLabel}`;
+      bakeBtn.textContent = stopped || idle ? 'Resume' : 'Cancel';
     }
   };
   render();

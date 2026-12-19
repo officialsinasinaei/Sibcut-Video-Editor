@@ -380,7 +380,7 @@ export class MatteCache {
           const curDc = this._diskCache();
           if (!curDc?.write) break;
           const ok = await curDc.write(job.diskKey, job.frameIdx, job.bytes, job.width, job.height).catch(() => false);
-          if (ok === false) this._forgetCachedFrame(job.diskKey, job.frameIdx);
+          if (ok === false || ok?.ok === false) this._forgetCachedFrame(job.diskKey, job.frameIdx);
         }
       } finally {
         this._diskWriting = false;

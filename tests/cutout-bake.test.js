@@ -373,4 +373,49 @@ describe('full-clip disk bake and zero-ONNX disk prefetch', () => {
 
     mc.dispose();
   });
+
+  it('automatically reschedules background disk bake after urgent requestCutoutFrame completes while paused', async () => {
+    const totalSec = 0.2; // 6 frames at 30fps
+    const asset = { id: 'a-resched', fingerprint: 'fp-resched', fps: 30, duration: totalSec * US, width: 512, height: 512 };
+    const clip = { id: 'c-resched', type: 'video', assetId: asset.id, start: 0, in: 0, duration: totalSec * US, speed: 1, opacity: 1, transform: { x: 0, y: 0, scale: 1, rotation: 0 }, cutout: { feather: 12, shrink: 0, smooth: 0 } };
+    const project = {
+      settings: { width: 512, height: 512, fps: 30 },
+      assets: { [asset.id]: asset },
+      tracks: [{ id: 't1', kind: 'video', clips: [clip] }],
+    };
+
+    const diskCache = makeDiskCache();
+    const { mc, w, h } = makeMatteCache(diskCache, 10 * 1024 * 1024);
+    segMocks.segmentFrame.mockImplementation(async () => ({
+      bytes: new Uint8Array(w * h).fill(200),
+      width: w,
+      height: h,
+      inferenceMs: 1,
+    }));
+
+    const { host } = makeHost({ project, mc, fps: 30, duration: totalSec * US, time: 0 });
+    const scheduler = new PlaybackScheduler(host);
+    const scheduleSpy = vi.spyOn(scheduler, 'scheduleBgPreanalyze');
+
+    const layer = { kind: 'media', clip, asset, cutout: clip.cutout };
+    scheduler.requestCutoutFrame(layer, asset, 0, 0, 0);
+
+    // Wait for urgent frame + debounce timer + background bake to finish.
+    await new Promise((r) => setTimeout(r, BG_RESUME_DEBOUNCE_MS + 250));
+    await mc.waitForDiskQueue(0);
+
+    expect(scheduleSpy).toHaveBeenCalled();
+    expect(diskCache.store.size).toBe(6);
+    expect(getCutoutProgress(asset).status).toBe('ready');
+
+    // Also verify runBgPreanalyze reschedules when called while urgentInFlight > 0.
+    scheduleSpy.mockClear();
+    scheduler.urgentInFlight = 1;
+    await scheduler.runBgPreanalyze(scheduler.bgGen);
+    expect(scheduleSpy).toHaveBeenCalledTimes(1);
+    scheduler.urgentInFlight = 0;
+
+    scheduler.dispose();
+    mc.dispose();
+  });
 });
