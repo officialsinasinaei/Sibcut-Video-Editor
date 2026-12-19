@@ -11,7 +11,7 @@ import { keyTimes } from '../../model/keyframes.js';
 import { TRANSITIONS } from '../../model/catalog.js';
 import { LABEL_COLORS, easeLabel } from '../organize-actions.js';
 import { angleAt, angleName, visibleCuts } from '../../model/multicam.js';
-import { getCutoutProgress } from '../../engine/cutout.js';
+import { getCutoutClipProgress } from '../../engine/cutout.js';
 import { trackNames } from './timeline-headers.js';
 
 const TYPE_LABEL = { video: 'Video', image: 'Photo', audio: 'Audio', text: 'Text', sticker: 'Graphic', avatar: 'Avatar', effect: 'Effect', filter: 'Filter', adjust: 'Color layer', compound: 'Compound clip' };
@@ -79,21 +79,30 @@ export function createClipsRenderer(ctx, env) {
       return;
     }
     const asset = clip.assetId ? store.project.assets?.[clip.assetId] : null;
-    const prog = getCutoutProgress(asset || clip.assetId || clip.id);
+    const prog = getCutoutClipProgress(clip, asset, store.fps);
     const status = prog.status || 'pending';
+    const bakeState = prog.bakeState || 'idle';
+    const fps = prog.fps || 30;
+    const done = prog.done || 0;
+    const total = prog.total || 0;
     const pct = status === 'ready' ? 100 : Math.max(0, Math.min(100, Math.round((prog.fraction || 0) * 100)));
-    const sig = `${status}|${pct}`;
+    const sig = `${status}|${bakeState}|${pct}|${done}|${total}|${fps}`;
     if (e.cutoutSig === sig && !e.cutoutBar.hidden) return;
     e.cutoutSig = sig;
     e.cutoutBar.hidden = false;
     e.cutoutBar.dataset.state = status;
     e.cutoutFill.style.width = `${status === 'pending' ? 100 : pct}%`;
+    const fpsLabel = `${Number.isInteger(fps) ? fps : Number(fps.toFixed(2))} fps`;
     if (status === 'ready') {
-      e.cutoutBar.title = 'Cutout cached & ready';
+      e.cutoutBar.title = `Cutout cached & ready (${fpsLabel})`;
     } else if (status === 'analyzing') {
-      e.cutoutBar.title = `Removing background… ${pct}%`;
+      const count = total > 0 ? ` (${done}/${total})` : '';
+      const prefix = bakeState === 'canceled' ? 'Cutout bake canceled' : bakeState === 'paused' ? 'Cutout bake paused' : 'Analyzing cutout…';
+      e.cutoutBar.title = `${prefix} ${pct}%${count}`;
     } else {
-      e.cutoutBar.title = 'Cutout pending analysis';
+      e.cutoutBar.title = bakeState === 'canceled'
+        ? `Cutout bake canceled (${fpsLabel})`
+        : `Cutout pending analysis (${fpsLabel})`;
     }
   }
 

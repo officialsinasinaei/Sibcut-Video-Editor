@@ -87,7 +87,7 @@ function compareMatteOutputs(a, b) {
 }
 
 const DML_CORRECTNESS_MAX_ABS = 0.01;
-const DML_FAST_ACCEPT_MS = 25;
+const DML_FAST_ACCEPT_MS = 40;
 const MAX_URGENT_QUEUE = 4;
 const MAX_BG_QUEUE = 8;
 

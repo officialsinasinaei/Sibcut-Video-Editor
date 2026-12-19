@@ -88,6 +88,8 @@ function registerMatteCacheIpc({
   // In-memory LRU index keyed by cacheKey -> { bytes, lastAccess }.
   // Lazily populated via async directory scan so startup stays zero-cost.
   const index = new Map();
+  // Lazy per-key frame index (key -> Set<frameIdx>) so repeated hasFrames() calls stay O(n) in-memory.
+  const frameSets = new Map();
   let totalBytes = 0;
   let scanPromise = null;
   let pruneRunning = false;
@@ -166,6 +168,7 @@ function registerMatteCacheIpc({
           if (!victimKey) break;
           const meta = index.get(victimKey);
           index.delete(victimKey);
+          frameSets.delete(victimKey);
           totalBytes = Math.max(0, totalBytes - (meta?.bytes || 0));
           const victimDir = resolveInside(root, victimKey);
           if (victimDir) {
@@ -250,6 +253,8 @@ function registerMatteCacheIpc({
     prev.bytes = Math.max(0, prev.bytes + delta);
     prev.lastAccess = Date.now();
     index.set(key, prev);
+    const knownSet = frameSets.get(key);
+    if (knownSet) knownSet.add(frameIdx);
     totalBytes = Math.max(0, totalBytes + delta);
 
     if (totalBytes > maxBytes) schedulePrune();
@@ -259,22 +264,35 @@ function registerMatteCacheIpc({
 
   async function hasFrames(key) {
     if (!isValidKey(key)) return { count: 0, frames: [] };
+    const cached = frameSets.get(key);
+    if (cached) {
+      const frames = Array.from(cached);
+      frames.sort((a, b) => a - b);
+      const meta = index.get(key);
+      if (meta) meta.lastAccess = Date.now();
+      return { count: frames.length, frames };
+    }
     const root = getRootDir();
     const dir = resolveInside(root, key);
     if (!dir) return { count: 0, frames: [] };
     try {
       const files = await fs.promises.readdir(dir);
-      const frames = [];
+      const set = new Set();
       for (const f of files) {
         const m = FRAME_FILE_RE.exec(f);
-        if (m) frames.push(Number(m[1]));
+        if (m) set.add(Number(m[1]));
       }
+      frameSets.set(key, set);
+      const frames = Array.from(set);
       frames.sort((a, b) => a - b);
       const meta = index.get(key);
       if (meta) meta.lastAccess = Date.now();
       return { count: frames.length, frames };
     } catch (err) {
-      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return { count: 0, frames: [] };
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+        frameSets.set(key, new Set());
+        return { count: 0, frames: [] };
+      }
       return { count: 0, frames: [] };
     }
   }
@@ -288,12 +306,14 @@ function registerMatteCacheIpc({
       if (!dir) return { ok: false, error: 'Path traversal rejected.', removed: 0 };
       const meta = index.get(key);
       index.delete(key);
+      frameSets.delete(key);
       totalBytes = Math.max(0, totalBytes - (meta?.bytes || 0));
       await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
       return { ok: true, removed: meta?.bytes || 0 };
     }
     const removed = totalBytes;
     index.clear();
+    frameSets.clear();
     totalBytes = 0;
     await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
     return { ok: true, removed };
@@ -337,6 +357,7 @@ function registerMatteCacheIpc({
         if (!victimKey) break;
         const meta = index.get(victimKey);
         index.delete(victimKey);
+        frameSets.delete(victimKey);
         totalBytes = Math.max(0, totalBytes - (meta?.bytes || 0));
         const victimDir = resolveInside(root, victimKey);
         if (victimDir) {

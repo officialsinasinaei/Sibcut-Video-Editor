@@ -11,6 +11,7 @@ import { slider, toggle, propSection, keepFocus } from './common.js';
 import { CUTOUT_DEFAULT } from '../../model/cutout.js';
 import { canvasSection } from './video-extras.js';
 import { ready, segmenterState, segmenterError, onSegmenterChange } from '../../media/segmenter.js';
+import { getCutoutClipProgress, onCutoutProgress } from '../../engine/cutout.js';
 import { modelStatusLine } from './model-status.js';
 
 const remembered = new Map();
@@ -71,6 +72,24 @@ export function cutoutTab(view) {
     announce('Cutout fixes cleared');
   }, () => refine));
   const refineRow = h('div.cutout-refine', refine, fixes, clearFixes);
+  const bakeLabel = h('span.asset-hint.cutout-bake-label');
+  const bakeBtn = h('button.btn.small.ghost', { type: 'button' }, 'Cancel');
+  const bakeRow = h('div.cutout-bake-row', { hidden: true }, bakeLabel, bakeBtn);
+  bakeBtn.addEventListener('click', () => {
+    const c = view.clip;
+    const asset = c?.assetId ? view.ctx?.store?.project?.assets?.[c.assetId] : null;
+    const scheduler = view.ctx?.player?.scheduler;
+    if (!c || !asset || !scheduler) return;
+    const prog = getCutoutClipProgress(c, asset, view.ctx?.store?.fps || 30);
+    if (prog.bakeState === 'canceled' || prog.bakeState === 'paused') {
+      scheduler.resumeClipBake?.(asset);
+      announce('Resuming cutout cache bake');
+    } else {
+      scheduler.cancelClipBake?.(asset);
+      announce('Cutout cache bake canceled');
+    }
+    render();
+  });
   const status = modelStatusLine();
   const tip = h('p.asset-hint', 'Works best with people in clear view. Raise Edge position to trim halos; lower it to keep loose hair. Turn on Canvas below to put a color, a gradient or a blurred copy of the shot behind them.');
   const params = h('div.chroma-params', feather.el, shrink.el, smooth.el, refineRow, tip);
@@ -89,18 +108,43 @@ export function cutoutTab(view) {
     clearFixes.hidden = !n;
     const s = segmenterState();
     status.set(!on ? '' : s === 'loading' ? 'Getting background removal ready...' : s === 'failed' ? segmenterError() : '');
+    const asset = c.assetId ? view.ctx?.store?.project?.assets?.[c.assetId] : null;
+    const prog = on && asset ? getCutoutClipProgress(c, asset, view.ctx?.store?.fps || 30) : null;
+    const showBake = Boolean(
+      on
+      && asset
+      && c.type === 'video'
+      && prog
+      && prog.status !== 'ready'
+      && (prog.status === 'analyzing' || prog.bakeState === 'baking' || prog.bakeState === 'paused' || prog.bakeState === 'canceled'),
+    );
+    bakeRow.hidden = !showBake;
+    if (showBake && prog) {
+      const pct = Math.max(0, Math.min(100, Math.round((prog.fraction || 0) * 100)));
+      const count = prog.total > 0 ? ` (${prog.done}/${prog.total})` : '';
+      const fpsLabel = `${Number.isInteger(prog.fps) ? prog.fps : Number((prog.fps || 30).toFixed(2))} fps`;
+      const stopped = prog.bakeState === 'canceled' || prog.bakeState === 'paused';
+      bakeLabel.textContent = stopped
+        ? `${prog.bakeState === 'canceled' ? 'Canceled' : 'Paused'} · ${pct}%${count} · ${fpsLabel}`
+        : `Caching ${pct}%${count} · ${fpsLabel}`;
+      bakeBtn.textContent = stopped ? 'Resume' : 'Cancel';
+    }
   };
   render();
   view.bind(render);
-  const section = h('div', propSection('Background removal', [enable.el, status.el, params], {
+  const section = h('div', propSection('Background removal', [enable.el, status.el, bakeRow, params], {
     onReset: () => view.edit('Reset background removal', (c) => {
       if (c.cutout) c.cutout = { ...CUTOUT_DEFAULT };
       remembered.delete(c.id);
     }),
   }), canvasSection(view));
-  // Model progress; the listener drops itself once this panel is gone.
+  // Model & bake progress; listeners drop themselves once this panel is gone.
   const off = onSegmenterChange(() => {
     if (!section.isConnected) off();
+    else render();
+  });
+  const offProg = onCutoutProgress(() => {
+    if (!section.isConnected) offProg();
     else render();
   });
   return section;

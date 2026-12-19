@@ -5,12 +5,26 @@
  */
 import { US, FRAME_SLACK, frameStartAt } from '../lib/time.js';
 import { evaluate } from './scene.js';
-import { MatteCache, clipNeedsPersonMatte } from './cutout.js';
+import {
+  MatteCache,
+  clipNeedsPersonMatte,
+  matteFpsFor,
+  matteFrameIdx,
+  matteFrameCount,
+  clipMatteFrameRange,
+  matteCacheKeyForAsset,
+  setCutoutProgress,
+} from './cutout.js';
+import { allClipsDeep } from '../model/compound.js';
+import { sourceTimeAt } from '../model/timeline.js';
 import { segmenterState, ready as segmenterReady } from '../media/segmenter.js';
 import { releaseCanvasSurface } from './playhead-cache.js';
 
-export const PREFETCH_AHEAD_FRAMES = 10;
+export const PREFETCH_AHEAD_FRAMES = 24;
 export const BUFFER_LEAD_FRAMES = 3;
+export const BG_RESUME_DEBOUNCE_MS = 250;
+const MAX_CONCURRENT_DISK_PREFETCH = 4;
+const LIVE_STALE_ADVANCE_SEC = 0.25;
 
 export function sourceFrameIdx(asset, sec, fallbackFps) {
   const fps = Math.max(1, asset?.fps || fallbackFps || 30);
@@ -148,9 +162,69 @@ export class PlaybackScheduler {
     this.urgentVideoInFlight = 0;
     this.videoJobs = new Map(); // jobKey -> { inFlight, latest, active }
     this.cutoutJobs = new Map(); // clipId -> { inFlight, latest, active }
+    this.canceledBakeAssets = new Set(); // assetId / diskKey explicitly canceled by user
+    this._activeBakeKey = null;
     this._producerWake = null;
     this._producerToken = 0;
     this._activePool = null;
+  }
+
+  _bakeKeysFor(assetOrId) {
+    if (!assetOrId) return [];
+    const keys = [];
+    if (typeof assetOrId === 'object') {
+      if (assetOrId.id) keys.push(String(assetOrId.id));
+      keys.push(matteCacheKeyForAsset(assetOrId));
+    } else {
+      const s = String(assetOrId);
+      keys.push(s);
+      keys.push(matteCacheKeyForAsset(s));
+    }
+    return keys;
+  }
+
+  isBakeCanceled(assetOrId) {
+    if (!this.canceledBakeAssets.size || !assetOrId) return false;
+    return this._bakeKeysFor(assetOrId).some((k) => this.canceledBakeAssets.has(k));
+  }
+
+  /** Cancel automatic background matte baking for an asset until explicitly resumed. */
+  cancelClipBake(assetOrId) {
+    if (!assetOrId) return;
+    const keys = this._bakeKeysFor(assetOrId);
+    for (const k of keys) this.canceledBakeAssets.add(k);
+    const diskKey = typeof assetOrId === 'object' ? matteCacheKeyForAsset(assetOrId) : (this._matteCache(false)?._diskKeyFor?.(assetOrId) || matteCacheKeyForAsset(assetOrId));
+    setCutoutProgress(diskKey, { bakeState: 'canceled' });
+    if (this._activeBakeKey === diskKey) {
+      this.cancelBackground();
+      this.scheduleBgPreanalyze(BG_RESUME_DEBOUNCE_MS);
+    }
+  }
+
+  /** Resume automatic background matte baking for a previously canceled asset. */
+  resumeClipBake(assetOrId) {
+    if (!assetOrId) return;
+    const keys = this._bakeKeysFor(assetOrId);
+    for (const k of keys) this.canceledBakeAssets.delete(k);
+    const diskKey = typeof assetOrId === 'object' ? matteCacheKeyForAsset(assetOrId) : (this._matteCache(false)?._diskKeyFor?.(assetOrId) || matteCacheKeyForAsset(assetOrId));
+    setCutoutProgress(diskKey, { bakeState: 'idle' });
+    this.scheduleBgPreanalyze(50);
+  }
+
+  /** Drop canceled-bake flags for assets that no longer have any enabled Cutout clip. */
+  pruneCanceledBakes(project) {
+    if (!this.canceledBakeAssets.size || !project) return;
+    const active = new Set();
+    const assets = project.assets || {};
+    for (const c of allClipsDeep({ tracks: project.tracks || [] }, { includeDisabled: false })) {
+      if (c.type !== 'video' || !clipNeedsPersonMatte(c) || !c.assetId) continue;
+      const a = assets[c.assetId];
+      if (!a) continue;
+      for (const k of this._bakeKeysFor(a)) active.add(k);
+    }
+    for (const k of Array.from(this.canceledBakeAssets)) {
+      if (!active.has(k)) this.canceledBakeAssets.delete(k);
+    }
   }
 
   _matteCache(create = false) {
@@ -264,38 +338,56 @@ export class PlaybackScheduler {
       const asset = h.previewAsset(item.asset);
       const sec = (item.sourceTime || 0) / US;
       const idx = sourceFrameIdx(asset, sec, fps);
-      const totalFrames = asset?.duration && (asset?.fps || fps)
-        ? Math.max(1, Math.round((asset.duration / US) * (asset.fps || fps)))
+      const mFps = matteFpsFor(asset, fps);
+      const mIdx = matteFrameIdx(asset, sec, fps);
+      const totalMatteFrames = asset?.duration
+        ? matteFrameCount(asset, asset.duration, mFps)
         : 1;
-      void mc.syncDiskFrames?.(asset, totalFrames);
-      mc.setPlayhead?.(asset.id, idx);
-      const readyNow = h.frameCache.has(asset.id, idx) && mc.hasAlpha(asset.id, idx);
+      void mc.syncDiskFrames?.(asset, totalMatteFrames, mFps);
+      mc.setPlayhead?.(asset.id, mIdx);
+      const hasFc = h.frameCache.has(asset.id, idx);
+      const hasMc = mc.hasAlpha(asset.id, mIdx);
+      if (!hasMc && mc.hasDiskFrame?.(asset, mIdx)) {
+        void mc.loadFromDisk(asset, mIdx, { assetId: asset.id, sec }).then((hit) => {
+          if (hit && !h.disposed && !h.playing) h.invalidate();
+        });
+      }
+      const readyNow = hasFc && (hasMc || mc.hasDiskFrame?.(asset, mIdx));
       if (!readyNow) {
-        this.requestCutoutFrame(item, asset, idx, sec);
-      } else if (h.state !== 'scrubbing' && (item.cutout?.smooth ?? 0) > 0 && idx > 0 && !mc.hasAlpha(asset.id, idx - 1)) {
-        this.requestCutoutFrame(item, asset, idx, sec);
+        this.requestCutoutFrame(item, asset, idx, sec, mIdx);
+      } else if (h.state !== 'scrubbing' && (item.cutout?.smooth ?? 0) > 0 && mIdx > 0 && !mc.hasAlpha(asset.id, mIdx - 1)) {
+        if (mc.hasDiskFrame?.(asset, mIdx - 1)) {
+          const prevSec = Math.max(0, (mIdx - 1) / mFps);
+          void mc.loadFromDisk(asset, mIdx - 1, { assetId: asset.id, sec: prevSec }).then((hit) => {
+            if (hit && !h.disposed && !h.playing) h.invalidate();
+          });
+        } else {
+          this.requestCutoutFrame(item, asset, idx, sec, mIdx);
+        }
       }
     }
   }
 
   /** Latest-wins single-frame decode + neural alpha inference for paused / scrub / cold-open targets. */
-  requestCutoutFrame(layer, asset, idx, sec) {
+  requestCutoutFrame(layer, asset, idx, sec, matteIdx = null) {
     const h = this.host;
     if (h.disposed || !h.compositor) return;
     const mc = this._matteCache(true);
     if (!mc) return;
     const clipId = layer.clip.id;
+    const fps = Math.max(1, h.store.fps || 30);
+    const mIdx = matteIdx ?? matteFrameIdx(asset, sec, fps);
     let job = this.cutoutJobs.get(clipId);
     if (!job) {
       job = { inFlight: null, latest: null, active: null };
       this.cutoutJobs.set(clipId, job);
     }
-    if (job.inFlight && !job.latest && job.active && job.active.assetId === asset.id && job.active.idx === idx && job.active.epoch === h._epoch) {
+    if (job.inFlight && !job.latest && job.active && job.active.assetId === asset.id && job.active.idx === idx && job.active.mIdx === mIdx && job.active.epoch === h._epoch) {
       return;
     }
     this.cancelBackground();
-    mc.setPlayhead?.(asset.id, idx);
-    job.latest = { epoch: h._epoch, seq: ++this.urgentSeq, layer, asset, assetId: asset.id, idx, sec };
+    mc.setPlayhead?.(asset.id, mIdx);
+    job.latest = { epoch: h._epoch, seq: ++this.urgentSeq, layer, asset, assetId: asset.id, idx, mIdx, sec };
     if (job.inFlight) return;
 
     job.inFlight = (async () => {
@@ -303,18 +395,23 @@ export class PlaybackScheduler {
         while (!h.disposed && !h.playing && job.latest) {
           const cur = job.latest;
           job.latest = null;
-          job.active = { assetId: cur.assetId, idx: cur.idx, epoch: cur.epoch };
-          const fps = Math.max(1, h.store.fps || 30);
+          job.active = { assetId: cur.assetId, idx: cur.idx, mIdx: cur.mIdx, epoch: cur.epoch };
+          const curFps = Math.max(1, h.store.fps || 30);
+          const mFps = matteFpsFor(cur.asset, curFps);
           const needPrev = h.state !== 'scrubbing'
             && (cur.layer.cutout?.smooth ?? 0) > 0
-            && cur.idx > 0
-            && !mc.hasAlpha(cur.assetId, cur.idx - 1);
+            && cur.mIdx > 0
+            && !mc.hasAlpha(cur.assetId, cur.mIdx - 1);
 
-          const hasCurrent = h.frameCache.has(cur.assetId, cur.idx) && mc.hasAlpha(cur.assetId, cur.idx);
-          if (!hasCurrent) {
+          const hasCurrentFc = h.frameCache.has(cur.assetId, cur.idx);
+          const hasCurrentMc = mc.hasAlpha(cur.assetId, cur.mIdx);
+          if (!hasCurrentFc || !hasCurrentMc) {
             this.urgentInFlight++;
             try {
-              if (segmenterState() !== 'ready') await segmenterReady();
+              if (!hasCurrentMc && mc.hasDiskFrame?.(cur.asset, cur.mIdx)) {
+                const diskHit = await mc.loadFromDisk(cur.asset, cur.mIdx, { assetId: cur.assetId, sec: cur.sec });
+                if (diskHit && !h.disposed && !h.playing) h.invalidate();
+              }
               if (h.disposed || h.playing || job.latest !== null) continue;
               let fcHit = h.frameCache.getExact(cur.assetId, cur.idx);
               if (!fcHit?.canvas) {
@@ -331,14 +428,18 @@ export class PlaybackScheduler {
                 fcHit = h.frameCache.getExact(cur.assetId, cur.idx);
               }
               if (fcHit?.canvas) {
-                const pkt = mc.hasAlpha(cur.assetId, cur.idx)
-                  ? mc.getAlphaPacket(clipId, cur.assetId, cur.idx, cur.layer, { sourceCanvas: fcHit.canvas, sec: fcHit.sec, width: cur.asset.width, height: cur.asset.height })
+                if (!mc.hasAlpha(cur.assetId, cur.mIdx) && segmenterState() !== 'ready') {
+                  await segmenterReady();
+                  if (h.disposed || h.playing || job.latest !== null) continue;
+                }
+                const pkt = mc.hasAlpha(cur.assetId, cur.mIdx)
+                  ? mc.getAlphaPacket(clipId, cur.assetId, cur.mIdx, cur.layer, { sourceCanvas: fcHit.canvas, sec: fcHit.sec, width: cur.asset.width, height: cur.asset.height })
                   : await mc.inferFromCanvas(cur.layer, {
                       assetId: cur.assetId,
                       sourceCanvas: fcHit.canvas,
                       ownsSourceCanvas: false,
                       sec: cur.sec,
-                      frameIdx: cur.idx,
+                      frameIdx: cur.mIdx,
                       width: cur.asset.width || fcHit.canvas.width,
                       height: cur.asset.height || fcHit.canvas.height,
                       priority: 'urgent',
@@ -351,11 +452,19 @@ export class PlaybackScheduler {
             }
           }
 
-          // Deterministic paused Steadiness: fetch (frameIdx - 1) compact alpha on demand without duplicating pixels.
+          // Deterministic paused Steadiness: fetch (mIdx - 1) compact alpha on demand without duplicating pixels.
           if (needPrev && !h.disposed && !h.playing && h.state !== 'scrubbing' && job.latest === null) {
-            const prevIdx = cur.idx - 1;
-            const prevSec = Math.max(0, prevIdx / fps);
-            const prevFc = h.frameCache.getExact(cur.assetId, prevIdx);
+            const prevMIdx = cur.mIdx - 1;
+            const prevSec = Math.max(0, prevMIdx / mFps);
+            const prevDisk = mc.hasDiskFrame?.(cur.asset, prevMIdx)
+              ? await mc.loadFromDisk(cur.asset, prevMIdx, { assetId: cur.assetId, sec: prevSec })
+              : null;
+            if (prevDisk) {
+              if (!h.disposed && !h.playing) h.invalidate();
+              continue;
+            }
+            const prevVIdx = sourceFrameIdx(cur.asset, prevSec, curFps);
+            const prevFc = h.frameCache.getExact(cur.assetId, prevVIdx);
             const prevSnap = prevFc?.canvas
               ? { canvas: prevFc.canvas, owned: false }
               : await h.frames.decodeExact(
@@ -369,7 +478,7 @@ export class PlaybackScheduler {
                 sourceCanvas: prevSnap.canvas,
                 ownsSourceCanvas: prevSnap.owned,
                 sec: prevSec,
-                frameIdx: prevIdx,
+                frameIdx: prevMIdx,
                 width: cur.asset.width || prevSnap.canvas.width,
                 height: cur.asset.height || prevSnap.canvas.height,
                 priority: 'urgent',
@@ -401,9 +510,13 @@ export class PlaybackScheduler {
       for (const item of items) {
         const asset = h.previewAsset(item.asset);
         if (h.frames.isFailed(asset)) continue;
-        const idx = sourceFrameIdx(asset, (item.sourceTime || 0) / US, fps);
+        const sec = (item.sourceTime || 0) / US;
+        const idx = sourceFrameIdx(asset, sec, fps);
         if (!h.frameCache.has(asset.id, idx)) return false;
-        if (clipNeedsPersonMatte(item.clip) && !mc?.hasAlpha(asset.id, idx)) return false;
+        if (clipNeedsPersonMatte(item.clip)) {
+          const mIdx = matteFrameIdx(asset, sec, fps);
+          if (!mc?.hasAlpha(asset.id, mIdx)) return false;
+        }
       }
     }
     return true;
@@ -423,11 +536,29 @@ export class PlaybackScheduler {
     if (prevPool) void prevPool.closeAll();
     const pool = createStreamPool(h.frames);
     this._activePool = pool;
-    const failedCutoutUntil = new Map(); // `${assetId}|${idx}` -> retry-after epoch ms
+    const failedCutoutUntil = new Map(); // `${assetId}|${mIdx}` -> retry-after epoch ms
+    const diskPrefetchInFlight = new Set(); // `${assetId}|${mIdx}`
     const bufferingStartedAt = h.state === 'buffering' ? Date.now() : 0;
     const MAX_BUFFERING_WAIT_MS = 2500;
     const CUTOUT_RETRY_MS = 250;
     const isAlive = () => !h.disposed && h._epoch === epoch && h.playing && this._producerToken === token;
+
+    const kickDiskPrefetch = (activeMc, asset, mIdx, sec) => {
+      if (!activeMc?.loadFromDisk) return;
+      const key = `${asset.id}|${mIdx}`;
+      if (diskPrefetchInFlight.has(key) || diskPrefetchInFlight.size >= MAX_CONCURRENT_DISK_PREFETCH) return;
+      diskPrefetchInFlight.add(key);
+      void activeMc.loadFromDisk(asset, mIdx, { assetId: asset.id, sec })
+        .then((hit) => {
+          if (hit && isAlive()) {
+            this.wakeProducer();
+            if (h.state === 'playing') h.invalidate?.();
+          }
+        })
+        .finally(() => {
+          diskPrefetchInFlight.delete(key);
+        });
+    };
 
     (async () => {
       try {
@@ -445,7 +576,8 @@ export class PlaybackScheduler {
           }
 
           let picked = null;
-          // Never gate playback on MatteCache < 92%: MatteCache manages its own LRU eviction with low-watermark headroom.
+          // Disk-first prefetch across PREFETCH_AHEAD_FRAMES so baked mattes land in RAM
+          // with 0 ONNX calls and ~0.0 ms I/O on the render tick.
           let prevTk = baseT;
           for (let k = 0; k <= PREFETCH_AHEAD_FRAMES; k++) {
             let tk = baseT + Math.round((k * US) / fps);
@@ -465,23 +597,51 @@ export class PlaybackScheduler {
               const sec = (item.sourceTime || 0) / US;
               const idx = sourceFrameIdx(asset, sec, fps);
               const needsCut = clipNeedsPersonMatte(item.clip);
+              const mFps = needsCut ? matteFpsFor(asset, fps) : fps;
+              const mIdx = needsCut ? matteFrameIdx(asset, sec, fps) : idx;
+              if (needsCut && mc) {
+                if (!mc.hasSyncedDisk?.(asset) && mc.syncDiskFrames) {
+                  const totalMatte = asset?.duration ? matteFrameCount(asset, asset.duration, mFps) : 0;
+                  await mc.syncDiskFrames(asset, totalMatte, mFps);
+                  if (!isAlive()) break;
+                }
+                if (!mc.hasAlpha(asset.id, mIdx) && mc.hasDiskFrame?.(asset, mIdx)) {
+                  kickDiskPrefetch(mc, asset, mIdx, sec);
+                }
+              }
               const hasFc = h.frameCache.has(asset.id, idx);
-              const failKey = `${asset.id}|${idx}`;
+              const failKey = `${asset.id}|${mIdx}`;
               const cutBackedOff = needsCut && (failedCutoutUntil.get(failKey) || 0) > nowMs;
-              const hasMc = !needsCut || cutBackedOff || Boolean(mc?.hasAlpha(asset.id, idx));
-              if (!hasFc || (needsCut && !hasMc)) {
-                picked = { layer: item, asset, assetId: asset.id, idx, sec, tk, needsCut: needsCut && !cutBackedOff, hasFc };
-                break;
+              const onDisk = needsCut && Boolean(mc?.hasDiskFrame?.(asset, mIdx));
+              const hasMc = !needsCut || cutBackedOff || Boolean(mc?.hasAlpha(asset.id, mIdx));
+              if (!picked && (!hasFc || (needsCut && !hasMc && !onDisk))) {
+                picked = {
+                  layer: item,
+                  asset,
+                  assetId: asset.id,
+                  idx,
+                  mIdx,
+                  sec,
+                  tk,
+                  needsCut: needsCut && !cutBackedOff && !onDisk,
+                  hasFc,
+                };
               }
             }
-            if (picked) break;
+            if (!isAlive()) break;
             if (tk === end - 1 && !shouldLoop) break;
           }
 
           if (!isAlive()) break;
 
           if (!picked) {
-            if (h.state === 'buffering') h._enterPlaying(epoch);
+            if (h.state === 'buffering') {
+              const leadReady = this.allVideoFramesReady(h.store.time, BUFFER_LEAD_FRAMES);
+              const bufferTimedOut = bufferingStartedAt > 0 && (Date.now() - bufferingStartedAt) >= MAX_BUFFERING_WAIT_MS;
+              if (leadReady || segmenterState() === 'failed' || bufferTimedOut) {
+                h._enterPlaying(epoch);
+              }
+            }
             await this._waitProducer(6);
             continue;
           }
@@ -508,40 +668,43 @@ export class PlaybackScheduler {
             progressed = true;
           }
 
-          // If playback has already moved far ahead (> 0.35s) while decoding, skip slow cutout inference on the stale frame
-          // so the producer catches up cleanly to current baseT instead of stalling or thrashing (loop-wrap safe).
+          // Throttled live preview for unbaked frames: single in-flight, skip stale frames cleanly (> 0.25s).
           const advanceSec = h.state === 'buffering' ? 0 : (Math.max(h.store.time, h.time) - baseT) / US;
-          if (picked.needsCut && fcEntry?.canvas && advanceSec <= 0.35) {
+          if (picked.needsCut && fcEntry?.canvas && advanceSec <= LIVE_STALE_ADVANCE_SEC) {
             const activeMc = mc || this._matteCache(true);
             if (activeMc) {
-              if (segmenterState() !== 'ready' && segmenterState() !== 'failed') {
-                await segmenterReady();
-                if (!isAlive()) break;
-                fcEntry = h.frameCache.getExact(picked.assetId, picked.idx);
-              }
-              if (this.urgentInFlight < 2 && fcEntry?.canvas && !activeMc.hasAlpha(picked.assetId, picked.idx)) {
-                this.urgentInFlight++;
-                let pkt = null;
-                try {
-                  pkt = await activeMc.inferFromCanvas(picked.layer, {
-                    assetId: picked.assetId,
-                    sourceCanvas: fcEntry.canvas,
-                    ownsSourceCanvas: false,
-                    sec: picked.sec,
-                    frameIdx: picked.idx,
-                    width: picked.asset.width || fcEntry.canvas.width,
-                    height: picked.asset.height || fcEntry.canvas.height,
-                    priority: 'urgent',
-                    seq: ++this.urgentSeq,
-                  });
-                } finally {
-                  this.urgentInFlight = Math.max(0, this.urgentInFlight - 1);
+              if (!activeMc.hasAlpha(picked.assetId, picked.mIdx) && activeMc.hasDiskFrame?.(picked.asset, picked.mIdx)) {
+                kickDiskPrefetch(activeMc, picked.asset, picked.mIdx, picked.sec);
+              } else {
+                if (segmenterState() !== 'ready' && segmenterState() !== 'failed') {
+                  await segmenterReady();
+                  if (!isAlive()) break;
+                  fcEntry = h.frameCache.getExact(picked.assetId, picked.idx);
                 }
-                if (pkt) {
-                  failedCutoutUntil.delete(`${picked.assetId}|${picked.idx}`);
-                  progressed = true;
-                } else {
-                  failedCutoutUntil.set(`${picked.assetId}|${picked.idx}`, Date.now() + CUTOUT_RETRY_MS);
+                if (this.urgentInFlight < 1 && fcEntry?.canvas && !activeMc.hasAlpha(picked.assetId, picked.mIdx) && !activeMc.hasDiskFrame?.(picked.asset, picked.mIdx)) {
+                  this.urgentInFlight++;
+                  let pkt = null;
+                  try {
+                    pkt = await activeMc.inferFromCanvas(picked.layer, {
+                      assetId: picked.assetId,
+                      sourceCanvas: fcEntry.canvas,
+                      ownsSourceCanvas: false,
+                      sec: picked.sec,
+                      frameIdx: picked.mIdx,
+                      width: picked.asset.width || fcEntry.canvas.width,
+                      height: picked.asset.height || fcEntry.canvas.height,
+                      priority: 'urgent',
+                      seq: ++this.urgentSeq,
+                    });
+                  } finally {
+                    this.urgentInFlight = Math.max(0, this.urgentInFlight - 1);
+                  }
+                  if (pkt) {
+                    failedCutoutUntil.delete(`${picked.assetId}|${picked.mIdx}`);
+                    progressed = true;
+                  } else {
+                    failedCutoutUntil.set(`${picked.assetId}|${picked.mIdx}`, Date.now() + CUTOUT_RETRY_MS);
+                  }
                 }
               }
             }
@@ -572,10 +735,10 @@ export class PlaybackScheduler {
   }
 
   /**
-   * Schedule cooperative bidirectional expanding-wave lookahead around the playhead
-   * when idle/paused so scrubbing hits warm FrameCache / MatteCache entries instantly.
+   * Schedule cooperative idle lookahead + full-clip Cutout disk baking once paused.
+   * Resumes automatically after a short debounce so live playback/scrub never lose GPU time.
    */
-  scheduleBgPreanalyze(delayMs = 120) {
+  scheduleBgPreanalyze(delayMs = BG_RESUME_DEBOUNCE_MS) {
     const h = this.host;
     if (h.disposed || h.playing || h.state === 'scrubbing' || !h.compositor) return;
     this.cancelBackground();
@@ -593,12 +756,12 @@ export class PlaybackScheduler {
     if (!h.compositor) return;
     const mc = hasCutout ? this._matteCache(true) : null;
     const dur = h.store.duration;
-    if (dur <= 0) return;
+    if (dur <= 0 && !hasCutout) return;
     const fps = Math.max(1, h.store.fps || 30);
     const stepUs = Math.round(US / fps);
-    const anchorT = Math.max(0, Math.min(dur - 1, frameStartAt(h.store.time, fps)));
-    const totalFrames = Math.max(1, Math.ceil(dur / stepUs));
-    const maxWaveRadius = Math.min(totalFrames, 120);
+    const anchorT = dur > 0 ? Math.max(0, Math.min(dur - 1, frameStartAt(h.store.time, fps))) : 0;
+    const totalTimelineFrames = dur > 0 ? Math.max(1, Math.ceil(dur / stepUs)) : 0;
+    const maxFcWaveRadius = Math.min(totalTimelineFrames, 120);
     const pool = createStreamPool(h.frames);
 
     const shouldStop = () => (
@@ -610,90 +773,205 @@ export class PlaybackScheduler {
       || this.urgentVideoInFlight > 0
     );
 
-    const processRange = async (fromT, toT) => {
+    // Phase 1: compact expanding-wave FrameCache warmup near the playhead (strictly RAM-bounded).
+    const warmFrameRange = async (fromT, toT) => {
       for (let tk = fromT; tk < toT; tk += stepUs) {
         if (shouldStop()) return false;
-        const fcFull = h.frameCache.frameBytes >= h.frameCache.maxBytes * 0.72;
-        const mcFull = !mc || mc.alphaBytes >= mc.maxAlphaBytes * 0.85;
-        if (fcFull && mcFull) return false;
-
+        if (h.frameCache.frameBytes >= h.frameCache.maxBytes * 0.72) return false;
         const items = collectVideoLayers(evaluate(h.store.project, tk));
         for (const item of items) {
           if (shouldStop()) return false;
+          if (h.frameCache.frameBytes >= h.frameCache.maxBytes * 0.72) return false;
           const asset = h.previewAsset(item.asset);
           if (h.frames.isFailed(asset)) continue;
           const sec = (item.sourceTime || 0) / US;
           const idx = sourceFrameIdx(asset, sec, fps);
-          const needsCut = hasCutout && clipNeedsPersonMatte(item.clip) && !mc.hasAlpha(asset.id, idx) && !mcFull;
-          const needsFc = !h.frameCache.has(asset.id, idx) && !fcFull;
-          if (!needsFc && !needsCut) continue;
-
-          let snap = null;
-          let ownedSnap = true;
-          if (!needsFc && needsCut) {
-            const fcHit = h.frameCache.getExact(asset.id, idx);
-            if (fcHit?.canvas) {
-              snap = { canvas: fcHit.canvas, ts: fcHit.ts };
-              ownedSnap = false;
-            }
-          }
-          if (!snap) {
-            snap = await pool.acquire(
-              asset,
-              sec,
-              () => !shouldStop(),
-              { canStream: !item.held && !item.clip.freeze },
-            );
-            if (shouldStop()) {
-              releaseCanvas(snap?.canvas);
-              return false;
-            }
-            if (!snap?.canvas) continue;
-            if (needsFc) {
-              h.frameCache.set(asset.id, idx, { canvas: snap.canvas, sec, ts: snap.ts });
-              ownedSnap = false;
-              if (!needsCut) snap = null;
-            }
-          }
-
-          if (needsCut && snap?.canvas && mc) {
-            await mc.inferFromCanvas(item, {
-              assetId: asset.id,
-              sourceCanvas: snap.canvas,
-              ownsSourceCanvas: ownedSnap,
-              sec,
-              frameIdx: idx,
-              width: asset.width || snap.canvas.width,
-              height: asset.height || snap.canvas.height,
-              priority: 'background',
-            });
-          } else if (ownedSnap) {
+          if (h.frameCache.has(asset.id, idx)) continue;
+          const snap = await pool.acquire(
+            asset,
+            sec,
+            () => !shouldStop(),
+            { canStream: !item.held && !item.clip.freeze },
+          );
+          if (shouldStop()) {
             releaseCanvas(snap?.canvas);
+            return false;
           }
-          await new Promise((r) => setTimeout(r, 2));
+          if (!snap?.canvas) continue;
+          h.frameCache.set(asset.id, idx, { canvas: snap.canvas, sec, ts: snap.ts });
+          await new Promise((r) => setTimeout(r, 1));
         }
       }
       return true;
     };
 
-    try {
-      const bands = [15, 45, maxWaveRadius];
-      let prevR = 0;
-      for (const band of bands) {
-        const r = Math.min(band, maxWaveRadius);
-        if (r <= prevR) continue;
-        const fwdStart = Math.min(dur, anchorT + prevR * stepUs);
-        const fwdEnd = Math.min(dur, anchorT + r * stepUs);
-        if (fwdEnd > fwdStart && !(await processRange(fwdStart, fwdEnd))) break;
+    // Phase 2: full-clip canonical matteFps Cutout bake directly to disk.
+    // No 120-frame cap and no 85% RAM stop: MatteCache evicts old frames from RAM automatically
+    // while every finished frame flushes to disk with queue backpressure.
+    const bakeCutoutClips = async () => {
+      if (!hasCutout || !mc) return;
+      const assets = h.store.project?.assets || {};
+      const clips = allClipsDeep({ tracks: h.store.project?.tracks || [] }, { includeDisabled: false })
+        .filter((c) => c.type === 'video' && clipNeedsPersonMatte(c) && c.assetId && assets[c.assetId]);
+      if (!clips.length) return;
 
-        if (anchorT > prevR * stepUs) {
-          const bwdEnd = Math.max(0, anchorT - prevR * stepUs);
-          const bwdStart = Math.max(0, anchorT - r * stepUs);
-          if (bwdEnd > bwdStart && !(await processRange(bwdStart, bwdEnd))) break;
+      // Sync existing disk frames for every unique cutout asset before baking so already-baked
+      // frames are skipped with 0 decode and 0 ONNX calls.
+      const syncedKeys = new Set();
+      for (const clip of clips) {
+        if (shouldStop()) return;
+        const asset = h.previewAsset(assets[clip.assetId]);
+        if (h.frames.isFailed(asset)) continue;
+        const mFps = matteFpsFor(asset, fps);
+        const diskKey = matteCacheKeyForAsset(asset);
+        if (!syncedKeys.has(diskKey)) {
+          syncedKeys.add(diskKey);
+          const totalMatte = asset?.duration ? matteFrameCount(asset, asset.duration, mFps) : 0;
+          await mc.syncDiskFrames?.(asset, totalMatte, mFps);
         }
-        prevR = r;
+      }
+      if (shouldStop()) return;
+
+      // Order clips so the one under the playhead bakes first (playhead forward -> wrap around).
+      const atPlayhead = [];
+      const rest = [];
+      for (const clip of clips) {
+        const end = clip.start + clip.duration;
+        if (anchorT >= clip.start && anchorT < end) atPlayhead.push(clip);
+        else rest.push(clip);
+      }
+      const ordered = [...atPlayhead, ...rest];
+
+      const bakeSpan = async (clip, asset, layer, mFps, diskKey, fromIdx, toIdx) => {
+        for (let mIdx = fromIdx; mIdx <= toIdx; mIdx++) {
+          if (shouldStop()) {
+            if (!this.isBakeCanceled(asset)) setCutoutProgress(diskKey, { bakeState: 'paused', fps: mFps });
+            return false;
+          }
+          if (this.isBakeCanceled(asset)) {
+            setCutoutProgress(diskKey, { bakeState: 'canceled', fps: mFps });
+            return true;
+          }
+          if (mc.isFrameCached ? mc.isFrameCached(asset, mIdx) : mc.hasAlpha(asset.id, mIdx)) continue;
+
+          this._activeBakeKey = diskKey;
+          setCutoutProgress(diskKey, { bakeState: 'baking', fps: mFps });
+          await mc.waitForDiskQueue?.(32);
+          if (shouldStop()) {
+            if (!this.isBakeCanceled(asset)) setCutoutProgress(diskKey, { bakeState: 'paused', fps: mFps });
+            return false;
+          }
+          if (this.isBakeCanceled(asset)) {
+            setCutoutProgress(diskKey, { bakeState: 'canceled', fps: mFps });
+            return true;
+          }
+
+          const sec = mIdx / mFps;
+          const vIdx = sourceFrameIdx(asset, sec, fps);
+          let snap = null;
+          let ownedSnap = true;
+          const fcHit = h.frameCache.getExact(asset.id, vIdx);
+          if (fcHit?.canvas) {
+            snap = { canvas: fcHit.canvas, ts: fcHit.ts };
+            ownedSnap = false;
+          } else {
+            snap = await pool.acquire(
+              asset,
+              sec,
+              () => !shouldStop() && !this.isBakeCanceled(asset),
+              { canStream: !clip.freeze },
+            );
+            if (shouldStop()) {
+              releaseCanvas(snap?.canvas);
+              if (!this.isBakeCanceled(asset)) setCutoutProgress(diskKey, { bakeState: 'paused', fps: mFps });
+              return false;
+            }
+            if (this.isBakeCanceled(asset)) {
+              releaseCanvas(snap?.canvas);
+              setCutoutProgress(diskKey, { bakeState: 'canceled', fps: mFps });
+              return true;
+            }
+            if (!snap?.canvas) continue;
+          }
+
+          await mc.inferFromCanvas(layer, {
+            assetId: asset.id,
+            sourceCanvas: snap.canvas,
+            ownsSourceCanvas: ownedSnap,
+            sec,
+            frameIdx: mIdx,
+            width: asset.width || snap.canvas.width,
+            height: asset.height || snap.canvas.height,
+            priority: 'background',
+          });
+          await new Promise((r) => setTimeout(r, 1));
+        }
+        return true;
+      };
+
+      for (const clip of ordered) {
+        if (shouldStop()) return;
+        const rawAsset = assets[clip.assetId];
+        if (!rawAsset) continue;
+        const asset = h.previewAsset(rawAsset);
+        if (h.frames.isFailed(asset)) continue;
+        const diskKey = matteCacheKeyForAsset(asset);
+        if (this.isBakeCanceled(asset)) {
+          setCutoutProgress(diskKey, { bakeState: 'canceled' });
+          continue;
+        }
+        const range = clipMatteFrameRange(clip, asset, fps);
+        if (!range || range.total <= 0) continue;
+        const mFps = range.fps;
+        const layer = { kind: 'media', clip, asset, cutout: clip.cutout };
+        const isPlayheadClip = anchorT >= clip.start && anchorT < clip.start + clip.duration;
+        const splitIdx = isPlayheadClip
+          ? Math.max(range.startIdx, Math.min(range.endIdx, matteFrameIdx(asset, sourceTimeAt(clip, anchorT) / US, fps)))
+          : range.startIdx;
+
+        // 1) Playhead forward to clip end.
+        if (!(await bakeSpan(clip, asset, layer, mFps, diskKey, splitIdx, range.endIdx))) return;
+        // 2) Wrap around from clip start to playhead - 1.
+        if (splitIdx > range.startIdx) {
+          if (!(await bakeSpan(clip, asset, layer, mFps, diskKey, range.startIdx, splitIdx - 1))) return;
+        }
+        this._activeBakeKey = null;
+        if (!this.isBakeCanceled(asset)) {
+          const totalAssetMatte = asset?.duration ? matteFrameCount(asset, asset.duration, mFps) : range.total;
+          const cachedSet = mc.getCachedFrameSet?.(asset);
+          if (cachedSet && cachedSet.size >= totalAssetMatte) {
+            setCutoutProgress(diskKey, { done: cachedSet.size, total: totalAssetMatte, status: 'ready', bakeState: 'ready', fps: mFps, cachedFrames: cachedSet });
+          } else {
+            setCutoutProgress(diskKey, { bakeState: 'idle', fps: mFps });
+          }
+        }
+      }
+    };
+
+    try {
+      if (maxFcWaveRadius > 0 && h.frameCache.frameBytes < h.frameCache.maxBytes * 0.72) {
+        const bands = [15, 45, maxFcWaveRadius];
+        let prevR = 0;
+        for (const band of bands) {
+          const r = Math.min(band, maxFcWaveRadius);
+          if (r <= prevR) continue;
+          const fwdStart = Math.min(dur, anchorT + prevR * stepUs);
+          const fwdEnd = Math.min(dur, anchorT + r * stepUs);
+          if (fwdEnd > fwdStart && !(await warmFrameRange(fwdStart, fwdEnd))) break;
+
+          if (anchorT > prevR * stepUs) {
+            const bwdEnd = Math.max(0, anchorT - prevR * stepUs);
+            const bwdStart = Math.max(0, anchorT - r * stepUs);
+            if (bwdEnd > bwdStart && !(await warmFrameRange(bwdStart, bwdEnd))) break;
+          }
+          prevR = r;
+        }
+      }
+      if (!shouldStop() && hasCutout) {
+        await bakeCutoutClips();
       }
     } finally {
+      this._activeBakeKey = null;
       await pool.closeAll();
     }
   }
@@ -703,6 +981,8 @@ export class PlaybackScheduler {
     const pool = this._activePool;
     this._activePool = null;
     if (pool) void pool.closeAll();
+    this.canceledBakeAssets.clear();
+    this._activeBakeKey = null;
     this.cancelBackground();
     this.wakeProducer();
   }

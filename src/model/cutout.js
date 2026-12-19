@@ -11,7 +11,56 @@
  *    brush diameter as a fraction of the frame height. Keep strokes add to
  *    the person, the others remove; later strokes win where they overlap.
  */
+import { US, FRAME_SLACK } from '../lib/time.js';
+import { sourceOffset } from './speed-curve.js';
+
 export const CUTOUT_DEFAULT = Object.freeze({ feather: 12, shrink: 0, smooth: 30 });
+
+/** Maximum frame rate at which neural cutout mattes are indexed and baked to disk. */
+export const MATTE_MAX_FPS = 30;
+
+/** Effective cutout matte sampling rate for an asset (capped at MATTE_MAX_FPS). */
+export function matteFpsFor(asset, fallbackFps = 30) {
+  const fps = Math.max(1, Number(asset?.fps) || Number(fallbackFps) || 30);
+  return Math.min(MATTE_MAX_FPS, fps);
+}
+
+/**
+ * Canonical source-media frame index for neural cutout mattes.
+ * Always capped at MATTE_MAX_FPS (30 fps) so 60 fps clips infer/bake/store 2x fewer frames,
+ * while 24/25/30 fps clips stay 1:1 exact.
+ */
+export function matteFrameIdx(asset, sec, fallbackFps = 30) {
+  const fps = matteFpsFor(asset, fallbackFps);
+  return Math.max(0, Math.floor((Math.max(0, Number(sec) || 0) + FRAME_SLACK) * fps));
+}
+
+/** Total canonical matte frames covering a source duration (microseconds). */
+export function matteFrameCount(asset, durationUs, fallbackFps = 30) {
+  const durUs = Math.max(0, Number(durationUs) || 0);
+  if (durUs <= 0) return 0;
+  const fps = matteFpsFor(asset, fallbackFps);
+  return Math.max(1, Math.ceil((durUs / US - FRAME_SLACK) * fps));
+}
+
+/** Inclusive [startIdx, endIdx] canonical matte frame range for a clip's visible source span. */
+export function clipMatteFrameRange(clip, asset, fallbackFps = 30) {
+  if (!clip) return null;
+  const fps = matteFpsFor(asset, fallbackFps);
+  const inUs = Math.max(0, Number(clip.in) || 0);
+  const startIdx = matteFrameIdx(asset, inUs / US, fallbackFps);
+  if (clip.freeze) {
+    return { startIdx, endIdx: startIdx, total: 1, fps };
+  }
+  const durUs = Math.max(0, Number(clip.duration) || 0);
+  const srcSpanUs = durUs > 0 ? Math.max(0, sourceOffset(clip, durUs)) : 0;
+  const rawOutUs = inUs + srcSpanUs;
+  const outUs = asset?.duration > 0 ? Math.min(asset.duration, rawOutUs) : rawOutUs;
+  const endIdx = outUs > inUs
+    ? Math.max(startIdx, Math.ceil((outUs / US - FRAME_SLACK) * fps) - 1)
+    : startIdx;
+  return { startIdx, endIdx, total: endIdx - startIdx + 1, fps };
+}
 
 const num = (v, lo, hi, d) => (Number.isFinite(+v) ? Math.min(hi, Math.max(lo, +v)) : d);
 

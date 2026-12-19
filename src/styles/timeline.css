@@ -379,7 +379,11 @@
 
 .clip-cutout-bar[data-state='pending'] .clip-cutout-fill {
   width: 100%;
-  background: rgba(148, 163, 184, 0.45);
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(148, 163, 184, 0.5) 0 6px,
+    rgba(148, 163, 184, 0.18) 6px 12px
+  );
 }
 
 .clip-cutout-bar[data-state='analyzing'] {

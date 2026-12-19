@@ -617,6 +617,7 @@ describe('cutout clip status bar', () => {
     expect(bar().dataset.state).toBe('analyzing');
     expect(bar().querySelector('.clip-cutout-fill').style.width).toBe('42%');
     expect(bar().title).toContain('42%');
+    expect(bar().title).toContain('(25/60)');
 
     // Ready -> solid green bar updated in place.
     setCutoutProgress(p.assets['asset-cut'], { done: 60, total: 60 });
@@ -625,6 +626,22 @@ describe('cutout clip status bar', () => {
     expect(bar().dataset.state).toBe('ready');
     expect(bar().querySelector('.clip-cutout-fill').style.width).toBe('100%');
     expect(bar().title).toMatch(/ready/i);
+    expect(bar().title).toContain('30 fps');
+
+    // Trimmed clip range uses exact canonical matte frames inside [in..out].
+    store.update('Trim cutout clip', (proj) => {
+      const c = T.findClip(proj, a.id).clip;
+      c.in = s(1);
+      c.duration = s(1);
+    });
+    const partialFrames = new Set([30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44]); // 15/30 = 50%
+    setCutoutProgress(p.assets['asset-cut'], { done: partialFrames.size, total: 60, cachedFrames: partialFrames });
+    tl.render();
+    await Promise.resolve();
+    expect(bar().dataset.state).toBe('analyzing');
+    expect(bar().querySelector('.clip-cutout-fill').style.width).toBe('50%');
+    expect(bar().title).toContain('50%');
+    expect(bar().title).toContain('(15/30)');
 
     clearCutoutProgress();
     tl.dispose();

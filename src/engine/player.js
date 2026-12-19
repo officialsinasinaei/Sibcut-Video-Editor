@@ -19,7 +19,7 @@ import { mediaSourceFor } from '../storage/library.js';
 import { evaluate } from './scene.js';
 import { framePosition, needsBetween, FRAME_SNAP } from '../model/slow-motion.js';
 import { ensureLuts, onLutLoaded } from './luts.js';
-import { onCutoutReady, MatteCache, clipNeedsPersonMatte, usesPersonMatte } from './cutout.js';
+import { onCutoutReady, MatteCache, clipNeedsPersonMatte, usesPersonMatte, matteFpsFor, matteFrameIdx } from './cutout.js';
 import { warmSegmenter } from '../media/segmenter.js';
 import { proxyMode, previewSource } from '../model/proxy.js';
 
@@ -185,6 +185,7 @@ export class Player extends Emitter {
           this._lastStructSig = sig;
           this._hasCutout = usesPersonMatte(this.store.project);
           this.scheduler.cancelBackground();
+          this.scheduler.pruneCanceledBakes?.(this.store.project);
           this._syncDynamicBudget();
           this.frameCache.reconcile(this.store.project, { proxySuffix: PROXY_ID });
           this.compositor?.caches?.peek('matte')?.reconcile?.(this.store.project, { proxySuffix: PROXY_ID });
@@ -593,14 +594,16 @@ export class Player extends Emitter {
     const idx = sourceFrameIdx(asset, sec, fps);
     this.frameCache.setPlayhead(asset.id, idx);
 
-    // Locked cutout / person-matte pipeline: video & alpha ALWAYS come from the same (assetId, frameIdx).
+    // Locked cutout / person-matte pipeline: video stays at full asset FPS while matte uses canonical <= 30fps index.
     if (clipNeedsPersonMatte(layer.clip)) {
       const mc = this.compositor?.caches?.get('matte', () => new MatteCache()) || null;
-      mc?.setPlayhead?.(asset.id, idx);
+      const mFps = matteFpsFor(asset, fps);
+      const mIdx = matteFrameIdx(asset, sec, fps);
+      mc?.setPlayhead?.(asset.id, mIdx);
       const pktOpts = { width: asset.width, height: asset.height, scrubPreview: this.state === 'scrubbing' };
       const fcExact = this.frameCache.getExact(asset.id, idx);
       const exact = fcExact?.canvas
-        ? mc?.getAlphaPacket(layer.clip.id, asset.id, idx, layer, { ...pktOpts, sourceCanvas: fcExact.canvas, sec: fcExact.sec })
+        ? mc?.getAlphaPacket(layer.clip.id, asset.id, mIdx, layer, { ...pktOpts, sourceCanvas: fcExact.canvas, sec: fcExact.sec })
         : null;
       if (exact?.sourceCanvas) {
         return {
@@ -614,11 +617,19 @@ export class Player extends Emitter {
           _cutoutPacket: exact,
         };
       }
-      if (!this.playing) this.scheduler.requestCutoutFrame(layer, asset, idx, sec);
+      if (!this.playing) this.scheduler.requestCutoutFrame(layer, asset, idx, sec, mIdx);
       const coherent = mc?.getCoherentAlphaPacket(
         layer.clip.id,
         asset.id,
-        (aid, fidx) => this.frameCache.getExact(aid, fidx),
+        (aid, mFidx, alSec) => {
+          const vSec = typeof alSec === 'number' && Number.isFinite(alSec) ? alSec : (mFidx / mFps);
+          const vIdx = sourceFrameIdx(asset, vSec, fps);
+          const hit = this.frameCache.getExact(aid, vIdx);
+          if (hit) return hit;
+          const exactSame = this.frameCache.getExact(aid, mFidx);
+          if (exactSame && matteFrameIdx(asset, exactSame.sec, fps) === mFidx) return exactSame;
+          return null;
+        },
         layer,
         pktOpts,
       );

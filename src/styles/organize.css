@@ -1373,6 +1373,26 @@
   margin-left: auto;
 }
 
+.cutout-bake-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 8px;
+}
+
+.cutout-bake-row[hidden] {
+  display: none;
+}
+
+.cutout-bake-label {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.cutout-bake-row .ghost {
+  margin-left: auto;
+}
+
 /* A people model's status, with Try again after a failed load */
 .model-status {
   margin: 2px 0 10px;
