@@ -21,7 +21,6 @@ import { createMediaActions, importErrorText } from './media-actions.js';
 import { allClipsDeep, removeAssetClips } from '../model/compound.js';
 import { defaultLength } from './preferences-dialog.js';
 import { createClipEffectActions } from './clip-effects-actions.js';
-import { openRenderInPlaceDialog } from './render-in-place-dialog.js';
 
 
 /** Copies of clips for the clipboard, marked with whether they were on the base track. */
@@ -509,12 +508,17 @@ export function createActions(ctx) {
 
     deleteLeft() {
       const t = at();
-      // The trimmed clip: the selected one, or the base clip under the playhead.
-      const target = sel().length ? sel() : [T.mainTrack(store.project)?.clips.find((c) => c.start < t && T.clipEnd(c) > t)?.id];
-      const ok = store.update('Delete left', (p) => T.trimToPlayhead(p, t, 'left', sel(), store.opts) > 0);
-      if (ok && store.toggles.ripple && target.length === 1) {
+      const ids = sel();
+      // Only clips that cross the playhead are trimmed (prefer the base-track clip when seeking).
+      const candidates = ids.length ? ids : [T.mainTrack(store.project)?.clips.find((c) => c.start < t && T.clipEnd(c) > t)?.id].filter(Boolean);
+      const spanning = candidates
+        .map((id) => T.findClip(store.project, id))
+        .filter((f) => f && !f.track.locked && f.clip.start < t && T.clipEnd(f.clip) > t && f.clip.duration - Math.round(t - f.clip.start) >= T.MIN_CLIP);
+      const anchor = (spanning.find((f) => f.track.main) || spanning[0])?.clip.id;
+      const ok = store.update('Delete left', (p) => T.trimToPlayhead(p, t, 'left', ids, store.opts) > 0);
+      if (ok && store.toggles.ripple && anchor) {
         // The kept part now starts where the deleted part began.
-        const kept = T.findClip(store.project, target[0]);
+        const kept = T.findClip(store.project, anchor);
         if (kept) store.seek(kept.clip.start);
       }
     },
@@ -664,11 +668,6 @@ export function createActions(ctx) {
       }));
       if (mark) store.endBatch(mark, 'Reverse');
       if (ok) announce('Clip reversed');
-    },
-
-    /** Render a single clip into the project cache and replace it in one undo step. */
-    renderInPlace(id = store.selected?.clip.id) {
-      return openRenderInPlaceDialog(ctx, id);
     },
 
     /** Swap the media of a clip, keeping its timing, effects and keyframes. */

@@ -429,3 +429,100 @@
 .timeline-form .dialog-text {
   margin-bottom: 12px;
 }
+
+/* Cutout baking / waiting overlay pill on the player stage. */
+.player-cutout-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 220px;
+  max-width: min(360px, calc(100% - 24px));
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(18, 18, 22, 0.8);
+  color: var(--text-on-media);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(8px);
+  font-size: 12px;
+  line-height: 1.25;
+  pointer-events: none;
+}
+
+.player-cutout-pill[hidden] {
+  display: none;
+}
+
+.player-cutout-pill[data-mode='waiting'] {
+  min-width: 280px;
+  padding: 10px 14px;
+  border-color: var(--accent);
+  background: rgba(20, 22, 28, 0.92);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(79, 143, 247, 0.25);
+  pointer-events: auto;
+}
+
+.cutout-pill-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cutout-pill-label {
+  font-weight: 600;
+  color: var(--text-on-media);
+  white-space: nowrap;
+}
+
+.cutout-pill-meta {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.78);
+  white-space: nowrap;
+}
+
+.cutout-pill-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.cutout-pill-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width var(--t) var(--ease);
+}
+
+.cutout-pill-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.cutout-pill-actions[hidden] {
+  display: none;
+}
+
+.cutout-pill-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cutout-pill-fill {
+    transition: none;
+  }
+}

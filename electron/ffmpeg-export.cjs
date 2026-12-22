@@ -33,19 +33,6 @@ const CODEC_PREFERENCES = {
   prores_hq: ['prores_ks'],
 };
 
-// Alpha-only codecs, kept out of CODEC_PREFERENCES so capability probing (and
-// the Export dialog codec list) is unchanged. Used by Render in place.
-const ALPHA_CODEC_PREFERENCES = {
-  prores_4444: ['prores_ks'],
-};
-
-// VP9 alpha (yuva420p) is only produced by software libvpx; vp9_qsv drops alpha.
-const VP9_ALPHA_ENCODER = 'libvpx-vp9';
-
-function isProresCodec(codec) {
-  return codec === 'prores' || codec === 'prores_hq' || codec === 'prores_4444';
-}
-
 const AUDIO_FORMAT_FILTERS = {
   wav: { name: 'WAV Audio', extensions: ['wav'] },
   m4a: { name: 'M4A Audio', extensions: ['m4a'] },
@@ -78,15 +65,9 @@ function resolveFfmpegPath({ isPackaged = false, resourcesPath = process.resourc
   return 'ffmpeg';
 }
 
-function selectVideoEncoder(codec, availableEncoders, { bitDepth = 8, tenBitEncoders = null, encoderBackend = 'auto', alpha = false } = {}) {
+function selectVideoEncoder(codec, availableEncoders, { bitDepth = 8, tenBitEncoders = null, encoderBackend = 'auto' } = {}) {
+  const prefs = CODEC_PREFERENCES[codec] || CODEC_PREFERENCES.avc;
   const set = availableEncoders ? new Set(availableEncoders) : null;
-  if (alpha && codec === 'vp9') {
-    if (set && !set.has(VP9_ALPHA_ENCODER)) {
-      throw new Error('VP9 with alpha needs the libvpx-vp9 software encoder, which this FFmpeg build lacks');
-    }
-    return { encoder: VP9_ALPHA_ENCODER, hardware: false };
-  }
-  const prefs = CODEC_PREFERENCES[codec] || ALPHA_CODEC_PREFERENCES[codec] || CODEC_PREFERENCES.avc;
   let candidates = set ? prefs.filter((enc) => set.has(enc)) : [...prefs];
   if (encoderBackend === 'ffmpeg_hw') {
     candidates = candidates.filter(isHardwareEncoder);
@@ -146,8 +127,8 @@ const ENCODER_FAMILY_ARGS = {
     crf: (q) => ['-crf', String(q), '-b:v', '0'],
     bitrate: (b) => ['-b:v', String(Math.round(b))],
     preset: {
-      fastest: ['-deadline', 'realtime', '-cpu-used', '4', '-row-mt', '1'],
-      balanced: ['-deadline', 'good', '-cpu-used', '2', '-row-mt', '1'],
+      fastest: ['-deadline', 'realtime', '-cpu-used', '6', '-row-mt', '1', '-threads', '0'],
+      balanced: ['-deadline', 'realtime', '-cpu-used', '5', '-row-mt', '1', '-threads', '0'],
       max: ['-deadline', 'good', '-cpu-used', '0', '-row-mt', '1'],
     },
   },
@@ -200,9 +181,7 @@ function resolveEncoderFamily(encoder) {
   return 'default';
 }
 
-function resolveOutputPixelFormat(codec, encoder, bitDepth, alpha = false) {
-  if (codec === 'prores_4444') return 'yuva444p10le';
-  if (alpha && encoder === VP9_ALPHA_ENCODER) return 'yuva420p';
+function resolveOutputPixelFormat(codec, encoder, bitDepth) {
   if (codec === 'prores' || codec === 'prores_hq' || encoder === 'prores_ks') {
     return 'yuv422p10le';
   }
@@ -212,11 +191,7 @@ function resolveOutputPixelFormat(codec, encoder, bitDepth, alpha = false) {
   return 'yuv420p';
 }
 
-function appendEncoderRateAndPresetArgs(args, { encoder, codec, bitrate, qualityMode, crf, speedPreset, alpha = false }) {
-  if (codec === 'prores_4444') {
-    args.push('-profile:v', '4444', '-alpha_bits', '16');
-    return;
-  }
+function appendEncoderRateAndPresetArgs(args, { encoder, codec, bitrate, qualityMode, crf, speedPreset }) {
   if (codec === 'prores' || codec === 'prores_hq' || encoder === 'prores_ks') {
     args.push('-profile:v', codec === 'prores_hq' ? '3' : '2');
     return;
@@ -236,8 +211,6 @@ function appendEncoderRateAndPresetArgs(args, { encoder, codec, bitrate, quality
 
   const presetArgs = family.preset?.[presetKey];
   if (presetArgs) args.push(...presetArgs);
-  // libvpx alt-ref frames break the alpha plane; disable them for alpha output.
-  if (alpha && encoder === VP9_ALPHA_ENCODER) args.push('-auto-alt-ref', '0');
 }
 
 function buildFfmpegArgs(options) {
@@ -271,9 +244,7 @@ function buildFfmpegArgs(options) {
     encoder: forcedEncoder = null,
     loop = 0,
     title = '',
-    alpha: alphaRequested = false,
   } = options || {};
-  const alpha = Boolean(alphaRequested) && (codec === 'vp9' || codec === 'prores_4444');
 
   if (!outputPath) throw new Error('outputPath is required');
 
@@ -327,7 +298,7 @@ function buildFfmpegArgs(options) {
 
   const selected = forcedEncoder
     ? { encoder: forcedEncoder, hardware: isHardwareEncoder(forcedEncoder) }
-    : selectVideoEncoder(codec, availableEncoders, { bitDepth, tenBitEncoders, encoderBackend, alpha });
+    : selectVideoEncoder(codec, availableEncoders, { bitDepth, tenBitEncoders, encoderBackend });
 
   const args = [
     '-y',
@@ -350,12 +321,9 @@ function buildFfmpegArgs(options) {
     !tenBitEncoders.includes(selected.encoder)
   ) ? 8 : bitDepth;
 
-  const outPixFmt = resolveOutputPixelFormat(codec, selected.encoder, effectiveBitDepth, alpha);
-  const alphaOut = /^yuva/.test(outPixFmt);
+  const outPixFmt = resolveOutputPixelFormat(codec, selected.encoder, effectiveBitDepth);
   if (flipY) {
     args.push('-vf', `vflip,format=${outPixFmt}`);
-    // Pin the encoder's pixel format so the alpha plane is never negotiated away.
-    if (alphaOut) args.push('-pix_fmt', outPixFmt);
   } else {
     args.push('-pix_fmt', outPixFmt);
   }
@@ -368,10 +336,9 @@ function buildFfmpegArgs(options) {
     qualityMode,
     crf,
     speedPreset,
-    alpha: alphaOut,
   });
 
-  if (!isProresCodec(codec)) {
+  if (codec !== 'prores' && codec !== 'prores_hq') {
     const gopSec = Number(gopSeconds) > 0 ? Number(gopSeconds) : 2;
     args.push('-g', String(Math.max(1, Math.round(fps * gopSec))));
   }
@@ -383,7 +350,7 @@ function buildFfmpegArgs(options) {
     if (audioSampleRate !== null && audioSampleRate !== undefined && Number(audioSampleRate) > 0) {
       args.push('-ar', String(Math.round(Number(audioSampleRate))));
     }
-    if (isProresCodec(codec)) {
+    if (codec === 'prores' || codec === 'prores_hq') {
       args.push('-c:a', 'pcm_s24le');
     } else if (format === 'webm') {
       args.push('-c:a', 'libopus', '-b:a', audioBitrate || '160k');
@@ -749,7 +716,6 @@ function createExportManager({
           bitDepth: options.bitDepth,
           tenBitEncoders: caps.tenBitEncoders,
           encoderBackend: options.encoderBackend,
-          alpha: Boolean(options.alpha),
         });
 
     let tempWavPath = null;
@@ -988,7 +954,6 @@ module.exports = {
   HARDWARE_PROBE_ORDER,
   SOFTWARE_VIDEO_ENCODERS,
   CODEC_PREFERENCES,
-  ALPHA_CODEC_PREFERENCES,
   VIDEO_FORMAT_FILTERS,
   isHardwareEncoder,
   resolveFfmpegPath,

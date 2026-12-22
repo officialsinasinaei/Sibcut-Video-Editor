@@ -52,7 +52,16 @@ export function createClipsRenderer(ctx, env) {
       const kf = h('div.clip-kf', { 'aria-hidden': 'true' });
       const cuts = h('div.clip-cuts', { 'aria-hidden': 'true' });
       const cutoutFill = h('div.clip-cutout-fill');
-      const cutoutBar = h('div.clip-cutout-bar', { hidden: true, 'data-state': 'pending' }, cutoutFill);
+      const cutoutBar = h('div.clip-cutout-bar', {
+        hidden: true,
+        'data-state': 'pending',
+        'data-bake-state': 'idle',
+        role: 'progressbar',
+        'aria-label': 'Cutout cache progress',
+        'aria-valuemin': '0',
+        'aria-valuemax': '100',
+        'aria-valuenow': '0',
+      }, cutoutFill);
       const node = h('div.tl-clip', { role: 'option', tabindex: '-1', 'data-id': clip.id },
         cv,
         cuts,
@@ -91,18 +100,23 @@ export function createClipsRenderer(ctx, env) {
     e.cutoutSig = sig;
     e.cutoutBar.hidden = false;
     e.cutoutBar.dataset.state = status;
+    e.cutoutBar.dataset.bakeState = bakeState;
     e.cutoutFill.style.width = `${status === 'pending' ? 100 : pct}%`;
+    e.cutoutBar.setAttribute('aria-valuenow', String(status === 'pending' ? 0 : pct));
     const fpsLabel = `${Number.isInteger(fps) ? fps : Number(fps.toFixed(2))} fps`;
     if (status === 'ready') {
       e.cutoutBar.title = `Cutout cached & ready (${fpsLabel})`;
+      e.cutoutBar.setAttribute('aria-valuetext', `Cached and ready (${fpsLabel})`);
     } else if (status === 'analyzing') {
       const count = total > 0 ? ` (${done}/${total})` : '';
       const prefix = bakeState === 'canceled' ? 'Cutout bake canceled' : bakeState === 'paused' ? 'Cutout bake paused' : 'Analyzing cutout…';
       e.cutoutBar.title = `${prefix} ${pct}%${count}`;
+      e.cutoutBar.setAttribute('aria-valuetext', `${prefix} ${pct}%${count}`);
     } else {
       e.cutoutBar.title = bakeState === 'canceled'
         ? `Cutout bake canceled (${fpsLabel})`
         : `Cutout pending analysis (${fpsLabel})`;
+      e.cutoutBar.setAttribute('aria-valuetext', e.cutoutBar.title);
     }
   }
 

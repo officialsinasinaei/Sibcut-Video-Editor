@@ -14,13 +14,13 @@ import { FrameSource } from './frame-source.js';
 import { FrameCache } from './frame-cache.js';
 import { TimelineClock } from './timeline-clock.js';
 import { AudioSyncController } from './audio-sync.js';
-import { PlaybackScheduler, BUFFER_LEAD_FRAMES, collectVideoLayers, sourceFrameIdx } from './playback-scheduler.js';
+import { PlaybackScheduler, BUFFER_LEAD_FRAMES, collectVideoLayers, collectCutoutVideoLayers, sourceFrameIdx } from './playback-scheduler.js';
 import { mediaSourceFor } from '../storage/library.js';
 import { evaluate } from './scene.js';
 import { framePosition, needsBetween, FRAME_SNAP } from '../model/slow-motion.js';
 import { ensureLuts, onLutLoaded } from './luts.js';
-import { onCutoutReady, MatteCache, clipNeedsPersonMatte, usesPersonMatte, matteFpsFor, matteFrameIdx } from './cutout.js';
-import { warmSegmenter } from '../media/segmenter.js';
+import { onCutoutReady, onCutoutProgress, getCutoutClipProgress, MatteCache, clipNeedsPersonMatte, usesPersonMatte, matteFpsFor, matteFrameIdx } from './cutout.js';
+import { warmSegmenter, segmenterState } from '../media/segmenter.js';
 import { proxyMode, previewSource } from '../model/proxy.js';
 
 /** Suffix of the pool and decoder ids of proxy files (one per asset). */
@@ -132,6 +132,9 @@ export class Player extends Emitter {
     this._decode = new Map();
     this.canvas = canvas;
     this.state = 'idle'; // 'idle' | 'paused' | 'buffering' | 'playing' | 'scrubbing'
+    this.waitingForCutout = false;
+    this._waitingCutoutOpts = null;
+    this._waitingClipIds = null;
     this._resumeAfterScrub = false;
     this._inBeginScrub = false;
     this._epoch = 0;
@@ -184,6 +187,9 @@ export class Player extends Emitter {
         if (structural) {
           this._lastStructSig = sig;
           this._hasCutout = usesPersonMatte(this.store.project);
+          if (this.waitingForCutout && !this._waitingClipsStillActive()) {
+            this.cancelWaitingForCutout();
+          }
           this.scheduler.cancelBackground();
           this.scheduler.pruneCanceledBakes?.(this.store.project);
           this._syncDynamicBudget();
@@ -204,6 +210,9 @@ export class Player extends Emitter {
       }),
       store.on('time', ({ time }) => {
         if (!this.playing) {
+          if (this.waitingForCutout && !this._ownSeek) {
+            this.cancelWaitingForCutout();
+          }
           if (this.state === 'scrubbing') this.scheduler.cancelBackground();
           else {
             this.scheduler.warmFrameAt(time);
@@ -217,6 +226,7 @@ export class Player extends Emitter {
       }),
       store.on('change', () => this._loadLuts()),
       onLutLoaded(() => this.invalidate()),
+      onCutoutProgress(() => this._checkWaitingCutout()),
       onCutoutReady(() => {
         this.invalidate();
         if (!this.playing && this.state !== 'scrubbing') {
@@ -400,6 +410,7 @@ export class Player extends Emitter {
 
   beginScrub() {
     if (this.disposed || this.state === 'scrubbing') return;
+    if (this.waitingForCutout) this.cancelWaitingForCutout();
     const wasPlaying = this.playing;
     this._resumeAfterScrub = wasPlaying;
     if (wasPlaying) {
@@ -449,7 +460,75 @@ export class Player extends Emitter {
     if (!this.raf && this.state === 'playing') this.raf = requestAnimationFrame(this._tick);
   }
 
-  play({ range, loop } = {}) {
+  _uncachedCutoutLayersAt(t) {
+    if (!this.compositor || !this._hasCutout) return [];
+    const fps = Math.max(1, this.store.fps || 30);
+    const layers = collectCutoutVideoLayers(evaluate(this.store.project, t));
+    const segState = segmenterState();
+    const uncached = [];
+    for (const item of layers) {
+      const asset = this.previewAsset(item.asset);
+      if (!asset || this.frames.isFailed(asset)) continue;
+      if (this.scheduler?.isBakeCanceled?.(asset)) continue;
+      const prog = getCutoutClipProgress(item.clip, asset, fps);
+      if (!prog || prog.status === 'ready') continue;
+      const activelyBaking = prog.status === 'analyzing' || prog.bakeState === 'baking';
+      if (activelyBaking) {
+        uncached.push({ layer: item, asset, progress: prog });
+      } else if (segState !== 'failed' && ((prog.bakeState === 'paused' && prog.total > 0) || (prog.total > 0 && prog.done < prog.total) || segState === 'ready')) {
+        uncached.push({ layer: item, asset, progress: prog });
+      }
+    }
+    return uncached;
+  }
+
+  _waitingClipsStillActive() {
+    if (!this._waitingClipIds?.size) return false;
+    const layers = collectCutoutVideoLayers(evaluate(this.store.project, this.store.time));
+    const present = new Set(layers.map((l) => l.clip.id));
+    for (const id of this._waitingClipIds) {
+      if (!present.has(id)) return false;
+    }
+    return true;
+  }
+
+  _checkWaitingCutout() {
+    if (!this.waitingForCutout || this.disposed) return;
+    if (this.state === 'scrubbing' || !this._waitingClipsStillActive()) {
+      this.cancelWaitingForCutout();
+      return;
+    }
+    const uncached = this._uncachedCutoutLayersAt(this.store.time);
+    if (!uncached.length) {
+      const opts = this._waitingCutoutOpts || {};
+      this.waitingForCutout = false;
+      this._waitingCutoutOpts = null;
+      this._waitingClipIds = null;
+      this.emit('cutout-wait', { waiting: false });
+      this.play({ ...opts, force: true });
+    }
+  }
+
+  /** Cancel waiting for cutout cache and stay paused (background baking continues). */
+  cancelWaitingForCutout() {
+    if (!this.waitingForCutout) return;
+    this.waitingForCutout = false;
+    this._waitingCutoutOpts = null;
+    this._waitingClipIds = null;
+    this.emit('cutout-wait', { waiting: false });
+  }
+
+  /** Override the cutout cache wait and play immediately. */
+  playAnyway() {
+    const opts = this._waitingCutoutOpts || {};
+    this.waitingForCutout = false;
+    this._waitingCutoutOpts = null;
+    this._waitingClipIds = null;
+    this.emit('cutout-wait', { waiting: false });
+    this.play({ ...opts, force: true });
+  }
+
+  play({ range, loop, force } = {}) {
     if (this.playing || this.disposed) return;
     if (range !== undefined) this.playRange = Boolean(range);
     this._loopOverride = loop == null ? null : Boolean(loop);
@@ -458,8 +537,23 @@ export class Player extends Emitter {
     const t = this.store.time;
     const frameUs = Math.round(US / Math.max(1, this.store.fps || 30));
     const eofTol = Math.max(1000, Math.round(frameUs * 0.6));
-    if (t >= end - eofTol || (this.playRange && t < this._startAt())) this.store.seek(this._startAt());
+    if (t >= end - eofTol || (this.playRange && t < this._startAt())) this._clockSeek(this._startAt());
     this.previewTime = null;
+
+    const startTime = this.store.time;
+    if (!force) {
+      const uncached = this._uncachedCutoutLayersAt(startTime);
+      if (uncached.length) {
+        this.waitingForCutout = true;
+        this._waitingCutoutOpts = { range: this.playRange, loop: this._loopOverride };
+        this._waitingClipIds = new Set(uncached.map((u) => u.layer.clip.id));
+        this.emit('cutout-wait', { waiting: true });
+        this.scheduler.ensureBgPreanalyze?.(0);
+        return;
+      }
+    }
+    if (this.waitingForCutout) this.cancelWaitingForCutout();
+
     this._decode.clear();
     this._sources.clear();
     this._epoch++;
@@ -469,7 +563,6 @@ export class Player extends Emitter {
     this.pool.ensureAudio();
     this.audioGraph.prepare();
 
-    const startTime = this.store.time;
     if (!this.compositor) {
       this.state = 'playing';
       this.clock.start(startTime, performance.now(), this.pool.audioCtx);
@@ -496,6 +589,7 @@ export class Player extends Emitter {
   }
 
   pause() {
+    if (this.waitingForCutout) this.cancelWaitingForCutout();
     if (!this._inBeginScrub) this._resumeAfterScrub = false;
     if (!this.playing && this.state !== 'scrubbing') return;
     const end = this._stopAt();
@@ -517,7 +611,8 @@ export class Player extends Emitter {
   }
 
   toggle() {
-    if (this.playing) this.pause();
+    if (this.waitingForCutout) this.cancelWaitingForCutout();
+    else if (this.playing) this.pause();
     else this.play();
   }
 
@@ -757,6 +852,9 @@ export class Player extends Emitter {
 
   dispose() {
     this.disposed = true;
+    this.waitingForCutout = false;
+    this._waitingCutoutOpts = null;
+    this._waitingClipIds = null;
     this._resumeAfterScrub = false;
     this._epoch++;
     this.scheduler.dispose();

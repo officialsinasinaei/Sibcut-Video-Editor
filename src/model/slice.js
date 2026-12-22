@@ -39,11 +39,8 @@ export function trimTo(clip, start, end, { preserveTiming = false } = {}) {
  * (see projectDuration), so fades, animations and transitions cut by the
  * range look and sound exactly as on the timeline. The partner of a
  * transition that runs into the range is kept for the same reason.
- *
- * includeLookTracks (default true) keeps those overlapping look-layer clips;
- * pass false to isolate the kept clips alone (Render in place).
  */
-export function sliceProject(project, start, end, { keep = null, includeLookTracks = true } = {}) {
+export function sliceProject(project, start, end, { keep = null } = {}) {
   const p = structuredClone(project);
   const lo = Math.max(0, Math.round(start));
   const hi = Math.max(lo + MIN_CLIP, Math.round(end));
@@ -65,7 +62,7 @@ export function sliceProject(project, start, end, { keep = null, includeLookTrac
       if (!wanted[i]) return;
       if (keep && !keep.has(c.id)) {
         const look = track.kind === 'effect' || track.kind === 'filter' || track.kind === 'adjust';
-        if (!includeLookTracks || !look || !overlapsKept(c)) return;
+        if (!look || !overlapsKept(c)) return;
       }
       c.start -= lo;
       out.push(c);

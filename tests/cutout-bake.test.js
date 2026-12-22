@@ -50,6 +50,8 @@ import {
   clipMatteFrameRange,
   matteCacheKeyForAsset,
   MatteCache,
+  prepareCutoutFrames,
+  setCutoutProgress,
   getCutoutProgress,
   getCutoutClipProgress,
   clearCutoutProgress,
@@ -422,5 +424,108 @@ describe('full-clip disk bake and zero-ONNX disk prefetch', () => {
 
     scheduler.dispose();
     mc.dispose();
+  });
+});
+
+describe('cutout speed & 02:40 cache-reset regressions', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearCutoutProgress();
+    segMocks.state = 'ready';
+    segMocks.drawUpright.mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    clearCutoutProgress();
+  });
+
+  it('secondary MatteCache / prepareCutoutFrames never resets editor progress from 872/903 to 1/903', async () => {
+    const asset = { id: 'a-rip', fingerprint: 'fp-rip', fps: 30, duration: 30.1 * US, width: 406, height: 720 };
+    const clip = { id: 'c-rip', type: 'video', assetId: asset.id, start: 0, in: 0, duration: 30.1 * US, speed: 1, cutout: { feather: 12, shrink: 0, smooth: 0 } };
+    const diskKey = matteCacheKeyForAsset(asset);
+    const fullSet = new Set();
+    for (let i = 0; i < 872; i++) fullSet.add(i);
+    setCutoutProgress(diskKey, { done: 872, total: 903, bakeState: 'baking', fps: 30, cachedFrames: fullSet });
+    expect(Math.round(getCutoutProgress(diskKey).fraction * 100)).toBe(97);
+
+    const diskCache = makeDiskCache();
+    diskCache.store.set(`${diskKey}|1`, { bytes: new Uint8Array(64).fill(200), width: 8, height: 8 });
+
+    // 1) Secondary cache with reportProgress: false (what prepareCutoutFrames creates).
+    const secondary = new MatteCache({ diskCache, reportProgress: false });
+    await secondary.loadFromDisk(asset, 1, { assetId: asset.id, sec: 1 / 30 });
+    expect(getCutoutProgress(diskKey).done).toBe(872);
+    expect(getCutoutProgress(diskKey).total).toBe(903);
+    expect(getCutoutProgress(diskKey).bakeState).toBe('baking');
+    secondary.dispose();
+
+    // 2) prepareCutoutFrames on an export compositor must create a non-reporting MatteCache.
+    const exportCaches = new CacheRegistry();
+    const fakeComp = { caches: exportCaches, personMatte: null };
+    const layer = { kind: 'media', clip, asset, cutout: clip.cutout };
+    await prepareCutoutFrames(fakeComp, [layer], () => ({ source: { width: 8, height: 8 }, width: 8, height: 8, mediaTime: 1 / 30, fps: 30 })).catch(() => {});
+    const exportMc = exportCaches.peek('matte');
+    expect(exportMc).toBeTruthy();
+    expect(exportMc._reportProgress).toBe(false);
+    expect(getCutoutProgress(diskKey).done).toBe(872);
+    expect(getCutoutProgress(diskKey).total).toBe(903);
+    exportMc.dispose();
+
+    // 3) Even a default-reportProgress secondary cache cannot shrink an already-populated progress set.
+    const accidental = new MatteCache({ diskCache });
+    await accidental.loadFromDisk(asset, 1, { assetId: asset.id, sec: 1 / 30 });
+    expect(getCutoutProgress(diskKey).done).toBe(872);
+    expect(getCutoutProgress(diskKey).total).toBe(903);
+    accidental.dispose();
+  });
+
+  it('skips doomed disk reads in inferFromCanvas after syncDiskFrames knows the frame is missing', async () => {
+    const asset = { id: 'a-skip', fingerprint: 'fp-skip', fps: 30, duration: 1 * US, width: 512, height: 512 };
+    const clip = { id: 'c-skip', type: 'video', assetId: asset.id, start: 0, in: 0, duration: 1 * US, speed: 1, cutout: { feather: 12, shrink: 0, smooth: 0 } };
+    const diskCache = makeDiskCache();
+    const { mc, w, h } = makeMatteCache(diskCache, 10 * 1024 * 1024);
+    segMocks.segmentFrame.mockResolvedValue({
+      bytes: new Uint8Array(w * h).fill(190),
+      width: w,
+      height: h,
+      inferenceMs: 1,
+    });
+
+    await mc.syncDiskFrames(asset, 30, 30);
+    diskCache.read.mockClear();
+
+    const layer = { kind: 'media', clip, asset, cutout: clip.cutout };
+    await mc.inferFromCanvas(layer, {
+      assetId: asset.id,
+      sourceCanvas: { width: w, height: h },
+      ownsSourceCanvas: false,
+      sec: 5 / 30,
+      frameIdx: 5,
+      width: w,
+      height: h,
+      priority: 'background',
+    });
+
+    expect(diskCache.read).not.toHaveBeenCalled();
+    expect(segMocks.segmentFrame).toHaveBeenCalledTimes(1);
+    await mc.waitForDiskQueue(0);
+    mc.dispose();
+  });
+
+  it('exposes read-only fpsActual, etaSec, and baking fields on progress objects', () => {
+    const key = 'telemetry-key';
+    const init = getCutoutProgress(key);
+    expect(init.fpsActual).toBe(0);
+    expect(init.etaSec).toBeNull();
+    expect(init.baking).toBe(false);
+
+    const active = setCutoutProgress(key, { done: 10, total: 100, bakeState: 'baking', fps: 30 });
+    expect(active.baking).toBe(true);
+    expect(typeof active.fpsActual).toBe('number');
+    expect(active.etaSec === null || typeof active.etaSec === 'number').toBe(true);
+
+    const done = setCutoutProgress(key, { done: 100, total: 100, status: 'ready', bakeState: 'ready', fps: 30 });
+    expect(done.baking).toBe(false);
+    expect(done.etaSec).toBeNull();
   });
 });

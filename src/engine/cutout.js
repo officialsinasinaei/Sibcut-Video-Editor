@@ -50,6 +50,7 @@ export const MATTE_PREPROCESS_VERSION = 'native-cc-1';
 export const MAX_CACHE_BYTES = 160 * 1024 * 1024;
 
 const MAX_DISK_WRITE_QUEUE = 128;
+const MAX_CONCURRENT_DISK_WRITES = 4;
 
 /**
  * Derive a filesystem-safe disk cache key from `(assetFingerprint_or_id, modelVersion, preprocessVersion)`.
@@ -115,8 +116,15 @@ const notifyMatteReady = () => {
 };
 
 const cutoutProgressListeners = new Set();
-const cutoutProgressByKey = new Map(); // cacheKey -> { status: 'pending'|'analyzing'|'ready', done, total, fraction, bakeState, fps, cachedFrames }
+const cutoutProgressByKey = new Map(); // cacheKey -> { status: 'pending'|'analyzing'|'ready', done, total, fraction, bakeState, fps, cachedFrames, fpsActual, etaSec, baking }
+const cutoutRateByKey = new Map(); // cacheKey -> { done, atMs, emaFps }
 let progressEmitQueued = false;
+
+function nowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
 
 function scheduleProgressEmit() {
   if (progressEmitQueued || !cutoutProgressListeners.size) return;
@@ -127,20 +135,90 @@ function scheduleProgressEmit() {
   });
 }
 
+function defaultCutoutProgress(fps = MATTE_MAX_FPS) {
+  return {
+    status: 'pending',
+    done: 0,
+    total: 0,
+    fraction: 0,
+    bakeState: 'idle',
+    fps,
+    cachedFrames: null,
+    fpsActual: 0,
+    etaSec: null,
+    baking: false,
+  };
+}
+
+function computeBakeTelemetry(key, done, total, bakeState, prev) {
+  const baking = bakeState === 'baking' && !(total > 0 && done >= total);
+  if (!baking) {
+    cutoutRateByKey.delete(key);
+    return { fpsActual: 0, etaSec: null, baking: false };
+  }
+  const t = nowMs();
+  let r = cutoutRateByKey.get(key);
+  let emaFps = prev?.bakeState === 'baking' ? (prev.fpsActual || 0) : 0;
+  if (!r || done < r.done) {
+    r = { done, atMs: t, emaFps };
+    cutoutRateByKey.set(key, r);
+  } else if (done > r.done) {
+    const dt = (t - r.atMs) / 1000;
+    if (dt >= 0.05) {
+      const instFps = (done - r.done) / dt;
+      if (Number.isFinite(instFps) && instFps > 0 && instFps < 1000) {
+        r.emaFps = r.emaFps > 0 ? r.emaFps * 0.72 + instFps * 0.28 : instFps;
+      }
+      r.done = done;
+      r.atMs = t;
+    }
+    emaFps = r.emaFps;
+  } else {
+    emaFps = r.emaFps;
+  }
+  const fpsActual = emaFps > 0 ? Math.round(emaFps * 10) / 10 : 0;
+  const remaining = total > done ? total - done : 0;
+  const etaSec = fpsActual > 0 && remaining > 0 ? Math.max(0, Math.round((remaining / fpsActual) * 10) / 10) : null;
+  return { fpsActual, etaSec, baking: true };
+}
+
 /** Update per-asset cutout matte analysis progress and notify timeline subscribers. */
-export function setCutoutProgress(assetOrKey, { done, total, status = null, bakeState = null, fps = null, cachedFrames = undefined } = {}) {
+export function setCutoutProgress(
+  assetOrKey,
+  { done, total, status = null, bakeState = null, fps = null, cachedFrames = undefined, replaceFrames = false } = {},
+) {
   const key = typeof assetOrKey === 'object' && assetOrKey !== null
     ? matteCacheKeyForAsset(assetOrKey)
     : String(assetOrKey || 'default');
   const prev = cutoutProgressByKey.get(key);
-  const safeTotal = Math.max(0, Math.floor(total !== undefined ? total : (prev?.total ?? 0)));
-  const rawDone = done !== undefined ? done : (prev?.done ?? 0);
+  let resolvedFrames = prev?.cachedFrames || null;
+  if (cachedFrames !== undefined) {
+    if (!replaceFrames && prev?.cachedFrames && cachedFrames && prev.cachedFrames !== cachedFrames && prev.cachedFrames.size > 0) {
+      // Never let a secondary/partial frame set silently wipe already-known cached frames.
+      if (cachedFrames.size < prev.cachedFrames.size) {
+        for (const idx of cachedFrames) prev.cachedFrames.add(idx);
+        resolvedFrames = prev.cachedFrames;
+      } else {
+        resolvedFrames = cachedFrames;
+      }
+    } else {
+      resolvedFrames = cachedFrames;
+    }
+  }
+  const incomingTotal = total !== undefined ? Math.max(0, Math.floor(total)) : undefined;
+  const safeTotal = incomingTotal === 0 && !replaceFrames && (prev?.total || 0) > 0
+    ? prev.total
+    : (incomingTotal !== undefined ? incomingTotal : Math.max(0, Math.floor(prev?.total ?? 0)));
+  let rawDone = done !== undefined ? done : (prev?.done ?? 0);
+  if (resolvedFrames && !replaceFrames && cachedFrames !== undefined && resolvedFrames.size > rawDone) {
+    rawDone = resolvedFrames.size;
+  }
   const safeDone = Math.max(0, safeTotal > 0 ? Math.min(safeTotal, Math.floor(rawDone)) : Math.floor(rawDone));
   const fraction = safeTotal > 0 ? safeDone / safeTotal : 0;
   const resolvedStatus = status || (safeTotal > 0 && safeDone >= safeTotal ? 'ready' : safeDone > 0 ? 'analyzing' : 'pending');
   const resolvedBakeState = bakeState || (resolvedStatus === 'ready' ? 'ready' : (prev?.bakeState === 'canceled' ? 'canceled' : (prev?.bakeState || 'idle')));
   const resolvedFps = fps || (typeof assetOrKey === 'object' && assetOrKey !== null ? matteFpsFor(assetOrKey) : (prev?.fps || MATTE_MAX_FPS));
-  const resolvedFrames = cachedFrames !== undefined ? cachedFrames : (prev?.cachedFrames || null);
+  const { fpsActual, etaSec, baking } = computeBakeTelemetry(key, safeDone, safeTotal, resolvedBakeState, prev);
   const next = {
     status: resolvedStatus,
     done: safeDone,
@@ -149,11 +227,14 @@ export function setCutoutProgress(assetOrKey, { done, total, status = null, bake
     bakeState: resolvedBakeState,
     fps: resolvedFps,
     cachedFrames: resolvedFrames,
+    fpsActual,
+    etaSec,
+    baking,
   };
   cutoutProgressByKey.set(key, next);
   const pctChanged = !prev || Math.round(prev.fraction * 100) !== Math.round(next.fraction * 100);
   const doneChanged = !prev || prev.done !== next.done || prev.total !== next.total;
-  const stateChanged = !prev || prev.status !== next.status || prev.bakeState !== next.bakeState;
+  const stateChanged = !prev || prev.status !== next.status || prev.bakeState !== next.bakeState || prev.baking !== next.baking;
   if (stateChanged || pctChanged || (doneChanged && (next.done === next.total || next.done === 1))) {
     scheduleProgressEmit();
   }
@@ -162,10 +243,11 @@ export function setCutoutProgress(assetOrKey, { done, total, status = null, bake
 
 /** Read current cutout matte progress for an asset (or cache key). */
 export function getCutoutProgress(assetOrKey) {
-  if (!assetOrKey) return { status: 'pending', done: 0, total: 0, fraction: 0, bakeState: 'idle', fps: MATTE_MAX_FPS, cachedFrames: null };
+  if (!assetOrKey) return defaultCutoutProgress(MATTE_MAX_FPS);
   const direct = typeof assetOrKey === 'string' ? cutoutProgressByKey.get(assetOrKey) : null;
   if (direct) return direct;
-  return cutoutProgressByKey.get(matteCacheKeyForAsset(assetOrKey)) || { status: 'pending', done: 0, total: 0, fraction: 0, bakeState: 'idle', fps: typeof assetOrKey === 'object' ? matteFpsFor(assetOrKey) : MATTE_MAX_FPS, cachedFrames: null };
+  return cutoutProgressByKey.get(matteCacheKeyForAsset(assetOrKey))
+    || defaultCutoutProgress(typeof assetOrKey === 'object' ? matteFpsFor(assetOrKey) : MATTE_MAX_FPS);
 }
 
 /**
@@ -191,6 +273,12 @@ export function getCutoutClipProgress(clip, asset = null, fallbackFps = 30) {
   const fraction = range.total > 0 ? done / range.total : 0;
   const status = done >= range.total ? 'ready' : done > 0 ? 'analyzing' : 'pending';
   const bakeState = status === 'ready' ? 'ready' : (prog.bakeState === 'ready' ? 'idle' : prog.bakeState);
+  const baking = bakeState === 'baking' && status !== 'ready';
+  const remaining = range.total > done ? range.total - done : 0;
+  const fpsActual = baking ? (prog.fpsActual || 0) : 0;
+  const etaSec = baking && fpsActual > 0 && remaining > 0
+    ? Math.max(0, Math.round((remaining / fpsActual) * 10) / 10)
+    : null;
   return {
     status,
     done,
@@ -198,6 +286,9 @@ export function getCutoutClipProgress(clip, asset = null, fallbackFps = 30) {
     fraction,
     bakeState,
     fps,
+    fpsActual,
+    etaSec,
+    baking,
     startIdx: range.startIdx,
     endIdx: range.endIdx,
   };
@@ -212,6 +303,7 @@ export function onCutoutProgress(fn) {
 /** Test/reset helper to clear global progress entries. */
 export function clearCutoutProgress() {
   cutoutProgressByKey.clear();
+  cutoutRateByKey.clear();
   scheduleProgressEmit();
 }
 
@@ -266,16 +358,19 @@ export function onCutoutReady(fn) {
  * Video pixel canvases live solely in `FrameCache`.
  */
 export class MatteCache {
-  constructor({ maxBytes = MAX_CACHE_BYTES, diskCache = undefined } = {}) {
+  constructor({ maxBytes = MAX_CACHE_BYTES, diskCache = undefined, reportProgress = true } = {}) {
     this.fixedBudget = arguments.length > 0 && maxBytes !== MAX_CACHE_BYTES;
     this.maxBytes = maxBytes;
     this.maxAlphaBytes = Math.max(1, this.maxBytes);
     this._diskCacheOverride = diskCache;
+    this._reportProgress = Boolean(reportProgress);
     this._diskWriteQueue = [];
     this._diskWriteWaiters = [];
+    this._diskWriteInFlight = 0;
     this._diskWriting = false;
     this._diskReadInFlight = new Map(); // `${assetId}|${frameIdx}` -> Promise<alpha|null>
     this._diskSyncedAssets = new Set(); // cacheKey already queried via hasFrames()
+    this._diskSyncCompletedAssets = new Set(); // cacheKey whose hasFrames() finished populating _knownFramesByKey
     this._knownFramesByKey = new Map(); // cacheKey -> Set<frameIdx>
     this._totalFramesByKey = new Map(); // cacheKey -> totalFrames
     this._fpsByKey = new Map(); // cacheKey -> matteFps
@@ -316,9 +411,10 @@ export class MatteCache {
     if (!diskKey) return;
     const set = this._knownFramesByKey.get(diskKey);
     if (!set || !set.delete(frameIdx)) return;
+    if (!this._reportProgress) return;
     const total = this._totalFramesByKey.get(diskKey) || 0;
     const resolvedFps = this._fpsByKey.get(diskKey) || MATTE_MAX_FPS;
-    setCutoutProgress(diskKey, { done: set.size, total, fps: resolvedFps, cachedFrames: set });
+    setCutoutProgress(diskKey, { done: set.size, total, fps: resolvedFps, cachedFrames: set, replaceFrames: true });
   }
 
   _recordCachedFrame(diskKey, frameIdx, totalFrames = 0, fps = 0) {
@@ -331,16 +427,21 @@ export class MatteCache {
     set.add(frameIdx);
     if (totalFrames > 0) this._totalFramesByKey.set(diskKey, totalFrames);
     if (fps > 0) this._fpsByKey.set(diskKey, fps);
+    if (!this._reportProgress) return;
     const total = this._totalFramesByKey.get(diskKey) || 0;
     const resolvedFps = this._fpsByKey.get(diskKey) || MATTE_MAX_FPS;
-    setCutoutProgress(diskKey, { done: set.size, total, fps: resolvedFps, cachedFrames: set });
+    setCutoutProgress(diskKey, { done: set.size, ...(total > 0 ? { total } : {}), fps: resolvedFps, cachedFrames: set });
   }
 
   _notifyDiskQueueWaiters(maxPending) {
     if (!this._diskWriteWaiters.length) return;
+    const pending = this._diskWriteQueue.length;
     for (let i = this._diskWriteWaiters.length - 1; i >= 0; i--) {
       const w = this._diskWriteWaiters[i];
-      if (this._diskWriteQueue.length <= w.maxPending || !this._diskWriting) {
+      const drained = w.maxPending === 0
+        ? (pending === 0 && this._diskWriteInFlight === 0)
+        : (pending <= w.maxPending || !this._diskWriting);
+      if (drained) {
         this._diskWriteWaiters.splice(i, 1);
         w.resolve();
       }
@@ -350,7 +451,10 @@ export class MatteCache {
 
   /** Wait until pending disk writes drain to `<= maxPending` so background baking never drops frames. */
   waitForDiskQueue(maxPending = 32) {
-    if (this._diskWriteQueue.length <= maxPending) return Promise.resolve();
+    const drained = maxPending === 0
+      ? (this._diskWriteQueue.length === 0 && this._diskWriteInFlight === 0)
+      : (this._diskWriteQueue.length <= maxPending);
+    if (drained) return Promise.resolve();
     return new Promise((resolve) => {
       this._diskWriteWaiters.push({ maxPending, resolve });
     });
@@ -367,25 +471,29 @@ export class MatteCache {
       }
     }
     this._diskWriteQueue.push({ diskKey, frameIdx, bytes, width, height });
-    if (this._diskWriting) return;
-    this._diskWriting = true;
-    const drain = async () => {
-      try {
-        while (this._diskWriteQueue.length) {
-          const job = this._diskWriteQueue.shift();
-          this._notifyDiskQueueWaiters();
-          const curDc = this._diskCache();
-          if (!curDc?.write) break;
-          const ok = await curDc.write(job.diskKey, job.frameIdx, job.bytes, job.width, job.height).catch(() => false);
+    this._pumpDiskWrites();
+  }
+
+  _pumpDiskWrites() {
+    while (this._diskWriteInFlight < MAX_CONCURRENT_DISK_WRITES && this._diskWriteQueue.length > 0) {
+      const curDc = this._diskCache();
+      if (!curDc?.write) break;
+      const job = this._diskWriteQueue.shift();
+      this._diskWriteInFlight++;
+      this._diskWriting = true;
+      this._notifyDiskQueueWaiters();
+      Promise.resolve(curDc.write(job.diskKey, job.frameIdx, job.bytes, job.width, job.height))
+        .catch(() => false)
+        .then((ok) => {
           if (ok === false || ok?.ok === false) this._forgetCachedFrame(job.diskKey, job.frameIdx);
-        }
-      } finally {
-        this._diskWriting = false;
-        this._notifyDiskQueueWaiters();
-        if (this._diskWriteQueue.length) void drain();
-      }
-    };
-    void drain();
+        })
+        .finally(() => {
+          this._diskWriteInFlight = Math.max(0, this._diskWriteInFlight - 1);
+          this._diskWriting = this._diskWriteInFlight > 0 || this._diskWriteQueue.length > 0;
+          this._notifyDiskQueueWaiters();
+          if (this._diskWriteQueue.length > 0) this._pumpDiskWrites();
+        });
+    }
   }
 
   /** Whether `(asset, frameIdx)` is already known to exist on disk. */
@@ -434,12 +542,16 @@ export class MatteCache {
           if (Number.isInteger(idx) && idx >= 0) set.add(idx);
         }
       }
-      const total = this._totalFramesByKey.get(diskKey) || 0;
-      setCutoutProgress(diskKey, { done: set.size, total, fps: resolvedFps, cachedFrames: set });
+      this._diskSyncCompletedAssets.add(diskKey);
+      if (this._reportProgress) {
+        const total = this._totalFramesByKey.get(diskKey) || 0;
+        setCutoutProgress(diskKey, { done: set.size, total, fps: resolvedFps, cachedFrames: set });
+      }
       return set.size;
     } catch {
       // Allow retry if disk query failed transiently.
       this._diskSyncedAssets.delete(diskKey);
+      this._diskSyncCompletedAssets.delete(diskKey);
     }
     return 0;
   }
@@ -746,6 +858,7 @@ export class MatteCache {
     const diskKey = this._assetDiskKey.get(assetId);
     if (diskKey) {
       this._diskSyncedAssets.delete(diskKey);
+      this._diskSyncCompletedAssets.delete(diskKey);
       this._knownFramesByKey.delete(diskKey);
       this._totalFramesByKey.delete(diskKey);
       this._fpsByKey.delete(diskKey);
@@ -1017,10 +1130,14 @@ export class MatteCache {
     if (!this._diskSyncedAssets.has(diskKey) && this._diskCache()?.hasFrames) {
       void this.syncDiskFrames(layer?.asset || assetId, totalFrames, matteFps);
     }
-    const diskHit = await this.loadFromDisk(layer?.asset || assetId, frameIdx, { assetId, sec, frameKey: frameKey || `${assetId}|${frameIdx}` });
-    if (diskHit) {
-      releaseInput();
-      return this._buildPacket(e, layer, diskHit, { width, height, sec });
+    // Skip doomed ENOENT disk reads only after syncDiskFrames() has completed and frame is absent.
+    const shouldCheckDisk = !this._diskSyncCompletedAssets.has(diskKey) || Boolean(this._knownFramesByKey.get(diskKey)?.has(frameIdx));
+    if (shouldCheckDisk) {
+      const diskHit = await this.loadFromDisk(layer?.asset || assetId, frameIdx, { assetId, sec, frameKey: frameKey || `${assetId}|${frameIdx}` });
+      if (diskHit) {
+        releaseInput();
+        return this._buildPacket(e, layer, diskHit, { width, height, sec });
+      }
     }
     const cap = this._captureRgba(sourceCanvas, { width, height });
     if (!cap || e.session.disposed) {
@@ -1199,9 +1316,12 @@ export class MatteCache {
       ? matteFrameCount(layer.asset, layer.asset.duration, matteFps)
       : 0;
     if (!al) {
-      const diskHit = await this.loadFromDisk(layer?.asset || assetId, frameIdx, { assetId, sec, frameKey });
-      if (diskHit) {
-        return this._buildPacket(e, layer, diskHit, info);
+      const shouldCheckDisk = !this._diskSyncCompletedAssets.has(diskKey) || Boolean(this._knownFramesByKey.get(diskKey)?.has(frameIdx));
+      if (shouldCheckDisk) {
+        const diskHit = await this.loadFromDisk(layer?.asset || assetId, frameIdx, { assetId, sec, frameKey });
+        if (diskHit) {
+          return this._buildPacket(e, layer, diskHit, info);
+        }
       }
     }
     const cap = this._captureRgba(info.source, info);
@@ -1218,6 +1338,7 @@ export class MatteCache {
     while (this._diskWriteWaiters.length) this._diskWriteWaiters.shift().resolve();
     this._diskReadInFlight.clear();
     this._diskSyncedAssets.clear();
+    this._diskSyncCompletedAssets.clear();
     this._knownFramesByKey.clear();
     this._totalFramesByKey.clear();
     this._fpsByKey.clear();
@@ -1239,7 +1360,8 @@ export async function prepareCutoutFrames(comp, layers, resolve) {
     if (layer.kind !== 'media' || !clipNeedsPersonMatte(layer.clip)) continue;
     const info = resolve(layer);
     if (!info?.source) continue;
-    await comp.caches.get('matte', () => new MatteCache()).prepare(layer, info);
+    // Secondary export MatteCache must never overwrite editor cutout progress.
+    await comp.caches.get('matte', () => new MatteCache({ reportProgress: false })).prepare(layer, info);
   }
 }
 

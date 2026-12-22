@@ -18,6 +18,20 @@
   gap: 24px;
   align-items: start;
   min-height: 360px;
+  min-width: 0;
+}
+
+.dialog.small .export-layout {
+  grid-template-columns: 1fr;
+  min-height: 0;
+}
+
+.dialog.small .export-aside {
+  position: static;
+}
+
+.dialog.small .export-still {
+  max-height: 200px;
 }
 
 .export-aside {
@@ -26,6 +40,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .export-still {
@@ -355,6 +370,8 @@
 .export-stats dd {
   margin: 0;
   font-variant-numeric: tabular-nums;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Done */
@@ -452,6 +469,7 @@
 @media (max-width: 680px) {
   .export-layout {
     grid-template-columns: 1fr;
+    min-height: 0;
   }
 
   .export-aside {

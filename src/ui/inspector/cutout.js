@@ -72,21 +72,84 @@ export function cutoutTab(view) {
     announce('Cutout fixes cleared');
   }, () => refine));
   const refineRow = h('div.cutout-refine', refine, fixes, clearFixes);
-  const bakeLabel = h('span.asset-hint.cutout-bake-label');
-  const bakeBtn = h('button.btn.small.ghost', { type: 'button' }, 'Cancel');
-  const bakeRow = h('div.cutout-bake-row', { hidden: true }, bakeLabel, bakeBtn);
+  const bakeStatusDot = h('span.cutout-bake-dot', { 'aria-hidden': 'true' });
+  const bakeCheckIcon = icon('check', 13);
+  bakeCheckIcon.classList.add('cutout-bake-check');
+  bakeCheckIcon.setAttribute('aria-hidden', 'true');
+  const bakeTitle = h('span.cutout-bake-title');
+  const bakeHeading = h('span.cutout-bake-heading', bakeStatusDot, bakeCheckIcon, bakeTitle);
+  const bakePct = h('span.cutout-bake-pct');
+  const bakeHead = h('div.cutout-bake-head', bakeHeading, bakePct);
+
+  const bakeFill = h('div.cutout-bake-fill');
+  const bakeTrack = h('div.cutout-bake-track', {
+    role: 'progressbar',
+    'aria-label': 'Cutout cache progress',
+    'aria-valuemin': '0',
+    'aria-valuemax': '100',
+    'aria-valuenow': '0',
+  }, bakeFill);
+
+  const bakeCounts = h('span.cutout-bake-counts');
+  const bakeSpeed = h('span.cutout-bake-speed');
+  const bakeMeta = h('div.cutout-bake-meta', bakeCounts, bakeSpeed);
+
+  const bakeBtn = h('button.btn.small.cutout-bake-btn', { type: 'button' }, 'Cancel');
+  const bakeActions = h('div.cutout-bake-actions', bakeBtn);
+  const bakeCard = h('div.cutout-bake-card', { hidden: true, 'data-state': 'baking' }, bakeHead, bakeTrack, bakeMeta, bakeActions);
+
+  // Smooth per-clip speed/ETA estimator used when backend doesn't supply fpsActual/etaSec.
+  let rateState = { key: '', done: 0, total: 0, atMs: 0, emaFps: 0 };
+  const formatEta = (sec) => {
+    if (!Number.isFinite(sec) || sec <= 0) return '';
+    if (sec < 1) return '< 1s left';
+    if (sec < 60) return `~${Math.ceil(sec)}s left`;
+    const m = Math.floor(sec / 60);
+    const s = Math.round(sec % 60);
+    return s > 0 ? `~${m}m ${s}s left` : `~${m}m left`;
+  };
+  const estimateSpeedEta = (key, prog, active) => {
+    const providedFps = Number.isFinite(prog.fpsActual) && prog.fpsActual > 0 ? prog.fpsActual : 0;
+    const providedEta = Number.isFinite(prog.etaSec) && prog.etaSec >= 0 ? prog.etaSec : null;
+    if (providedFps || providedEta !== null) {
+      return { fpsActual: providedFps, etaSec: providedEta };
+    }
+    if (!active || !prog.total || prog.done >= prog.total) {
+      rateState = { key: '', done: 0, total: 0, atMs: 0, emaFps: 0 };
+      return { fpsActual: 0, etaSec: null };
+    }
+    const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+    if (rateState.key !== key || rateState.total !== prog.total || prog.done < rateState.done) {
+      rateState = { key, done: prog.done, total: prog.total, atMs: now, emaFps: 0 };
+      return { fpsActual: 0, etaSec: null };
+    }
+    const dtMs = now - rateState.atMs;
+    const df = prog.done - rateState.done;
+    if (df > 0 && dtMs >= 80) {
+      const instFps = df / (dtMs / 1000);
+      if (Number.isFinite(instFps) && instFps > 0 && instFps < 1000) {
+        rateState.emaFps = rateState.emaFps > 0 ? (rateState.emaFps * 0.75 + instFps * 0.25) : instFps;
+      }
+      rateState.done = prog.done;
+      rateState.atMs = now;
+    }
+    if (rateState.emaFps <= 0) return { fpsActual: 0, etaSec: null };
+    const remaining = Math.max(0, prog.total - prog.done);
+    return { fpsActual: rateState.emaFps, etaSec: remaining / rateState.emaFps };
+  };
+
   bakeBtn.addEventListener('click', () => {
     const c = view.clip;
     const asset = c?.assetId ? view.ctx?.store?.project?.assets?.[c.assetId] : null;
     const scheduler = view.ctx?.player?.scheduler;
     if (!c || !asset || !scheduler) return;
     const prog = getCutoutClipProgress(c, asset, view.ctx?.store?.fps || 30);
-    if (prog.bakeState === 'canceled' || prog.bakeState === 'paused') {
+    if (prog.bakeState === 'canceled' || prog.bakeState === 'paused' || prog.bakeState === 'idle') {
       scheduler.resumeClipBake?.(asset);
-      announce('Resuming cutout cache bake');
+      announce('Resuming cutout cache');
     } else {
       scheduler.cancelClipBake?.(asset);
-      announce('Cutout cache bake canceled');
+      announce('Cutout cache canceled');
     }
     render();
   });
@@ -110,32 +173,68 @@ export function cutoutTab(view) {
     status.set(!on ? '' : s === 'loading' ? 'Getting background removal ready...' : s === 'failed' ? segmenterError() : '');
     const asset = c.assetId ? view.ctx?.store?.project?.assets?.[c.assetId] : null;
     const prog = on && asset ? getCutoutClipProgress(c, asset, view.ctx?.store?.fps || 30) : null;
+    const isReady = prog?.status === 'ready';
     const showBake = Boolean(
       on
       && asset
       && c.type === 'video'
       && prog
-      && prog.status !== 'ready'
-      && (prog.status === 'analyzing' || prog.bakeState === 'baking' || prog.bakeState === 'paused' || prog.bakeState === 'canceled'),
+      && (isReady || prog.status === 'analyzing' || prog.bakeState === 'baking' || prog.bakeState === 'paused' || prog.bakeState === 'canceled'),
     );
-    bakeRow.hidden = !showBake;
+    bakeCard.hidden = !showBake;
     if (showBake && prog) {
-      const pct = Math.max(0, Math.min(100, Math.round((prog.fraction || 0) * 100)));
-      const count = prog.total > 0 ? ` (${prog.done}/${prog.total})` : '';
-      const fpsLabel = `${Number.isInteger(prog.fps) ? prog.fps : Number((prog.fps || 30).toFixed(2))} fps`;
-      const stopped = prog.bakeState === 'canceled' || prog.bakeState === 'paused';
-      const idle = prog.bakeState === 'idle';
-      bakeLabel.textContent = stopped
-        ? `${prog.bakeState === 'canceled' ? 'Canceled' : 'Paused'} · ${pct}%${count} · ${fpsLabel}`
-        : idle
-          ? `Cached ${pct}%${count} · ${fpsLabel}`
-          : `Caching ${pct}%${count} · ${fpsLabel}`;
-      bakeBtn.textContent = stopped || idle ? 'Resume' : 'Cancel';
+      const pct = isReady ? 100 : Math.max(0, Math.min(100, Math.round((prog.fraction || 0) * 100)));
+      const stopped = !isReady && (prog.bakeState === 'canceled' || prog.bakeState === 'paused');
+      const idle = !isReady && prog.bakeState === 'idle';
+      const active = !isReady && !stopped && !idle;
+      const cardState = isReady ? 'ready' : stopped ? prog.bakeState : idle ? 'idle' : 'baking';
+
+      bakeCard.dataset.state = cardState;
+      bakeFill.style.width = `${pct}%`;
+      bakeTrack.setAttribute('aria-valuenow', String(pct));
+      const countText = prog.total > 0 ? `${prog.done} / ${prog.total} frames` : '';
+      bakeTrack.setAttribute('aria-valuetext', countText ? `${pct}% (${countText})` : `${pct}%`);
+
+      if (isReady) {
+        bakeTitle.textContent = 'Cached';
+        bakePct.textContent = 'Ready';
+      } else if (prog.bakeState === 'canceled') {
+        bakeTitle.textContent = 'Canceled';
+        bakePct.textContent = `${pct}%`;
+      } else if (prog.bakeState === 'paused') {
+        bakeTitle.textContent = 'Paused';
+        bakePct.textContent = `${pct}%`;
+      } else if (idle) {
+        bakeTitle.textContent = 'Partially cached';
+        bakePct.textContent = `${pct}%`;
+      } else {
+        bakeTitle.textContent = 'Caching cutout…';
+        bakePct.textContent = `${pct}%`;
+      }
+
+      bakeCounts.textContent = countText;
+      const targetFpsLabel = `${Number.isInteger(prog.fps) ? prog.fps : Number((prog.fps || 30).toFixed(2))} fps`;
+      const est = estimateSpeedEta(`${c.id}:${asset.id || ''}`, prog, active);
+      if (active && est.fpsActual > 0) {
+        const speedText = `${est.fpsActual >= 10 ? est.fpsActual.toFixed(0) : est.fpsActual.toFixed(1)} fps`;
+        const etaText = est.etaSec !== null ? formatEta(est.etaSec) : '';
+        bakeSpeed.textContent = etaText ? `${speedText} · ${etaText}` : speedText;
+      } else {
+        bakeSpeed.textContent = targetFpsLabel;
+      }
+
+      bakeActions.hidden = isReady;
+      if (!isReady) {
+        const canResume = stopped || idle;
+        bakeBtn.textContent = canResume ? 'Resume' : 'Cancel';
+        bakeBtn.classList.toggle('primary', canResume);
+        bakeBtn.setAttribute('aria-label', canResume ? 'Resume cutout caching' : 'Cancel cutout caching');
+      }
     }
   };
   render();
   view.bind(render);
-  const section = h('div', propSection('Background removal', [enable.el, status.el, bakeRow, params], {
+  const section = h('div', propSection('Background removal', [enable.el, status.el, bakeCard, params], {
     onReset: () => view.edit('Reset background removal', (c) => {
       if (c.cutout) c.cutout = { ...CUTOUT_DEFAULT };
       remembered.delete(c.id);

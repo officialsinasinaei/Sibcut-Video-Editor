@@ -4,6 +4,7 @@
  * floating trim readout, and progressive edge auto-scroll.
  */
 import { h, clamp } from '../../lib/dom.js';
+import { uid } from '../../lib/ids.js';
 import { US, timecode, snapToFrame } from '../../lib/time.js';
 import * as T from '../../model/timeline.js';
 import { pref } from '../preferences-dialog.js';
@@ -294,15 +295,18 @@ export function createTimelineDrag(ctx, env) {
       for (const c of t.clips) if (store.selection.has(c.id) || c.id === id || group?.has(c.id)) starts.set(c.id, c.start);
     }
     const moving = [...starts.keys()];
+    const copying = Boolean(e.altKey);
     const exclude = new Set(moving);
-    drag = { type: 'move', ids: exclude, cls: '', move: (ev) => move(ev), last: null };
-    const points = T.snapPoints(store.project, { exclude, playhead: store.time });
+    drag = { type: 'move', ids: exclude, cls: '', copying, move: (ev) => move(ev), last: null };
+    const points = T.snapPoints(store.project, { exclude: copying ? new Set() : exclude, playhead: store.time });
     let nodes = [];
+    let ghosts = [];
     const origStart = clip.start;
     const startRow = getRows().find((r) => r.track === track);
     let minStart = origStart;
     for (const st of starts.values()) minStart = Math.min(minStart, st);
     let moved = false;
+    let dt = 0;
     let target = { start: origStart, trackId: track.id };
     const move = (ev) => {
       const pps = getPps();
@@ -316,14 +320,29 @@ export function createTimelineDrag(ctx, env) {
         render();
         const clipEls = getClipEls();
         nodes = moving.map((mid) => clipEls.get(mid)?.node).filter(Boolean);
-        drag.cls = 'dragging';
         player.pause();
-        nodes.forEach((n) => n.classList.add('dragging'));
+        if (copying) {
+          drag.cls = '';
+          tracksEl.classList.add('tl-copying');
+          ghosts = nodes.map((n) => {
+            const ghost = n.cloneNode(true);
+            ghost.removeAttribute('data-id');
+            ghost.setAttribute('aria-hidden', 'true');
+            ghost.classList.remove('selected', 'dragging');
+            ghost.classList.add('copying', 'copy-ghost', 'dragging');
+            n.parentElement?.append(ghost);
+            return { ghost, id: n.dataset.id };
+          });
+        } else {
+          drag.cls = 'dragging';
+          nodes.forEach((n) => n.classList.add('dragging'));
+        }
       }
       let start = origStart + ((p.x - p0.x) / pps) * US;
       start = Math.max(origStart - minStart, start); // keep the group at or after 0
       let snapAt = null;
-      if (store.toggles.snap !== ev.altKey && !isAutoScrolling()) {
+      const shouldSnap = copying ? store.toggles.snap : store.toggles.snap !== ev.altKey;
+      if (shouldSnap && !isAutoScrolling()) {
         const s = T.snapRange(start, clip.duration, points, snapThreshold());
         if (s.snapped) {
           start = s.start;
@@ -332,7 +351,7 @@ export function createTimelineDrag(ctx, env) {
       }
       start = Math.max(0, Math.round(start));
       showSnap(snapAt);
-      const dt = start - origStart;
+      dt = start - origStart;
       let dy = 0;
       insertLine.hidden = true;
       const dropT = moving.length === 1 ? dropTarget(kind, p.y) : null;
@@ -341,8 +360,8 @@ export function createTimelineDrag(ctx, env) {
         target = { start, trackId: dropT.row.track.id };
         if (dropT.row.track.main && store.toggles.ripple) {
           // Show where the clip will be inserted.
-          const idx = T.mainInsertIndex(store.project, start, id);
-          const others = dropT.row.track.clips.filter((c) => c.id !== id);
+          const idx = T.mainInsertIndex(store.project, start, copying ? null : id);
+          const others = copying ? dropT.row.track.clips : dropT.row.track.clips.filter((c) => c.id !== id);
           const at = idx < others.length ? others[idx].start : others.length ? T.clipEnd(others[others.length - 1]) : 0;
           insertLine.hidden = false;
           Object.assign(insertLine.style, { transform: `translateX(${timeToX(at)}px)`, top: `${dropT.row.y - 2}px`, height: `${dropT.row.h + 4}px`, width: '' });
@@ -355,10 +374,18 @@ export function createTimelineDrag(ctx, env) {
       } else {
         target = { start, trackId: track.id };
       }
-      for (const n of nodes) {
-        const st = starts.get(n.dataset.id);
-        if (st === undefined) continue;
-        n.style.transform = `translate(${timeToX(st + dt)}px, ${n.dataset.id === id ? dy : 0}px)`;
+      if (copying) {
+        for (const g of ghosts) {
+          const st = starts.get(g.id);
+          if (st === undefined) continue;
+          g.ghost.style.transform = `translate(${timeToX(st + dt)}px, ${g.id === id ? dy : 0}px)`;
+        }
+      } else {
+        for (const n of nodes) {
+          const st = starts.get(n.dataset.id);
+          if (st === undefined) continue;
+          n.style.transform = `translate(${timeToX(st + dt)}px, ${n.dataset.id === id ? dy : 0}px)`;
+        }
       }
     };
     const up = () => {
@@ -369,8 +396,53 @@ export function createTimelineDrag(ctx, env) {
       insertLine.hidden = true;
       drag = null;
       stopAutoScroll();
+      tracksEl.classList.remove('tl-copying');
+      ghosts.forEach((g) => g.ghost.remove());
       nodes.forEach((n) => n.classList.remove('dragging'));
       if (!moved) return;
+      if (copying) {
+        let createdIds = [];
+        const label = moving.length > 1 ? 'Duplicate clips' : 'Duplicate clip';
+        const ok = store.update(label, (proj) => {
+          if (moving.length === 1) {
+            const found = T.findClip(proj, id);
+            if (!found || found.track.locked) return false;
+            const copy = structuredClone(found.clip);
+            copy.id = uid('c');
+            copy.start = Math.max(0, Math.round(target.start));
+            delete copy.group;
+            let added;
+            if (target.newTrackAt !== undefined) {
+              const dest = T.addTrack(proj, found.track.kind, target.newTrackAt);
+              added = T.addClip(proj, copy, { ...store.opts, ripple: false, main: false, trackId: dest.id });
+            } else {
+              const dest = target.trackId ? T.findTrack(proj, target.trackId) : found.track;
+              if (dest && dest.main) {
+                added = T.addClip(proj, copy, { ...store.opts, main: true });
+              } else {
+                const trackId = dest && !dest.locked && T.trackAccepts(dest, copy) ? dest.id : found.track.id;
+                added = T.addClip(proj, copy, { ...store.opts, ripple: false, main: false, trackId });
+              }
+            }
+            if (added?.clip) createdIds = [added.clip.id];
+            return createdIds.length > 0;
+          }
+          const clips = [];
+          for (const tr of proj.tracks) {
+            if (tr.locked) continue;
+            for (const c of tr.clips) {
+              if (starts.has(c.id)) clips.push({ ...structuredClone(c), _main: Boolean(tr.main), _track: tr.id });
+            }
+          }
+          if (!clips.length) return false;
+          const created = T.pasteClips(proj, clips, Math.max(0, Math.round(minStart + dt)), { ...store.opts, keepTracks: true });
+          createdIds = created.filter(Boolean).map((c) => c.id);
+          return createdIds.length > 0;
+        });
+        if (ok && createdIds.length) store.select(createdIds);
+        else if (!ok) render(true);
+        return;
+      }
       const ok = store.update(moving.length > 1 ? 'Move clips' : 'Move clip', (proj) => T.moveClip(proj, id, target, { ...store.opts, with: moving }));
       if (!ok) render(true);
     };

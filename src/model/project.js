@@ -15,6 +15,7 @@
  *   transcript?: { words: [{ text, start, end }], language }  // timed words of the speech
  *   bins?: [{ id, name, parent }]  // media bin folders; asset.folder points at one (model/bins.js)
  *   fonts?: [{ id, family, name, hash, ext, mime, size }]   // uploaded fonts
+ *   favoriteColors: [string]   // saved lowercase #rrggbb color swatches (max 16)
  *   timelineId?, timelines?: [{ id, name, ...contents }]   // more timelines sharing the media (model/timelines.js)
  * }
  * Track = { id, kind: 'video'|'audio'|'text'|'effect'|'filter'|'adjust', main?, locked, hidden, muted, solo?, name?, size?, clips: [Clip] }
@@ -80,6 +81,9 @@ export const CLIP_LABELS = ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 
 
 /** Marker colors offered in the marker editor (the first is the default). */
 export const MARKER_COLORS = ['#f5b83d', '#f05d5e', '#4fc27d', '#4f8ff7', '#a46cf0', '#3ec6e0', '#f27fc0', '#e6e6e6'];
+
+/** Maximum number of unique saved favorite colors per project. */
+export const MAX_FAVORITE_COLORS = 16;
 
 /** Lane heights a track can be set to. */
 export const TRACK_SIZES = ['small', 'medium', 'large'];
@@ -169,6 +173,7 @@ export function createProject({ name = 'Untitled project', ratio = '16:9' } = {}
     assets: {},
     tracks: [makeTrack('video', { main: true })],
     markers: [],
+    favoriteColors: [],
     cover: null,
   };
 }
@@ -727,6 +732,7 @@ export function normalizeProject(raw) {
     assets,
     tracks,
     markers,
+    favoriteColors: normFavoriteColors(raw.favoriteColors),
     ...(range ? { range } : {}),
     ...(guides && (guides.v.length || guides.h.length) ? { guides } : {}),
     ...(transcriptWords.length ? { transcript: { words: transcriptWords, language: str(raw.transcript.language, 'auto').slice(0, 12) } } : {}),
@@ -795,6 +801,21 @@ function normFonts(list) {
     });
   }
   return fonts.length ? { fonts } : {};
+}
+
+function normFavoriteColors(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue;
+    const v = raw.trim().toLowerCase();
+    if (!/^#[0-9a-f]{6}$/.test(v) || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+    if (out.length >= MAX_FAVORITE_COLORS) break;
+  }
+  return out;
 }
 
 /** Summary stored in the project index for the home screen. */

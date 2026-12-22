@@ -95,6 +95,16 @@ function compareMatteOutputs(a, b) {
   return { maxAbs, meanAbs: sumAbs / a.length, badRatio: bad / a.length };
 }
 
+function getRecurrentFetches(session, includeState = true) {
+  const outs = Array.isArray(session?.outputNames) ? session.outputNames : null;
+  if (!outs || !outs.includes('pha')) return null;
+  if (!includeState) return ['pha'];
+  if (outs.includes('r1o') && outs.includes('r2o') && outs.includes('r3o') && outs.includes('r4o')) {
+    return ['pha', 'r1o', 'r2o', 'r3o', 'r4o'];
+  }
+  return null;
+}
+
 function isRecurrentSession(session) {
   return Array.isArray(session?.inputNames) && session.inputNames.includes('r1i');
 }
@@ -173,7 +183,8 @@ function registerCutoutIpc({
       const feeds = recurrent
         ? { src, r1i: rec.r1, r2i: rec.r2, r3i: rec.r3, r4i: rec.r4, downsample_ratio: ds }
         : { [session.inputNames[0]]: src };
-      out = await session.run(feeds);
+      const fetches = recurrent ? getRecurrentFetches(session, false) : null;
+      out = fetches ? await session.run(feeds, fetches) : await session.run(feeds);
       if (!capture) return null;
       const phaTensor = out.pha || out[session.outputNames[0]];
       const data = phaTensor?.data;
@@ -559,7 +570,9 @@ function registerCutoutIpc({
         const feeds = recurrent
           ? { src: srcTensor, r1i: prevRec.r1, r2i: prevRec.r2, r3i: prevRec.r3, r4i: prevRec.r4, downsample_ratio: dsTensor }
           : { [session.inputNames[0]]: srcTensor };
-        out = await session.run(feeds);
+        // Skip fetching unused `fgr` (1x3xHxW float32) to avoid ~3.5 MB GPU->CPU readback per frame.
+        const fetches = recurrent ? getRecurrentFetches(session, true) : null;
+        out = fetches ? await session.run(feeds, fetches) : await session.run(feeds);
         const pha = (out.pha || out[session.outputNames[0]]).data;
         const matteBytes = sharedMatte && sharedMatte.length === plane
           ? sharedMatte

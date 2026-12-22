@@ -542,18 +542,20 @@ export function deleteClips(project, ids, opts = {}) {
  * base-track clip under the playhead) so the part before or after t goes away.
  */
 export function trimToPlayhead(project, t, side, ids, opts = {}) {
-  let targets = ids && ids.length ? ids : [];
+  let targets = ids && ids.length ? [...new Set(ids)] : [];
   if (!targets.length) {
     const main = mainTrack(project);
     const under = main?.clips.find((c) => c.start < t && clipEnd(c) > t);
     if (under) targets = [under.id];
   }
   let changed = 0;
+  let trimmedMain = null;
+  const trimmedOthers = [];
   withRipple(project, opts, () => {
     for (const id of targets) {
       const f = findClip(project, id);
       if (!f || f.track.locked) continue;
-      const { clip } = f;
+      const { clip, track } = f;
       if (!(clip.start < t && clipEnd(clip) > t)) continue;
       if (side === 'left') {
         const delta = Math.round(t - clip.start);
@@ -561,7 +563,9 @@ export function trimToPlayhead(project, t, side, ids, opts = {}) {
         windowSource(clip, delta, clip.duration);
         if (clip.keyframes) clip.keyframes = shiftKeyframes(clip.keyframes, -delta, clip.duration - delta);
         clip.duration -= delta;
-        clip.start = t;
+        clip.start = clip.start + delta;
+        if (track.main) trimmedMain = clip;
+        else trimmedOthers.push(clip);
       } else {
         const d = Math.round(t - clip.start);
         if (d < MIN_CLIP) continue;
@@ -572,6 +576,24 @@ export function trimToPlayhead(project, t, side, ids, opts = {}) {
       changed++;
     }
   });
+  // Keep stacked left-trimmed clips aligned with the rippled base-track cut point,
+  // avoiding relink double-shifts or leaving overlays stranded at the old playhead.
+  if (side === 'left' && opts.ripple && trimmedMain && trimmedOthers.length) {
+    const cutStart = Math.max(0, trimmedMain.start);
+    const touched = new Set();
+    for (const clip of trimmedOthers) {
+      if (clip.start !== cutStart) {
+        clip.start = cutStart;
+        const cur = findClip(project, clip.id);
+        if (cur) touched.add(cur.track);
+      }
+    }
+    if (touched.size) {
+      for (const track of touched) sortTrack(track);
+      resolveOverlaps(project);
+      pruneTracks(project);
+    }
+  }
   return changed;
 }
 

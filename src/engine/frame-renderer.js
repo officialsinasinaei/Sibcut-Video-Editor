@@ -247,9 +247,8 @@ export class MediaFrames {
 
 /** Frame renderer around a private compositor (export and stills). */
 export class FrameRenderer {
-  constructor(project, library, width, height, { signal, transparent = false } = {}) {
+  constructor(project, library, width, height, { signal } = {}) {
     this.project = project;
-    this.transparent = Boolean(transparent);
     this.width = width;
     this.height = height;
     const { width: pw, height: ph } = project.settings;
@@ -257,11 +256,7 @@ export class FrameRenderer {
     this.media = new MediaFrames(project, library, { signal });
     this.text = new TextCache();
     this.scale = width / pw;
-    this.compositor = new Compositor(this.canvas, {
-      resolve: (l) => this._resolve(l),
-      preserveDrawingBuffer: true,
-      transparent: this.transparent,
-    });
+    this.compositor = new Compositor(this.canvas, { resolve: (l) => this._resolve(l), preserveDrawingBuffer: true });
     this.compositor.resize(width, height, pw, ph);
   }
 

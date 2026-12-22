@@ -11,7 +11,6 @@ const { registerUpdaterIpc } = require('./updater.cjs');
 const { registerCutoutIpc } = require('./cutout-ipc.cjs');
 const { registerMatteCacheIpc } = require('./matte-cache-ipc.cjs');
 const { registerModelsIpc } = require('./models-ipc.cjs');
-const { registerRenderCacheIpc } = require('./render-cache.cjs');
 const {
   parseLaunchArgs,
   createLaunchCoordinator,
@@ -376,7 +375,6 @@ function registerIpcHandlers() {
   cutoutController = registerCutoutIpc({ ipcMain, app });
   registerMatteCacheIpc({ ipcMain, app });
   registerModelsIpc({ ipcMain, app });
-  registerRenderCacheIpc({ ipcMain, app, getMediaHandlers: () => mediaHandlers });
 
   ipcMain.handle('sibcut:launch-consume-pending', () => {
     const pending = launchCoordinator.consumePending();

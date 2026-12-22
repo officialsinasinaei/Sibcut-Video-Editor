@@ -43,9 +43,9 @@ export async function prepareExportRenderer(
   library,
   width,
   height,
-  { signal, requireGl = false, beforeAssets, transparent = false } = {},
+  { signal, requireGl = false, beforeAssets } = {},
 ) {
-  const renderer = new FrameRenderer(project, library, width, height, { signal, transparent });
+  const renderer = new FrameRenderer(project, library, width, height, { signal });
   const gl = renderer.compositor?.gl ?? null;
   if (requireGl && !gl) {
     await renderer.dispose().catch(() => {});
@@ -203,7 +203,6 @@ export async function runExportSession({
   total,
   phase = 'video',
   requireGl = false,
-  transparent = false,
   started = performance.now(),
   signal,
   onProgress,
@@ -225,7 +224,6 @@ export async function runExportSession({
     const prepared = await prepareExportRenderer(project, library, width, height, {
       signal,
       requireGl,
-      transparent,
       beforeAssets,
     });
     renderer = prepared.renderer;

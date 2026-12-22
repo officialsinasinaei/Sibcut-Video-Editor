@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { trimClip, trimBounds, splitClip, splitAt, mainTrack, addClip, MIN_CLIP, sourceTimeAt } from '../src/model/timeline.js';
+import { trimClip, trimBounds, trimToPlayhead, splitClip, splitAt, mainTrack, addClip, MIN_CLIP, sourceTimeAt, clipEnd } from '../src/model/timeline.js';
+import { createActions } from '../src/ui/actions.js';
 import { valueAt } from '../src/model/keyframes.js';
 import { fixture, clip, onMain, spans, trackOf, s } from './helpers.js';
 
@@ -220,5 +221,174 @@ describe('splitAt', () => {
     const made = splitAt(p, s(2), [t.id]);
     expect(made).toHaveLength(1);
     expect(mainTrack(p).clips).toHaveLength(1);
+  });
+});
+
+describe('trimToPlayhead', () => {
+  it('trims all selected stacked clips left with ripple ON and keeps them aligned to the base cut', () => {
+    const p = fixture();
+    const [m0, m1, m2] = onMain(p, clip('video', 0, 2), clip('video', 2, 6, { in: s(1) }), clip('video', 8, 2));
+    const overlay = clip('video', 2, 6, { in: s(0.5) });
+    const text = clip('text', 1, 8, { text: 'Caption' });
+    const audio = clip('audio', 2, 6, { in: s(0) });
+    addClip(p, overlay, RIPPLE);
+    addClip(p, text, RIPPLE);
+    addClip(p, audio, RIPPLE);
+
+    const changed = trimToPlayhead(p, s(4), 'left', [m1.id, overlay.id, text.id, audio.id], RIPPLE);
+
+    expect(changed).toBe(4);
+    expect([m0.start, m1.start, m1.duration, m2.start]).toEqual([0, s(2), s(4), s(6)]);
+    expect([overlay.start, overlay.duration, overlay.in]).toEqual([s(2), s(4), s(2.5)]);
+    expect([text.start, text.duration]).toEqual([s(2), s(5)]);
+    expect([audio.start, audio.duration, audio.in]).toEqual([s(2), s(4), s(2)]);
+    expect(m1.in).toBe(s(3));
+  });
+
+  it('does not double-shift overlays when closing a pre-existing gap on the main track', () => {
+    const p = fixture();
+    const [, m1] = onMain(p, clip('video', 0, 2), clip('video', 4, 6));
+    const overlay = clip('video', 4, 6);
+    addClip(p, overlay, FREE);
+
+    const changed = trimToPlayhead(p, s(6), 'left', [m1.id, overlay.id], RIPPLE);
+
+    expect(changed).toBe(2);
+    expect([m1.start, m1.duration]).toEqual([s(2), s(4)]);
+    expect([overlay.start, overlay.duration]).toEqual([s(2), s(4)]);
+  });
+
+  it('clamps aligned stacked clips safely to >= 0 at the start of the timeline', () => {
+    const p = fixture();
+    const [m] = onMain(p, clip('video', 0, 8));
+    const overlay = clip('video', 0, 8);
+    const text = clip('text', 1, 6);
+    addClip(p, overlay, RIPPLE);
+    addClip(p, text, RIPPLE);
+
+    const changed = trimToPlayhead(p, s(3), 'left', [m.id, overlay.id, text.id], RIPPLE);
+
+    expect(changed).toBe(3);
+    expect([m.start, m.duration]).toEqual([0, s(5)]);
+    expect([overlay.start, overlay.duration]).toEqual([0, s(5)]);
+    expect([text.start, text.duration]).toEqual([0, s(4)]);
+  });
+
+  it('trims all selected stacked clips left with ripple OFF and leaves them at the playhead', () => {
+    const p = fixture();
+    const [m] = onMain(p, clip('video', 0, 6));
+    const overlay = clip('video', 1, 5);
+    const text = clip('text', 0, 6);
+    const audio = clip('audio', 0, 6);
+    addClip(p, overlay, FREE);
+    addClip(p, text, FREE);
+    addClip(p, audio, FREE);
+
+    const changed = trimToPlayhead(p, s(2), 'left', [m.id, overlay.id, text.id, audio.id], FREE);
+
+    expect(changed).toBe(4);
+    expect([m.start, m.duration]).toEqual([s(2), s(4)]);
+    expect([overlay.start, overlay.duration]).toEqual([s(2), s(4)]);
+    expect([text.start, text.duration]).toEqual([s(2), s(4)]);
+    expect([audio.start, audio.duration]).toEqual([s(2), s(4)]);
+  });
+
+  it('trims all selected stacked clips right with ripple ON and OFF', () => {
+    const run = (opts) => {
+      const p = fixture();
+      const [m0, m1] = onMain(p, clip('video', 0, 6), clip('video', 6, 2));
+      const overlay = clip('video', 1, 5);
+      const text = clip('text', 2, 6);
+      const audio = clip('audio', 0, 6);
+      const tailOverlay = clip('video', 6, 2);
+      addClip(p, overlay, opts);
+      addClip(p, text, opts);
+      addClip(p, audio, opts);
+      addClip(p, tailOverlay, opts);
+
+      const changed = trimToPlayhead(p, s(4), 'right', [m0.id, overlay.id, text.id, audio.id], opts);
+      return { changed, m0, m1, overlay, text, audio, tailOverlay };
+    };
+
+    const rippled = run(RIPPLE);
+    expect(rippled.changed).toBe(4);
+    expect(clipEnd(rippled.m0)).toBe(s(4));
+    expect(clipEnd(rippled.overlay)).toBe(s(4));
+    expect(clipEnd(rippled.text)).toBe(s(4));
+    expect(clipEnd(rippled.audio)).toBe(s(4));
+    expect(rippled.m1.start).toBe(s(4));
+    expect(rippled.tailOverlay.start).toBe(s(4));
+
+    const free = run(FREE);
+    expect(free.changed).toBe(4);
+    expect(clipEnd(free.m0)).toBe(s(4));
+    expect(clipEnd(free.overlay)).toBe(s(4));
+    expect(clipEnd(free.text)).toBe(s(4));
+    expect(clipEnd(free.audio)).toBe(s(4));
+    expect(free.m1.start).toBe(s(6));
+    expect(free.tailOverlay.start).toBe(s(6));
+  });
+
+  it('skips locked tracks and clips that do not span the playhead', () => {
+    const p = fixture();
+    const [m] = onMain(p, clip('video', 0, 6));
+    const lockedOverlay = clip('video', 0, 6);
+    const text = clip('text', 0, 6);
+    const later = clip('audio', 5, 2);
+    addClip(p, lockedOverlay, FREE);
+    addClip(p, text, FREE);
+    addClip(p, later, FREE);
+    trackOf(p, lockedOverlay.id).locked = true;
+
+    const changed = trimToPlayhead(p, s(2), 'left', [m.id, lockedOverlay.id, text.id, later.id], RIPPLE);
+
+    expect(changed).toBe(2);
+    expect([m.start, m.duration]).toEqual([0, s(4)]);
+    expect([text.start, text.duration]).toEqual([0, s(4)]);
+    expect([lockedOverlay.start, lockedOverlay.duration]).toEqual([0, s(6)]);
+    expect([later.start, later.duration]).toEqual([s(5), s(2)]);
+  });
+
+  it('seeks playhead to the new cut point on deleteLeft with ripple ON for single and multiple stacked clips', () => {
+    const makeStore = (project, selectedIds, time, ripple) => {
+      const store = {
+        project,
+        selectedIds,
+        time,
+        toggles: { ripple, linkOverlays: true },
+        opts: { ripple, linkOverlays: true },
+        update(_label, fn) {
+          return fn(this.project);
+        },
+        seek(t) {
+          this.time = t;
+        },
+      };
+      return store;
+    };
+
+    // Multiple stacked clips with a non-spanning clip listed first in selection.
+    const p1 = fixture();
+    const [, m1] = onMain(p1, clip('video', 0, 2), clip('video', 2, 6));
+    const o1 = clip('video', 2, 6);
+    const later = clip('text', 10, 2);
+    addClip(p1, o1, RIPPLE);
+    addClip(p1, later, RIPPLE);
+    const store1 = makeStore(p1, [later.id, o1.id, m1.id], s(5), true);
+    createActions({ store: store1 }).deleteLeft();
+    expect(m1.start).toBe(s(2));
+    expect(o1.start).toBe(s(2));
+    expect(store1.time).toBe(s(2));
+
+    // Ripple OFF leaves playhead at the cut point.
+    const p2 = fixture();
+    const [, m2] = onMain(p2, clip('video', 0, 2), clip('video', 2, 6));
+    const o2 = clip('video', 2, 6);
+    addClip(p2, o2, FREE);
+    const store2 = makeStore(p2, [m2.id, o2.id], s(5), false);
+    createActions({ store: store2 }).deleteLeft();
+    expect(m2.start).toBe(s(5));
+    expect(o2.start).toBe(s(5));
+    expect(store2.time).toBe(s(5));
   });
 });

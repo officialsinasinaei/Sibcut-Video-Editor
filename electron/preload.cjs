@@ -77,7 +77,6 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     getCapabilities: () => ipcRenderer.invoke('sibcut:ffmpeg-capabilities'),
     showSaveDialog: (options) => ipcRenderer.invoke('sibcut:ffmpeg-save-dialog', options),
     proxyTempPath: (fileName) => ipcRenderer.invoke('sibcut:ffmpeg-proxy-temp-path', fileName),
-    renderCachePath: (projectId, fileName) => ipcRenderer.invoke('sibcut:render-cache-path', { projectId, fileName }),
     start: (options) => ipcRenderer.invoke('sibcut:ffmpeg-start', options),
     writeVideo: (sessionId, chunk, progress) => ipcRenderer.invoke('sibcut:ffmpeg-write-video', { sessionId, chunk, progress }),
     writeAudio: (sessionId, chunk, progress) => ipcRenderer.invoke('sibcut:ffmpeg-write-audio', { sessionId, chunk, progress }),

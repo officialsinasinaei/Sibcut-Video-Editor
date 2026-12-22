@@ -21,6 +21,9 @@ import { maskEdit } from './mask-edit-state.js';
 import { proxyMode, canProxy } from '../model/proxy.js';
 import { createRemovalOverlay } from './removal-overlay.js';
 import { removeEdit } from './remove-edit-state.js';
+import { getCutoutClipProgress, onCutoutProgress, clipNeedsPersonMatte } from '../engine/cutout.js';
+import { collectCutoutVideoLayers } from '../engine/playback-scheduler.js';
+import { allClipsDeep } from '../model/compound.js';
 import '../styles/player-tools.css';
 import '../styles/proxy.css';
 
@@ -40,6 +43,31 @@ export function createPlayerView(ctx) {
   const rulerLeft = h('canvas.player-ruler.left', { 'aria-hidden': 'true', hidden: true });
   const rulerCorner = h('div.player-ruler-corner', { hidden: true });
   const zoomBadge = h('span.player-zoom-badge', { hidden: true });
+  const cutoutFill = h('span.cutout-pill-fill');
+  const cutoutBar = h('div.cutout-pill-bar', cutoutFill);
+  const cutoutLabel = h('span.cutout-pill-label');
+  const cutoutMeta = h('span.cutout-pill-meta');
+  const cutoutCancelBtn = h('button.btn.small.ghost.cutout-pill-btn', { type: 'button' }, 'Cancel');
+  const cutoutPlayBtn = h('button.btn.small.primary.cutout-pill-btn', { type: 'button' }, 'Play anyway');
+  const cutoutActions = h('div.cutout-pill-actions', { hidden: true }, cutoutCancelBtn, cutoutPlayBtn);
+  const cutoutPill = h('div.player-cutout-pill', {
+    hidden: true,
+    role: 'status',
+    'aria-live': 'polite',
+    'data-mode': 'baking',
+  },
+    h('div.cutout-pill-top', cutoutLabel, cutoutMeta),
+    cutoutBar,
+    cutoutActions,
+  );
+  cutoutCancelBtn.addEventListener('click', () => {
+    player.cancelWaitingForCutout?.();
+    announce('Canceled waiting for cutout cache');
+  });
+  cutoutPlayBtn.addEventListener('click', () => {
+    player.playAnyway?.();
+    announce('Playing before cutout cache is ready');
+  });
   // Guides sit above the transform overlay so they can be grabbed.
   const guidesHost = h('div.player-guides-host', guidesLayer);
   const stage = h('div.player-stage', {
@@ -50,7 +78,7 @@ export function createPlayerView(ctx) {
     // No data-own-arrows: arrows nudge a selected clip (the keydown handler below
     // stops them), and otherwise step frames as anywhere else.
     'data-space-plays': '',
-  }, frame, decor, overlay, guidesHost, rulerTop, rulerLeft, rulerCorner, zoomBadge);
+  }, frame, decor, overlay, guidesHost, rulerTop, rulerLeft, rulerCorner, zoomBadge, cutoutPill);
   const unsupported = player.supported ? null : h('div.player-unsupported', icon('alert', 24), h('p', 'Preview needs WebGL2, which this browser does not provide.'));
   if (unsupported) stage.append(unsupported);
 
@@ -776,11 +804,86 @@ export function createPlayerView(ctx) {
     ctx.timeline?.dropPayload?.(e.dataTransfer.getData('application/x-video-studio'), { start: store.time });
   });
 
+  const etaState = { key: '', lastDone: 0, lastAt: 0, rateEma: 0, etaSec: 0 };
+  const formatEta = (sec) => {
+    const s = Math.max(1, Math.round(sec));
+    if (s < 60) return `~${s}s`;
+    const m = Math.floor(s / 60);
+    return `~${m}m ${s % 60}s`;
+  };
+  const activeCutoutProgress = () => {
+    const fps = store.fps || 30;
+    const assets = store.project?.assets || {};
+    const atPlayhead = collectCutoutVideoLayers(evaluate(store.project, player.time));
+    for (const item of atPlayhead) {
+      const asset = player.previewAsset ? player.previewAsset(item.asset) : item.asset;
+      const prog = getCutoutClipProgress(item.clip, asset, fps);
+      if (prog && prog.status !== 'ready' && (player.waitingForCutout || prog.status === 'analyzing' || prog.bakeState === 'baking')) {
+        return { key: `${item.clip.id}|${asset?.id || ''}`, prog };
+      }
+    }
+    const all = allClipsDeep({ tracks: store.project?.tracks || [] }, { includeDisabled: false });
+    for (const c of all) {
+      if (c.type !== 'video' || !clipNeedsPersonMatte(c) || !c.assetId || !assets[c.assetId]) continue;
+      const asset = player.previewAsset ? player.previewAsset(assets[c.assetId]) : assets[c.assetId];
+      const prog = getCutoutClipProgress(c, asset, fps);
+      if (prog && prog.status !== 'ready' && (prog.status === 'analyzing' || prog.bakeState === 'baking') && prog.bakeState !== 'canceled') {
+        return { key: `${c.id}|${asset?.id || ''}`, prog };
+      }
+    }
+    return null;
+  };
+  const syncCutoutPill = () => {
+    const waiting = Boolean(player.waitingForCutout);
+    const active = activeCutoutProgress();
+    if (!waiting && !active) {
+      cutoutPill.hidden = true;
+      etaState.key = '';
+      etaState.rateEma = 0;
+      etaState.etaSec = 0;
+      return;
+    }
+    const prog = active?.prog || { status: 'pending', done: 0, total: 0, fraction: 0, bakeState: 'baking' };
+    const key = active?.key || '';
+    const done = prog.done || 0;
+    const total = prog.total || 0;
+    const pct = prog.status === 'ready' ? 100 : Math.max(0, Math.min(100, Math.round((prog.fraction || 0) * 100)));
+    const now = performance.now();
+    if (key !== etaState.key || done < etaState.lastDone) {
+      etaState.key = key;
+      etaState.lastDone = done;
+      etaState.lastAt = now;
+      etaState.rateEma = 0;
+      etaState.etaSec = 0;
+    } else if (done > etaState.lastDone && now > etaState.lastAt) {
+      const dt = (now - etaState.lastAt) / 1000;
+      if (dt >= 0.08) {
+        const inst = (done - etaState.lastDone) / dt;
+        etaState.rateEma = etaState.rateEma > 0 ? etaState.rateEma * 0.7 + inst * 0.3 : inst;
+        etaState.lastDone = done;
+        etaState.lastAt = now;
+        etaState.etaSec = total > done && etaState.rateEma > 0 ? (total - done) / etaState.rateEma : 0;
+      }
+    }
+    cutoutPill.hidden = false;
+    cutoutPill.dataset.mode = waiting ? 'waiting' : 'baking';
+    cutoutLabel.textContent = waiting ? 'Waiting for Cutout cache…' : 'Caching cutout…';
+    const parts = [`${pct}%`];
+    if (total > 0) parts.push(`${done}/${total}`);
+    const etaSec = typeof prog.etaSec === 'number' && Number.isFinite(prog.etaSec) && prog.etaSec > 0
+      ? prog.etaSec
+      : etaState.etaSec;
+    if (etaSec > 0 && done > 0 && done < total) parts.push(formatEta(etaSec));
+    cutoutMeta.textContent = parts.join(' · ');
+    cutoutFill.style.width = `${pct}%`;
+    cutoutActions.hidden = !waiting;
+  };
   const onPlay = ({ playing }) => {
     playBtn.replaceChildren(icon(playing ? 'pause' : 'play', 20));
     playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
     playBtn.setAttribute('data-tip', playing ? 'Pause' : 'Play');
     drawOverlay();
+    syncCutoutPill();
   };
   const onFrame = () => {
     updateTime();
@@ -792,6 +895,9 @@ export function createPlayerView(ctx) {
     store.on('change', syncProxyBtn),
     player.on('play', onPlay),
     player.on('frame', onFrame),
+    player.on('cutout-wait', syncCutoutPill),
+    onCutoutProgress(syncCutoutPill),
+    store.on('time', syncCutoutPill),
     store.on('select', drawOverlay),
     maskEdit.on('change', drawOverlay),
     removeEdit.on('change', drawOverlay),
@@ -807,9 +913,11 @@ export function createPlayerView(ctx) {
         relayout();
       } else drawOverlay();
       renderTimelineName();
+      syncCutoutPill();
     }),
   ];
   updateTime();
+  syncCutoutPill();
 
   return {
     el,

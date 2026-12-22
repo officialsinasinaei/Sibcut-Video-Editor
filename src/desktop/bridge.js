@@ -34,13 +34,6 @@ export function getFfmpegExportBridge() {
   return getDesktopBridge()?.ffmpegExport ?? null;
 }
 
-/** Auto-managed, playback-allowed output path for Render in place (desktop only). */
-export async function renderCachePath(projectId, fileName) {
-  const fn = getFfmpegExportBridge()?.renderCachePath;
-  if (typeof fn !== 'function') throw new Error('Render in place is only available in the desktop app.');
-  return fn(String(projectId || 'project'), String(fileName || 'render.webm'));
-}
-
 export function getExportStreamBridge() {
   return getDesktopBridge()?.exportStream ?? null;
 }

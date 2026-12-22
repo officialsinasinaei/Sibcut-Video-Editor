@@ -751,6 +751,14 @@ export class PlaybackScheduler {
     }, delayMs);
   }
 
+  /** Ensure background cutout baking is running without aborting an already-active bake. */
+  ensureBgPreanalyze(delayMs = 0) {
+    const h = this.host;
+    if (h.disposed || h.playing || h.state === 'scrubbing' || !h.compositor) return;
+    if (this._activeBakeKey) return;
+    this.scheduleBgPreanalyze(delayMs);
+  }
+
   _maybeScheduleBgAfterUrgent() {
     const h = this.host;
     if (h.disposed || h.playing || h.state === 'scrubbing' || !h.compositor) return;
@@ -857,6 +865,21 @@ export class PlaybackScheduler {
       }
       const ordered = [...atPlayhead, ...rest];
 
+      const yieldEventLoop = (() => {
+        if (typeof MessageChannel === 'function') {
+          return () => new Promise((r) => {
+            const ch = new MessageChannel();
+            ch.port1.onmessage = () => {
+              ch.port1.close();
+              ch.port2.close();
+              r();
+            };
+            ch.port2.postMessage(null);
+          });
+        }
+        return () => new Promise((r) => setTimeout(r, 0));
+      })();
+
       const bakeSpan = async (clip, asset, layer, mFps, diskKey, fromIdx, toIdx) => {
         for (let mIdx = fromIdx; mIdx <= toIdx; mIdx++) {
           if (shouldStop()) {
@@ -919,7 +942,7 @@ export class PlaybackScheduler {
             height: asset.height || snap.canvas.height,
             priority: 'background',
           });
-          await new Promise((r) => setTimeout(r, 1));
+          await yieldEventLoop();
         }
         return true;
       };

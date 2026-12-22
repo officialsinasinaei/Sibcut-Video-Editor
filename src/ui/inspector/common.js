@@ -12,6 +12,7 @@ import { findClip } from '../../model/timeline.js';
 import { valueAt, keyIndexAt, baseValue } from '../../model/keyframes.js';
 import { sliderField, colorField, switchField, section, fitTabs } from '../controls.js';
 import { menuButton } from '../menu.js';
+import { favoriteColorsRow } from './favorite-colors.js';
 
 let seq = 0;
 export const uidFor = (p) => `insp-${p}-${++seq}`;
@@ -243,8 +244,16 @@ export function slider(view, { label, min, max, step = 1, unit = '', decimals, g
   return field;
 }
 
-export function color(view, { label, get, set }) {
+export function color(view, { label, get, set, favorites = false }) {
   const field = colorField({ label, value: get(view.clip), onInput: (v, final) => set(v, final) });
+  const fav = favorites
+    ? favoriteColorsRow({
+      store: view.store,
+      getColor: () => (view.clip ? get(view.clip) : ''),
+      onPick: (hex) => set(hex, true),
+    })
+    : null;
+  if (fav) field.el.append(fav.el);
   let last = get(view.clip);
   view.bind(() => {
     const clip = view.clip;
@@ -254,6 +263,7 @@ export function color(view, { label, get, set }) {
       last = v;
       field.set(v);
     }
+    fav?.sync();
   });
   return field;
 }

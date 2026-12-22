@@ -5,7 +5,7 @@
  * same for the on-screen player and the offscreen exporter.
  */
 import {
-  QUAD_VS, FULL_VS, LAYER_FS, COPY_FS, UNPREMULTIPLY_FS, BLUR_FS, GRADE_FS, BLEND_FS, PLACE_FS, BLEND_MODE_INDEX,
+  QUAD_VS, FULL_VS, LAYER_FS, COPY_FS, BLUR_FS, GRADE_FS, BLEND_FS, PLACE_FS, BLEND_MODE_INDEX,
   transitionShader,
 } from './shaders.js';
 import { FILTERS } from '../model/catalog.js';
@@ -124,21 +124,10 @@ export class Compositor {
    * @param canvas HTMLCanvasElement or OffscreenCanvas
    * @param resolve (layer) => { key, source, width, height, version?, dynamic?, natural?, between? } | null
    */
-  constructor(canvas, { resolve, preserveDrawingBuffer = false, transparent = false } = {}) {
+  constructor(canvas, { resolve, preserveDrawingBuffer = false } = {}) {
     this.canvas = canvas;
     this.resolve = resolve;
-    // transparent: keep the frame's alpha (Render in place / alpha exports). The
-    // drawing buffer then holds straight (unpremultiplied) RGBA for readback.
-    this.transparent = Boolean(transparent);
-    const gl = canvas.getContext('webgl2', {
-      alpha: this.transparent,
-      antialias: false,
-      depth: false,
-      stencil: false,
-      premultipliedAlpha: !this.transparent,
-      preserveDrawingBuffer,
-      powerPreference: 'high-performance',
-    });
+    const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer, powerPreference: 'high-performance' });
     if (!gl) throw new Error('WebGL2 is not available');
     this.gl = gl;
     this.programs = new Map();
@@ -837,11 +826,6 @@ export class Compositor {
     const bg = settings.background || { type: 'color', color: '#000000' };
     const acc = this._target('acc0');
     this._into(acc);
-    if (this.transparent) {
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      return;
-    }
     const rgb = hexToRgbInto(bg.color, this._rgb || (this._rgb = [0, 0, 0]));
     if (bg.type !== 'blur') {
       gl.clearColor(rgb[0], rgb[1], rgb[2], 1);
@@ -999,14 +983,7 @@ export class Compositor {
     // Present.
     this._into(null);
     gl.disable(gl.BLEND);
-    if (this.transparent) {
-      const p = this._use(this._program('unpremultiply', FULL_VS, UNPREMULTIPLY_FS));
-      this._bindTex(0, acc.tex);
-      this._seti(p, 'u_tex', 0);
-      this._fullPass(p);
-    } else {
-      this._copy(acc.tex);
-    }
+    this._copy(acc.tex);
     this._gcTextures();
     return true;
   }

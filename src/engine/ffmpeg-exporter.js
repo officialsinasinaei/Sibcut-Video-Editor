@@ -13,10 +13,8 @@ import {
   CONTAINERS,
   DEFAULT_SETTINGS,
   frameCount,
-  isProresCodec,
   outputSize,
   safeFileName,
-  supportsAlpha,
   videoBitrate,
 } from './export-spec.js';
 import {
@@ -145,7 +143,6 @@ async function runFfmpegFrameSession({
   beforeFrames,
   onProgress,
   signal,
-  transparent = false,
 }) {
   checkAbort(signal);
   const startResult = await bridge.start(startOptions);
@@ -161,7 +158,6 @@ async function runFfmpegFrameSession({
     total,
     phase,
     requireGl: true,
-    transparent,
     signal,
     onProgress,
     onAbort: () => { bridge.cancel(sessionId).catch(() => {}); },
@@ -269,11 +265,7 @@ export async function exportProxyWithFfmpeg(project, library, { fileName = 'capt
 async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outputPath, { onProgress, signal }) {
   const container = CONTAINERS[s.format];
   if (!container) throw new Error(`Unknown format ${s.format}`);
-  const alphaCodec = supportsAlpha(s.format, s.codec);
-  if (!container.video.includes(s.codec) && !alphaCodec) throw new Error(`${s.codec} cannot go in ${container.label}`);
-  // Alpha output: transparent canvas + straight-alpha readback, yuva* encode.
-  const alpha = Boolean(s.alpha) && alphaCodec;
-  const forceSoftware = alpha && s.codec === 'vp9';
+  if (!container.video.includes(s.codec)) throw new Error(`${s.codec} cannot go in ${container.label}`);
 
   const fps = s.fps;
   const { width, height } = outputSize(project.settings.width, project.settings.height, s.resolution);
@@ -282,7 +274,7 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
   const sampleRate = Number(s.sampleRate) > 0 ? Math.round(Number(s.sampleRate)) : 48000;
   const channels = Number(s.channels) > 0 ? Math.round(Number(s.channels)) : 2;
   const hasAudio = Boolean(s.includeAudio && audibleClips(project).length);
-  const bitDepth = (isProresCodec(s.codec) || Number(s.bitDepth) === 10) ? 10 : 8;
+  const bitDepth = (s.codec === 'prores' || s.codec === 'prores_hq' || Number(s.bitDepth) === 10) ? 10 : 8;
 
   const { res, elapsed, startResult } = await runFfmpegFrameSession({
     bridge,
@@ -293,7 +285,6 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
     fps,
     total,
     phase: 'video',
-    transparent: alpha,
     startOptions: {
       kind: 'video',
       outputPath,
@@ -307,8 +298,7 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
       crf: s.crf ?? 20,
       speedPreset: s.speedPreset || 'balanced',
       bitDepth,
-      encoderBackend: forceSoftware ? 'ffmpeg_sw' : (s.encoderBackend || 'auto'),
-      ...(alpha ? { alpha: true } : {}),
+      encoderBackend: s.encoderBackend || 'auto',
       gopSeconds: s.gopSeconds ?? 2,
       pixelFormat: 'rgba',
       flipY: true,

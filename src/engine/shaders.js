@@ -705,21 +705,6 @@ uniform float u_opacity;
 out vec4 outColor;
 void main() { outColor = texture(u_tex, v_uv) * u_opacity; }`;
 
-/**
- * Present pass for transparent (alpha) exports: the compositor works in
- * premultiplied alpha, while FFmpeg's yuva* encoders expect straight alpha.
- * Dividing here avoids dark fringes on soft cutout / mask edges.
- */
-export const UNPREMULTIPLY_FS = `#version 300 es
-precision highp float;
-in vec2 v_uv;
-uniform sampler2D u_tex;
-out vec4 outColor;
-void main() {
-  vec4 c = texture(u_tex, v_uv);
-  outColor = c.a > 0.0 ? vec4(clamp(c.rgb / max(c.a, 1e-4), 0.0, 1.0), c.a) : vec4(0.0);
-}`;
-
 /** Separable 9-tap Gaussian, used for the blurred background and blur effects. */
 export const BLUR_FS = `#version 300 es
 precision highp float;

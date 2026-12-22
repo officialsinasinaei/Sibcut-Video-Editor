@@ -26,6 +26,7 @@ import { segmented, section, colorField } from '../controls.js';
 import { createFontPicker, createWeightPicker } from '../font-picker.js';
 import { toast } from '../dialog.js';
 import { slider, color, pressButton, propSection, row, choiceGrid, tabSet, uidFor, keepFocus } from './common.js';
+import { favoriteColorsRow } from './favorite-colors.js';
 import { transformSection, blendSection } from './transform.js';
 import { bubbleTab } from './text-bubble.js';
 import { effectsTab } from './text-effects.js';
@@ -102,6 +103,7 @@ function highlightSection(view) {
     label: 'Highlight color',
     get: (c) => c.style.highlightColor,
     set: styleSetter(view, 'Highlight color', 'highlightColor'),
+    favorites: true,
   });
   let sig = '';
   const sync = () => {
@@ -275,29 +277,36 @@ function choiceRow(view, { label, options, get, set }) {
  */
 function textColorField(view) {
   const current = (c) => textColorAt(c, view.local()) || c.style.color;
+  const applyColor = (v, final) => {
+    let off = false;
+    view.edit('Text color', (c) => {
+      if (hasColorKeys(c)) {
+        const rgb = hexToRgb(v);
+        const local = Math.round(view.store.time - c.start);
+        if (local < 0 || local > c.duration) {
+          off = true;
+          return false;
+        }
+        COLOR_KEYS.forEach((k, i) => setKey(c.keyframes, k, local, rgb[i], 'linear', view.tol()));
+      } else c.style.color = v;
+    }, { key: 'style-color', final });
+    if (!off) return;
+    // A keyed color only changes with the playhead over the clip: say so and show the color again.
+    view.actions.playheadHint();
+    const c = view.clip;
+    if (c) field.set(current(c), true);
+  };
   const field = colorField({
     label: 'Color',
     value: current(view.clip),
-    onInput: (v, final) => {
-      let off = false;
-      view.edit('Text color', (c) => {
-        if (hasColorKeys(c)) {
-          const rgb = hexToRgb(v);
-          const local = Math.round(view.store.time - c.start);
-          if (local < 0 || local > c.duration) {
-            off = true;
-            return false;
-          }
-          COLOR_KEYS.forEach((k, i) => setKey(c.keyframes, k, local, rgb[i], 'linear', view.tol()));
-        } else c.style.color = v;
-      }, { key: 'style-color', final });
-      if (!off) return;
-      // A keyed color only changes with the playhead over the clip: say so and show the color again.
-      view.actions.playheadHint();
-      const c = view.clip;
-      if (c) field.set(current(c), true);
-    },
+    onInput: applyColor,
   });
+  const fav = favoriteColorsRow({
+    store: view.store,
+    getColor: () => (view.clip ? current(view.clip) : ''),
+    onPick: (hex) => applyColor(hex, true),
+  });
+  field.el.append(fav.el);
   const kfBtn = h('button.icon-btn.small.kf-btn', { type: 'button', 'aria-pressed': 'false' }, icon('keyframe', 14));
   const prev = h('button.icon-btn.small.kf-nav', { type: 'button', 'aria-label': 'Previous color keyframe', 'data-tip': 'Previous keyframe' }, icon('chevronLeft', 12));
   const next = h('button.icon-btn.small.kf-nav', { type: 'button', 'aria-label': 'Next color keyframe', 'data-tip': 'Next keyframe' }, icon('chevronRight', 12));
@@ -339,6 +348,7 @@ function textColorField(view) {
     kfBtn.classList.toggle('has-keys', st !== 'none');
     kfBtn.setAttribute('aria-label', st === 'on' ? 'Remove color keyframe' : 'Add keyframe for color');
     kfBtn.setAttribute('data-tip', st === 'on' ? 'Remove keyframe' : 'Add keyframe');
+    fav.sync();
   }, { time: true });
   return field;
 }
@@ -418,9 +428,9 @@ function basicPanel(view) {
     }),
   });
   const solid = textColorField(view);
-  const g1 = color(view, { label: 'Color 1', get: (x) => x.style.grad1, set: styleSetter(view, 'Gradient color', 'grad1') });
-  const g2 = color(view, { label: 'Color 2', get: (x) => x.style.grad2, set: styleSetter(view, 'Gradient color', 'grad2') });
-  const g3 = color(view, { label: 'Color 3', get: (x) => x.style.grad3 || x.style.grad2, set: styleSetter(view, 'Gradient color', 'grad3') });
+  const g1 = color(view, { label: 'Color 1', get: (x) => x.style.grad1, set: styleSetter(view, 'Gradient color', 'grad1'), favorites: true });
+  const g2 = color(view, { label: 'Color 2', get: (x) => x.style.grad2, set: styleSetter(view, 'Gradient color', 'grad2'), favorites: true });
+  const g3 = color(view, { label: 'Color 3', get: (x) => x.style.grad3 || x.style.grad2, set: styleSetter(view, 'Gradient color', 'grad3'), favorites: true });
   const third = pressButton(view, {
     label: 'Third color',
     iconName: 'plus',
@@ -572,7 +582,7 @@ function basicPanel(view) {
       s.strokeWidth = 0;
     },
   }, [
-    color(view, { label: 'Stroke color', get: (x) => x.style.strokeColor, set: styleSetter(view, 'Stroke color', 'strokeColor') }).el,
+    color(view, { label: 'Stroke color', get: (x) => x.style.strokeColor, set: styleSetter(view, 'Stroke color', 'strokeColor'), favorites: true }).el,
     slider(view, { label: 'Width', min: 0, max: 40, get: (x) => Math.round(x.style.strokeWidth), set: styleSetter(view, 'Stroke width', 'strokeWidth') }).el,
   ]);
   const stroke2 = toggledSection(view, 'Outer stroke', {
@@ -584,7 +594,7 @@ function basicPanel(view) {
       s.stroke2Width = 0;
     },
   }, [
-    color(view, { label: 'Outer color', get: (x) => x.style.stroke2Color, set: styleSetter(view, 'Outer stroke color', 'stroke2Color') }).el,
+    color(view, { label: 'Outer color', get: (x) => x.style.stroke2Color, set: styleSetter(view, 'Outer stroke color', 'stroke2Color'), favorites: true }).el,
     slider(view, { label: 'Width', min: 0, max: 40, get: (x) => Math.round(x.style.stroke2Width), set: styleSetter(view, 'Outer stroke width', 'stroke2Width') }).el,
   ]);
   const background = toggledSection(view, 'Background', {
@@ -596,7 +606,7 @@ function basicPanel(view) {
       s.bgOpacity = 0;
     },
   }, [
-    color(view, { label: 'Background color', get: (x) => x.style.bgColor, set: styleSetter(view, 'Background color', 'bgColor') }).el,
+    color(view, { label: 'Background color', get: (x) => x.style.bgColor, set: styleSetter(view, 'Background color', 'bgColor'), favorites: true }).el,
     slider(view, { label: 'Opacity', min: 0, max: 100, unit: '%', get: (x) => Math.round(x.style.bgOpacity * 100), set: styleSetter(view, 'Background opacity', 'bgOpacity', (v) => v / 100) }).el,
     slider(view, { label: 'Corner radius', min: 0, max: 100, hardMax: 200, get: (x) => Math.round(x.style.bgRadius), set: styleSetter(view, 'Corner radius', 'bgRadius') }).el,
   ]);
@@ -609,7 +619,7 @@ function basicPanel(view) {
       s.glowStrength = 0;
     },
   }, [
-    color(view, { label: 'Glow color', get: (x) => x.style.glowColor, set: styleSetter(view, 'Glow color', 'glowColor') }).el,
+    color(view, { label: 'Glow color', get: (x) => x.style.glowColor, set: styleSetter(view, 'Glow color', 'glowColor'), favorites: true }).el,
     slider(view, { label: 'Strength', min: 0, max: 100, get: (x) => Math.round(x.style.glowStrength), set: styleSetter(view, 'Glow strength', 'glowStrength') }).el,
     slider(view, { label: 'Radius', min: 0, max: 100, get: (x) => Math.round(x.style.glowRadius), set: styleSetter(view, 'Glow radius', 'glowRadius') }).el,
   ]);
@@ -622,7 +632,7 @@ function basicPanel(view) {
       s.shadowOpacity = 0;
     },
   }, [
-    color(view, { label: 'Shadow color', get: (x) => x.style.shadowColor, set: styleSetter(view, 'Shadow color', 'shadowColor') }).el,
+    color(view, { label: 'Shadow color', get: (x) => x.style.shadowColor, set: styleSetter(view, 'Shadow color', 'shadowColor'), favorites: true }).el,
     slider(view, { label: 'Opacity', min: 0, max: 100, unit: '%', get: (x) => Math.round(x.style.shadowOpacity * 100), set: styleSetter(view, 'Shadow opacity', 'shadowOpacity', (v) => v / 100) }).el,
     slider(view, { label: 'Blur', min: 0, max: 100, get: (x) => Math.round(x.style.shadowBlur), set: styleSetter(view, 'Shadow blur', 'shadowBlur') }).el,
     slider(view, { label: 'Distance', min: 0, max: 100, get: (x) => Math.round(x.style.shadowDistance), set: styleSetter(view, 'Shadow distance', 'shadowDistance') }).el,
@@ -637,7 +647,7 @@ function basicPanel(view) {
       s.extrudeDepth = 0;
     },
   }, [
-    color(view, { label: 'Depth color', get: (x) => x.style.extrudeColor, set: styleSetter(view, 'Depth color', 'extrudeColor') }).el,
+    color(view, { label: 'Depth color', get: (x) => x.style.extrudeColor, set: styleSetter(view, 'Depth color', 'extrudeColor'), favorites: true }).el,
     slider(view, { label: 'Depth', min: 0, max: 60, get: (x) => Math.round(x.style.extrudeDepth), set: styleSetter(view, 'Depth', 'extrudeDepth') }).el,
     slider(view, { label: 'Angle', min: -180, max: 180, hardMin: -360, hardMax: 360, unit: '°', get: (x) => Math.round(((x.style.extrudeAngle + 180) % 360 + 360) % 360 - 180), set: styleSetter(view, 'Depth angle', 'extrudeAngle') }).el,
   ]);
@@ -651,25 +661,25 @@ function basicPanel(view) {
     },
   }, [
     slider(view, { label: 'Offset', min: 0, max: 40, get: (x) => Math.round(x.style.glitch), set: styleSetter(view, 'Color split', 'glitch') }).el,
-    color(view, { label: 'Left color', get: (x) => x.style.glitchColorA, set: styleSetter(view, 'Split color', 'glitchColorA') }).el,
-    color(view, { label: 'Right color', get: (x) => x.style.glitchColorB, set: styleSetter(view, 'Split color', 'glitchColorB') }).el,
+    color(view, { label: 'Left color', get: (x) => x.style.glitchColorA, set: styleSetter(view, 'Split color', 'glitchColorA'), favorites: true }).el,
+    color(view, { label: 'Right color', get: (x) => x.style.glitchColorB, set: styleSetter(view, 'Split color', 'glitchColorB'), favorites: true }).el,
   ]);
 
   return h('div.text-basic',
-    propSection('Presets', presetsRow(view)),
     basic,
-    highlightSection(view),
     fill,
+    transformSection(view),
+    blendSection(view),
     layout,
     stroke,
-    stroke2,
     background,
-    glow,
     shadow,
+    glow,
+    stroke2,
     depth,
     split,
-    blendSection(view),
-    transformSection(view),
+    highlightSection(view),
+    propSection('Presets', presetsRow(view)),
   );
 }
 

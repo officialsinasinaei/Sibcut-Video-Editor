@@ -6,6 +6,7 @@ import { TimelineClock } from '../src/engine/timeline-clock.js';
 import { FrameCache, MAX_VIDEO_CACHE_BYTES } from '../src/engine/frame-cache.js';
 import { PlayheadIndex } from '../src/engine/playhead-cache.js';
 import { Compositor, CacheRegistry } from '../src/engine/compositor.js';
+import { setCutoutProgress, clearCutoutProgress } from '../src/engine/cutout.js';
 import { sweepClipFx } from '../src/engine/fx-render.js';
 import { continuesInto } from '../src/engine/audio-sync.js';
 import { addClip } from '../src/model/timeline.js';
@@ -762,5 +763,110 @@ describe('Audio continuity & scrub-resume (unified WebCodecs mode)', () => {
     // Also verify compaction on pickEvictKey with playheadId = null.
     idx.pickEvictKey({ playheadId: null, playheadFrameIdx: -1 });
     expect(idx.buckets.get('other').minHeap.length).toBeLessThanOrEqual(64);
+  });
+});
+
+describe('cutout cache playback guard', () => {
+  afterEach(() => {
+    clearCutoutProgress();
+  });
+
+  function setupCutoutBaking(done = 5, total = 30) {
+    const p = fixture();
+    const c = clip('video', 0, 5);
+    c.cutout = { feather: 25, shrink: 0, smooth: 40 };
+    onMain(p, c);
+    const { player } = setup(p);
+    player.playing = false;
+    player.compositor = makeMockComp({ hasAlpha: () => false, totalBytes: 0, maxBytes: 1e9, dispose() {} });
+    player.scheduler.startVideoProducer = vi.fn();
+    const cancelBg = vi.spyOn(player.scheduler, 'cancelBackground');
+    const ensureBg = vi.spyOn(player.scheduler, 'ensureBgPreanalyze').mockImplementation(() => {});
+    const asset = p.assets[c.assetId];
+    setCutoutProgress(asset, { done, total, status: 'analyzing', bakeState: 'baking' });
+    return { player, c, asset, cancelBg, ensureBg };
+  }
+
+  it('waits without interrupting baking when Play is pressed during active bake, then auto-plays at 100%', async () => {
+    const { player, asset, cancelBg, ensureBg } = setupCutoutBaking(5, 30);
+    const waitEvents = [];
+    player.on('cutout-wait', (e) => waitEvents.push(e.waiting));
+
+    player.play();
+    expect(player.waitingForCutout).toBe(true);
+    expect(player.playing).toBe(false);
+    expect(player.state).toBe('paused');
+    expect(cancelBg).not.toHaveBeenCalled();
+    expect(ensureBg).toHaveBeenCalledWith(0);
+    expect(waitEvents).toEqual([true]);
+
+    setCutoutProgress(asset, { done: 30, total: 30, status: 'ready', bakeState: 'ready' });
+    await Promise.resolve();
+    expect(player.waitingForCutout).toBe(false);
+    expect(player.playing).toBe(true);
+    expect(waitEvents).toEqual([true, false]);
+  });
+
+  it('stays paused on Cancel and does not auto-play when baking completes', async () => {
+    const { player, asset } = setupCutoutBaking(5, 30);
+    player.play();
+    expect(player.waitingForCutout).toBe(true);
+
+    player.cancelWaitingForCutout();
+    expect(player.waitingForCutout).toBe(false);
+    expect(player.playing).toBe(false);
+
+    setCutoutProgress(asset, { done: 30, total: 30, status: 'ready', bakeState: 'ready' });
+    await Promise.resolve();
+    expect(player.playing).toBe(false);
+  });
+
+  it('supports Play anyway override immediately while baking', () => {
+    const { player } = setupCutoutBaking(5, 30);
+    player.play();
+    expect(player.waitingForCutout).toBe(true);
+
+    player.playAnyway();
+    expect(player.waitingForCutout).toBe(false);
+    expect(player.playing).toBe(true);
+  });
+
+  it('cancels waiting when user scrubs away or toggles cutout off', async () => {
+    const { player, c, asset } = setupCutoutBaking(5, 30);
+    player.play();
+    expect(player.waitingForCutout).toBe(true);
+
+    player.store.seek(s(1));
+    expect(player.waitingForCutout).toBe(false);
+    setCutoutProgress(asset, { done: 30, total: 30, status: 'ready', bakeState: 'ready' });
+    await Promise.resolve();
+    expect(player.playing).toBe(false);
+
+    // Toggle cutout off while waiting
+    setCutoutProgress(asset, { done: 10, total: 30, status: 'analyzing', bakeState: 'baking' });
+    player.play();
+    expect(player.waitingForCutout).toBe(true);
+    player.store.update('Remove cutout', (proj) => {
+      proj.tracks[0].clips.find((x) => x.id === c.id).cutout = null;
+    });
+    expect(player.waitingForCutout).toBe(false);
+    expect(player.playing).toBe(false);
+  });
+
+  it('plays immediately when cutout is 100% cached', () => {
+    const { player, asset } = setupCutoutBaking(30, 30);
+    setCutoutProgress(asset, { done: 30, total: 30, status: 'ready', bakeState: 'ready' });
+    player.play();
+    expect(player.waitingForCutout).toBe(false);
+    expect(player.playing).toBe(true);
+  });
+
+  it('ensureBgPreanalyze does not abort an already-active bake', () => {
+    const { player, cancelBg } = setupCutoutBaking(5, 30);
+    cancelBg.mockClear();
+    player.scheduler.ensureBgPreanalyze.mockRestore();
+    player.scheduler._activeBakeKey = 'active-key';
+    player.scheduler.ensureBgPreanalyze(0);
+    expect(cancelBg).not.toHaveBeenCalled();
   });
 });

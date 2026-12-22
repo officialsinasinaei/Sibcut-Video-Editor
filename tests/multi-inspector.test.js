@@ -1,0 +1,226 @@
+// @vitest-environment jsdom
+import { describe, it, expect, afterEach } from 'vitest';
+import { EditorStore } from '../src/model/store.js';
+import { createActions } from '../src/ui/actions.js';
+import { multiView } from '../src/ui/inspector/multi.js';
+import { MAX_CLIP_EFFECTS } from '../src/model/clip-effects.js';
+import { COLOR_KEYS } from '../src/model/text-style.js';
+import { fixture, clip, onMain } from './helpers.js';
+import { US } from '../src/lib/time.js';
+import * as T from '../src/model/timeline.js';
+
+function setupMulti(clipsToAdd, { lockedIds = [], favoriteColors = [] } = {}) {
+  const p = fixture();
+  if (favoriteColors.length) p.favoriteColors = [...favoriteColors];
+  for (const c of clipsToAdd) {
+    if (c.type === 'video' || c.type === 'image') onMain(p, c);
+    else T.addClip(p, c, { ripple: false });
+  }
+  for (const id of lockedIds) {
+    const f = T.findClip(p, id);
+    if (f) f.track.locked = true;
+  }
+  const store = new EditorStore(p);
+  const actions = createActions({ store, player: { playing: false, pause() {} }, media: {}, commands: {} });
+  store.select(clipsToAdd.map((c) => c.id));
+  const view = multiView({ store, actions });
+  document.body.append(view.el);
+  store.on('change', () => view.scope.update());
+  return { p, store, actions, view };
+}
+
+const sectionByTitle = (el, title) =>
+  [...el.querySelectorAll('.prop-section')].find(
+    (s) => s.querySelector('.section-toggle')?.textContent.trim() === title,
+  ) || null;
+
+afterEach(() => {
+  document.body.replaceChildren();
+});
+
+describe('multi-inspector Fill / Color', () => {
+  it('hides Fill / Color when no text clips are selected', () => {
+    const v1 = clip('video', 0, 2);
+    const v2 = clip('video', 2, 2);
+    const { view } = setupMulti([v1, v2]);
+    expect(sectionByTitle(view.el, 'Fill / Color')).toBeNull();
+  });
+
+  it('updates fill color on unlocked text clips, clears color keyframes, and supports undo', () => {
+    const t1 = clip('text', 0, 2, {
+      text: 'One',
+      style: { font: 'Poppins', size: 48, color: '#ffffff', fillType: 'gradient' },
+      keyframes: {
+        [COLOR_KEYS[0]]: [{ t: 0, v: 255 }],
+        [COLOR_KEYS[1]]: [{ t: 0, v: 255 }],
+        [COLOR_KEYS[2]]: [{ t: 0, v: 255 }],
+      },
+    });
+    const t2 = clip('text', 2, 2, {
+      text: 'Two',
+      style: { font: 'Poppins', size: 48, color: '#00ff00', fillType: 'solid' },
+    });
+    const v1 = clip('video', 0, 4);
+    const { store, view } = setupMulti([t1, t2, v1], {
+      favoriteColors: ['#ff3366', '#11aaff'],
+    });
+
+    const sec = sectionByTitle(view.el, 'Fill / Color');
+    expect(sec).toBeTruthy();
+
+    const hexInput = sec.querySelector('.hex-input');
+    expect(hexInput).toBeTruthy();
+    const beforeUndo = store.history.undoStack.length;
+    hexInput.value = '#ff0000';
+    hexInput.dispatchEvent(new Event('change', { bubbles: true }));
+
+    expect(t1.style.color).toBe('#ff0000');
+    expect(t1.style.fillType).toBe('solid');
+    expect(t1.keyframes).toBeUndefined();
+    expect(t2.style.color).toBe('#ff0000');
+    expect(store.history.undoStack.length).toBe(beforeUndo + 1);
+
+    // Undo restores previous colors and keyframes
+    store.undo();
+    const afterUndo = T.findClip(store.project, t1.id).clip;
+    expect(afterUndo.style.color).toBe('#ffffff');
+    expect(afterUndo.style.fillType).toBe('gradient');
+    expect(afterUndo.keyframes[COLOR_KEYS[0]]).toHaveLength(1);
+  });
+
+  it('skips locked tracks when changing fill color', () => {
+    const t1 = clip('text', 0, 2, { style: { font: 'Poppins', size: 48, color: '#ffffff' } });
+    // Overlap so t2 is placed on a separate track that can be locked independently.
+    const t2 = clip('text', 0, 2, { style: { font: 'Poppins', size: 48, color: '#222222' } });
+    const { p, view } = setupMulti([t1, t2]);
+    expect(T.findClip(p, t1.id).track.id).not.toBe(T.findClip(p, t2.id).track.id);
+    T.findClip(p, t2.id).track.locked = true;
+
+    const hexInput = sectionByTitle(view.el, 'Fill / Color').querySelector('.hex-input');
+    hexInput.value = '#abcdef';
+    hexInput.dispatchEvent(new Event('change', { bubbles: true }));
+
+    expect(t1.style.color).toBe('#abcdef');
+    expect(t2.style.color).toBe('#222222');
+  });
+});
+
+describe('multi-inspector Animation', () => {
+  it('hides Animation for pure audio selection', () => {
+    const a1 = clip('audio', 0, 2);
+    const a2 = clip('audio', 2, 2);
+    const { view } = setupMulti([a1, a2]);
+    expect(sectionByTitle(view.el, 'Animation')).toBeNull();
+  });
+
+  it('shows text-only animations only when all animation-capable clips are text', () => {
+    const t1 = clip('text', 0, 2);
+    const t2 = clip('text', 2, 2);
+    const textOnly = setupMulti([t1, t2]);
+    const textOpts = [...sectionByTitle(textOnly.view.el, 'Animation').querySelectorAll('select option')].map((o) => o.value);
+    expect(textOpts).toContain('typewriter');
+
+    document.body.replaceChildren();
+    const t3 = clip('text', 0, 2);
+    const v1 = clip('video', 0, 2);
+    const mixed = setupMulti([t3, v1]);
+    const mixedOpts = [...sectionByTitle(mixed.view.el, 'Animation').querySelectorAll('select option')].map((o) => o.value);
+    expect(mixedOpts).not.toContain('typewriter');
+    expect(mixedOpts).toContain('fade-in');
+  });
+
+  it('applies animation clamped to each clip max duration, updates duration, and clears with None', () => {
+    const shortClip = clip('video', 0, 0.3);
+    const longClip = clip('video', 0.3, 4);
+    const { store, view } = setupMulti([shortClip, longClip]);
+
+    const sec = sectionByTitle(view.el, 'Animation');
+    const select = sec.querySelector('select');
+    const durRange = sec.querySelector('input[type=range][aria-label="Duration"]');
+
+    const beforeUndo = store.history.undoStack.length;
+    select.value = 'fade-in';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+
+    expect(shortClip.animIn?.id).toBe('fade-in');
+    expect(shortClip.animIn.duration).toBeLessThanOrEqual(0.3 * US);
+    expect(longClip.animIn?.id).toBe('fade-in');
+    expect(store.history.undoStack.length).toBe(beforeUndo + 1);
+
+    // Increase duration to 2s -> shortClip stays clamped to its max duration
+    durRange.value = '2';
+    durRange.dispatchEvent(new Event('input', { bubbles: true }));
+    durRange.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(shortClip.animIn.duration).toBe(Math.round(0.3 * US));
+    expect(longClip.animIn.duration).toBe(2 * US);
+
+    // Clear with None
+    select.value = '';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(shortClip.animIn).toBeNull();
+    expect(longClip.animIn).toBeNull();
+  });
+});
+
+describe('multi-inspector Effects', () => {
+  it('hides Effects for pure audio selection', () => {
+    const a1 = clip('audio', 0, 2);
+    const a2 = clip('audio', 2, 2);
+    const { view } = setupMulti([a1, a2]);
+    expect(sectionByTitle(view.el, 'Effects')).toBeNull();
+  });
+
+  it('adds effects respecting MAX_CLIP_EFFECTS, shows partial count, toggles, removes one, and removes all', () => {
+    const v1 = clip('video', 0, 2);
+    const t1 = clip('text', 0, 2);
+    const a1 = clip('audio', 0, 2);
+    const { store, view } = setupMulti([v1, t1, a1]);
+
+    const sec = sectionByTitle(view.el, 'Effects');
+    expect(sec).toBeTruthy();
+
+    const addSel = sec.querySelector('select.clipfx-add');
+    const beforeUndo = store.history.undoStack.length;
+    addSel.value = 'blur';
+    addSel.dispatchEvent(new Event('change', { bubbles: true }));
+
+    expect(v1.effects?.map((e) => e.id)).toEqual(['blur']);
+    expect(t1.effects?.map((e) => e.id)).toEqual(['blur']);
+    expect(a1.effects).toBeUndefined();
+    expect(store.history.undoStack.length).toBe(beforeUndo + 1);
+
+    // Toggle blur off across both clips
+    const sw = sec.querySelector('.multi-fx-row button[role=switch]');
+    expect(sw.getAttribute('aria-checked')).toBe('true');
+    sw.click();
+    expect(v1.effects[0].off).toBe(true);
+    expect(t1.effects[0].off).toBe(true);
+    expect(sec.querySelector('.multi-fx-row button[role=switch]').getAttribute('aria-checked')).toBe('false');
+
+    // Partial effect badge when only one clip has vignette
+    store.update('Seed vignette', (p) => {
+      T.findClip(p, v1.id).clip.effects.push({ id: 'vignette', params: {} });
+    });
+    const rows = [...sec.querySelectorAll('.multi-fx-row')];
+    const vigRow = rows.find((r) => r.textContent.includes('Vignette'));
+    expect(vigRow.querySelector('.multi-fx-count')?.textContent).toBe('1/2');
+
+    // Remove single effect
+    vigRow.querySelector('button[aria-label="Remove Vignette"]').click();
+    expect(v1.effects.map((e) => e.id)).toEqual(['blur']);
+
+    // Respect MAX_CLIP_EFFECTS
+    for (let i = 0; i < MAX_CLIP_EFFECTS + 2; i++) {
+      addSel.value = 'glow';
+      addSel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    expect(v1.effects.length).toBe(MAX_CLIP_EFFECTS);
+    expect(t1.effects.length).toBe(MAX_CLIP_EFFECTS);
+
+    // Remove all
+    const removeAll = [...sec.querySelectorAll('button')].find((b) => b.textContent.includes('Remove all'));
+    removeAll.click();
+    expect(v1.effects).toBeUndefined();
+    expect(t1.effects).toBeUndefined();
+  });
+});
