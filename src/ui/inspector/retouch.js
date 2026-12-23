@@ -33,7 +33,7 @@ import { ready, segmenterState, segmenterError, onSegmenterChange } from '../../
 import { faceModelReady, faceModelState, faceModelError, onFaceModelChange } from '../../media/face-landmarks.js';
 import { hairModelReady, hairModelState, hairModelError, onHairModelChange } from '../../media/hair-segmenter.js';
 import { poseModelReady, poseModelState, poseModelError, onPoseModelChange } from '../../media/pose-landmarks.js';
-import { modelStatusLine, retouchModelMessage } from './model-status.js';
+import { modelStatusLine, retouchModelMessage, hasDesktopFaceParse } from './model-status.js';
 import * as faceRender from '../../engine/face-render.js';
 import * as bodyRender from '../../engine/body-render.js';
 
@@ -42,14 +42,14 @@ const SKIN = [
   { key: 'even', label: 'Even tone' },
   { key: 'brighten', label: 'Brighten' },
   { key: 'sharpen', label: 'Sharpen' },
-  { key: 'porePreserve', label: 'Pore preserve' },
+  { key: 'porePreserve', label: 'Pore preserve', tip: 'Keeps natural skin texture and pores visible while smoothing' },
 ];
 const FIXES = [
   { key: 'blemishes', label: 'Blemishes' },
   { key: 'darkCircles', label: 'Dark circles' },
   { key: 'teeth', label: 'Whiten teeth' },
   { key: 'eyeWhiten', label: 'Eye whitening' },
-  { key: 'eyeSparkle', label: 'Eye sparkle' },
+  { key: 'eyeSparkle', label: 'Eye sparkle', tip: 'Adds subtle iris clarity and catchlight brightness to eyes' },
 ];
 const SHAPE = [
   { key: 'slim', label: 'Slimmer face' },
@@ -96,11 +96,19 @@ function applyLock(root, locked) {
   });
 }
 
+/** Attach a concise tooltip to a slider field and its range input. */
+function withTip(field, tip) {
+  if (!tip) return field;
+  field.el.title = tip;
+  field.input?.setAttribute('title', tip);
+  return field;
+}
+
 /** Start loading every model a clip's retouch needs (never on a locked track). */
 function loadModelsFor(view, clip) {
   if (isLocked(view)) return;
   const n = faceModelsFor(clip);
-  if (retouchAmounts(clip?.retouch)) ready();
+  if (retouchAmounts(clip?.retouch) && !hasDesktopFaceParse()) ready();
   if (n.face) faceModelReady();
   if (n.hair) hairModelReady();
   if (n.pose) poseModelReady();
@@ -182,7 +190,7 @@ function detectionBadge(view, kind) {
       return;
     }
     el.hidden = false;
-    el.classList.remove('is-warn', 'is-ok');
+    el.classList.remove('is-warn', 'is-ok', 'is-loading', 'is-hint');
     if (kind === 'body') {
       const n = Number(det.people) || 0;
       if (n === 0) {
@@ -195,16 +203,74 @@ function detectionBadge(view, kind) {
       return;
     }
     const n = Number(det.faces) || 0;
-    if (n === 0) {
-      el.classList.add('is-warn');
-      el.textContent = kind === 'hair' ? 'No face detected in frame (needed for hair)' : 'No face detected in frame';
-    } else if (kind === 'hair' && det.hasHair === false) {
-      el.classList.add('is-warn');
-      el.textContent = `${n} ${n === 1 ? 'face' : 'faces'} · No hair detected`;
-    } else {
-      el.classList.add('is-ok');
-      el.textContent = `${n} ${n === 1 ? 'face' : 'faces'} detected${det.capped ? ' · max 3 shown' : ''}`;
+    const parseHasFace = det.parseHasFace === true;
+    const loading = det.parseState === 'loading' || det.faceModelState === 'loading';
+    const cappedSuffix = det.capped ? ' · max 3 shown' : '';
+
+    if (kind === 'faceShape') {
+      if (n > 0) {
+        el.classList.add('is-ok');
+        el.textContent = `${n} ${n === 1 ? 'face' : 'faces'} detected${parseHasFace ? ' · HD mask' : ''}${cappedSuffix}`;
+      } else if (parseHasFace) {
+        el.classList.add('is-hint');
+        el.textContent = 'Landmarks needed for reshape';
+      } else if (loading) {
+        el.classList.add('is-loading');
+        el.textContent = 'Analyzing frame...';
+      } else {
+        el.classList.add('is-warn');
+        el.textContent = 'No face detected in frame';
+      }
+      return;
     }
+
+    if (parseHasFace) {
+      if (kind === 'hair') {
+        if (det.hasHair === false) {
+          el.classList.add('is-warn');
+          el.textContent = `${n > 0 ? `${n} ${n === 1 ? 'face' : 'faces'}` : 'Face mask ready'} · No hair detected`;
+        } else if (n > 0) {
+          el.classList.add('is-ok');
+          el.textContent = `${n} ${n === 1 ? 'face' : 'faces'} detected · Hair mask ready${cappedSuffix}`;
+        } else {
+          el.classList.add('is-ok');
+          el.textContent = det.hasHair ? 'Hair mask ready' : 'Face mask ready';
+        }
+      } else if (n > 0) {
+        el.classList.add('is-ok');
+        el.textContent = `${n} ${n === 1 ? 'face' : 'faces'} detected · HD mask${cappedSuffix}`;
+      } else {
+        el.classList.add('is-ok');
+        el.textContent = 'Face mask ready';
+      }
+      return;
+    }
+
+    if (n > 0) {
+      if (kind === 'hair' && det.hasHair === false) {
+        el.classList.add('is-warn');
+        el.textContent = `${n} ${n === 1 ? 'face' : 'faces'} · No hair detected`;
+      } else {
+        el.classList.add('is-ok');
+        el.textContent = `${n} ${n === 1 ? 'face' : 'faces'} detected${cappedSuffix}`;
+      }
+      return;
+    }
+
+    if (kind === 'hair' && det.hasHair === true) {
+      el.classList.add('is-ok');
+      el.textContent = 'Hair mask ready';
+      return;
+    }
+
+    if (loading) {
+      el.classList.add('is-loading');
+      el.textContent = 'Analyzing frame...';
+      return;
+    }
+
+    el.classList.add('is-warn');
+    el.textContent = kind === 'hair' ? 'No face detected in frame (needed for hair)' : 'No face detected in frame';
   };
   follow(view, el, kind === 'body' ? bodyRender.onBodyDetection : faceRender.onRetouchDetection, render);
   view.bind(render);
@@ -436,7 +502,7 @@ function skinSection(view) {
       c.retouch = normalizeRetouch({ ...c.retouch, ...patch });
     }, { key: `retouch-${key}`, final });
   };
-  const field = (f, needsFace) => slider(view, {
+  const field = (f, needsFace) => withTip(slider(view, {
     label: f.label,
     min: 0,
     max: 100,
@@ -446,9 +512,12 @@ function skinSection(view) {
     set: (v, final) => {
       if (isLocked(view)) return;
       edit('Retouch', f.key, { [f.key]: v }, final);
-      if (v > 0) (needsFace ? faceModelReady : ready)();
+      if (v > 0) {
+        if (needsFace) faceModelReady();
+        else if (!hasDesktopFaceParse()) ready();
+      }
     },
-  });
+  }), f.tip);
   const sliders = SKIN.map((f) => field(f, false));
   const fixes = FIXES.map((f) => field(f, true));
   const which = segmented({
@@ -466,15 +535,18 @@ function skinSection(view) {
       });
     },
   });
-  const status = modelStatusLine({ models: ['segmenter', 'face'], rewrite: retouchModelMessage });
-  const detect = detectionBadge(view, 'face');
-  const tip = h('p.asset-hint', 'Works on the skin of people in the shot; the background is left alone. The fixes below the line find faces first.');
+  const desktopParse = hasDesktopFaceParse();
+  const status = modelStatusLine({ models: desktopParse ? ['face'] : ['segmenter', 'face'], rewrite: retouchModelMessage });
+  const detect = detectionBadge(view, 'skin');
+  const tip = h('p.asset-hint', desktopParse
+    ? 'Targets skin only; eyes, hair, hijab and background stay untouched.'
+    : 'Works on the skin of people in the shot; the background is left alone. The fixes below the line find faces first.');
   const render = () => {
     const c = view.clip;
     if (!c) return;
     which.set(retouchTargetFor(c.retouch, 'skinTarget'));
     const entries = [];
-    if (retouchAmounts(c.retouch)) {
+    if (retouchAmounts(c.retouch) && !hasDesktopFaceParse()) {
       entries.push({ model: 'segmenter', state: segmenterState(), error: segmenterError(), loading: 'Finding people in the shot...' });
     }
     if (skinFixNoLipsOn(c.retouch)) {
@@ -486,7 +558,7 @@ function skinSection(view) {
   el = propSection('Skin', [
     ...sliders.map((s) => s.el),
     h('hr.retouch-rule', { 'aria-hidden': 'true' }),
-    h('div.field', h('span.field-label', 'Skin target'), which.el),
+    h('div.field.insp-row.retouch-target-row', h('span.field-label', 'Skin target'), which.el),
     ...fixes.map((s) => s.el),
     detect,
     status.el,
@@ -557,7 +629,7 @@ function faceSection(view) {
     },
   }));
   const status = modelStatusLine({ models: ['face'] });
-  const detect = detectionBadge(view, 'face');
+  const detect = detectionBadge(view, 'faceShape');
   const tip = h('p.asset-hint', 'Small amounts look most natural. Negative values go the other way (fuller face, smaller eyes, a frown).');
   const render = () => {
     const c = view.clip;
@@ -566,7 +638,7 @@ function faceSection(view) {
     status.set(faceShapeAmounts(c.faceShape) ? [{ model: 'face', state: faceModelState(), error: faceModelError(), loading: 'Finding faces...' }] : []);
     applyLock(el, isLocked(view));
   };
-  el = propSection('Face shape', [h('div.field', h('span.field-label', 'Which faces'), which.el), ...sliders.map((s) => s.el), detect, status.el, tip], {
+  el = propSection('Face shape', [h('div.field.insp-row.retouch-target-row', h('span.field-label', 'Which faces'), which.el), ...sliders.map((s) => s.el), detect, status.el, tip], {
     actions: bypassButton(view, 'faceShape', 'Face shape', () => el),
     onReset: () => {
       if (isLocked(view)) return;
@@ -634,7 +706,7 @@ function bodySection(view) {
     status.set(bodyShapeAmounts(c.bodyShape) ? [{ model: 'pose', state: poseModelState(), error: poseModelError(), loading: 'Finding people in the shot...' }] : []);
     applyLock(el, isLocked(view));
   };
-  el = propSection('Body shape', [h('div.field', h('span.field-label', 'Which people'), which.el), ...sliders.map((s) => s.el), detect, status.el, tip], {
+  el = propSection('Body shape', [h('div.field.insp-row.retouch-target-row', h('span.field-label', 'Which people'), which.el), ...sliders.map((s) => s.el), detect, status.el, tip], {
     actions: bypassButton(view, 'bodyShape', 'Body shape', () => el),
     onReset: () => {
       if (isLocked(view)) return;
@@ -784,11 +856,11 @@ function makeupSections(view) {
   });
   const wrap = h('div.retouch-makeup-wrap');
   const topBar = h('div.retouch-section-top',
-    h('div.field', h('span.field-label', 'Which faces'), which.el),
+    h('div.field.insp-row.retouch-target-row', h('span.field-label', 'Which faces'), which.el),
     bypassButton(view, 'makeup', 'Makeup', () => wrap),
   );
   const status = modelStatusLine({ models: ['face'] });
-  const detect = detectionBadge(view, 'face');
+  const detect = detectionBadge(view, 'makeup');
   const render = () => {
     const c = view.clip;
     if (!c) return;
@@ -861,7 +933,7 @@ function hairSection(view) {
     get: (c) => Math.round(cur(c).strength || 0),
     set: (v, final) => edit('Hair color strength', 'strength', { strength: v }, final),
   });
-  const shine = slider(view, {
+  const shine = withTip(slider(view, {
     label: 'Hair shine',
     min: 0,
     max: 100,
@@ -869,8 +941,8 @@ function hairSection(view) {
     resetTo: 0,
     get: (c) => Math.round(cur(c).shine || 0),
     set: (v, final) => edit('Hair shine', 'shine', { shine: v }, final),
-  });
-  const rootFeather = slider(view, {
+  }), 'Boosts natural glossy highlights along hair strands');
+  const rootFeather = withTip(slider(view, {
     label: 'Root feather',
     min: 0,
     max: 100,
@@ -878,7 +950,7 @@ function hairSection(view) {
     resetTo: 0,
     get: (c) => Math.round(cur(c).rootFeather || 0),
     set: (v, final) => edit('Root feather', 'rootFeather', { rootFeather: v }, final),
-  });
+  }), 'Softens the hair color transition near roots and hairline');
   const status = modelStatusLine({ models: ['face', 'hair'] });
   const detect = detectionBadge(view, 'hair');
   const render = () => {
@@ -897,7 +969,7 @@ function hairSection(view) {
   };
   const tip = h('p.asset-hint', 'Recolors the hair around each face in the shot while preserving strands.');
   el = propSection('Hair', [
-    h('div.field', h('span.field-label', 'Which faces'), which.el),
+    h('div.field.insp-row.retouch-target-row', h('span.field-label', 'Which faces'), which.el),
     h('div.makeup-item', strength.el, swatches.el),
     shine.el,
     rootFeather.el,

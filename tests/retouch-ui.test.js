@@ -53,7 +53,8 @@ import {
 } from '../src/model/retouch.js';
 import { lookPartBadges, hasRetouch, lookMatches, applyLook, RETOUCH_LOOKS } from '../src/model/retouch-looks.js';
 import { saveLookWithStatus, toggleFavoriteLook, updateLook, userLooks, MAX_LOOKS } from '../src/ui/retouch-looks.js';
-import { modelStatusLine, retouchModelMessage, retryPeopleModels } from '../src/ui/inspector/model-status.js';
+import { modelStatusLine, retouchModelMessage, retryPeopleModels, hasDesktopFaceParse } from '../src/ui/inspector/model-status.js';
+import * as faceRender from '../src/engine/face-render.js';
 import { setPref } from '../src/ui/prefs.js';
 import { ready as segReady } from '../src/media/segmenter.js';
 import { faceModelReady } from '../src/media/face-landmarks.js';
@@ -330,5 +331,133 @@ describe('retouch inspector 100x UX & #53 fixes', () => {
     expect(css).not.toMatch(/\.insp-tabs\.retouch-segs\s*\{[^}]*repeat\(5,/);
     expect(css).toMatch(/\.insp-tabs\.retouch-segs\s*\{[^}]*display:\s*flex/);
     expect(css).toMatch(/\.insp-tabs-bar\.is-measuring\s+\.retouch-segs\s+\.insp-tab/);
+  });
+
+  it('stacks Master intensity cleanly, spaces retouch-seg-dot, and aligns toolbar actions', () => {
+    const css = readFileSync(resolve(import.meta.dirname, '../src/styles/organize.css'), 'utf8');
+    expect(css).toMatch(/\.retouch-toolbar\s+\.slider-field\s*\{[^}]*flex-direction:\s*column/);
+    expect(css).toMatch(/\.retouch-toolbar\s+\.slider-field\s+\.field-label\s*\{[^}]*white-space:\s*nowrap/);
+    expect(css).toMatch(/\.retouch-toolbar\s+\.slider-field\s+\.field-label\s*\{[^}]*overflow:\s*visible/);
+    expect(css).toMatch(/\.retouch-seg-dot\s*\{[^}]*top:\s*4px;[^}]*right:\s*5px;[^}]*width:\s*5px;[^}]*height:\s*5px/);
+    expect(css).toMatch(/\.retouch-toolbar-actions\s*\{[^}]*flex-wrap:\s*nowrap/);
+    expect(css).toMatch(/\.retouch-split-btn\[aria-pressed='true'\]/);
+  });
+
+  it('provides helpful tooltips on Pore preserve, Eye sparkle, Hair shine and Root feather', () => {
+    expect(field('Pore preserve').title).toMatch(/pore|texture/i);
+    expect(field('Eye sparkle').title).toMatch(/iris|catchlight|eye/i);
+    seg('Hair');
+    expect(field('Hair shine').title).toMatch(/glossy|highlight|shine/i);
+    expect(field('Root feather').title).toMatch(/root|hairline|transition/i);
+  });
+
+  it('reports BiSeNet semantic detection badges without false warnings', () => {
+    const listeners = new Set();
+    let current = null;
+    const detSpy = vi.spyOn(faceRender, 'getRetouchDetection').mockImplementation(() => current);
+    const subSpy = vi.spyOn(faceRender, 'onRetouchDetection').mockImplementation((fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    });
+    const emit = (next) => {
+      current = next;
+      listeners.forEach((fn) => fn());
+    };
+    const badges = () => [...env.el.querySelectorAll('.retouch-detect-badge')];
+    try {
+      // Remount Face segment so detectionBadge subscribes to our spies.
+      seg('Body');
+      seg('Face');
+      // Loading state shows neutral analyzing message instead of yellow warning.
+      emit({ faces: 0, capped: false, hasHair: false, parseHasFace: false, parseState: 'loading', faceModelState: 'ready', at: 1 });
+      const [skinBadge, shapeBadge] = badges();
+      expect(skinBadge.textContent).toBe('Analyzing frame...');
+      expect(skinBadge.classList.contains('is-warn')).toBe(false);
+      expect(skinBadge.classList.contains('is-loading')).toBe(true);
+      expect(shapeBadge.textContent).toBe('Analyzing frame...');
+      expect(shapeBadge.classList.contains('is-warn')).toBe(false);
+
+      // BiSeNet found face while MediaPipe returned 0: Skin is ok, Face shape gives landmark hint.
+      emit({ faces: 0, capped: false, hasHair: true, parseHasFace: true, parseState: 'ready', faceModelState: 'ready', at: 2 });
+      expect(skinBadge.textContent).toBe('Face mask ready');
+      expect(skinBadge.classList.contains('is-ok')).toBe(true);
+      expect(skinBadge.classList.contains('is-warn')).toBe(false);
+      expect(shapeBadge.textContent).toBe('Landmarks needed for reshape');
+      expect(shapeBadge.classList.contains('is-warn')).toBe(false);
+      expect(shapeBadge.classList.contains('is-hint')).toBe(true);
+
+      // Both BiSeNet and MediaPipe found a face.
+      emit({ faces: 1, capped: false, hasHair: true, parseHasFace: true, parseState: 'ready', faceModelState: 'ready', at: 3 });
+      expect(skinBadge.textContent).toBe('1 face detected · HD mask');
+      expect(skinBadge.classList.contains('is-ok')).toBe(true);
+
+      // Analysis finished with neither face nor parse mask -> genuine yellow warning.
+      emit({ faces: 0, capped: false, hasHair: false, parseHasFace: false, parseState: 'ready', faceModelState: 'ready', at: 4 });
+      expect(skinBadge.textContent).toBe('No face detected in frame');
+      expect(skinBadge.classList.contains('is-warn')).toBe(true);
+
+      // Makeup respects parseHasFace, Hair reflects hasHair.
+      seg('Makeup');
+      emit({ faces: 0, capped: false, hasHair: false, parseHasFace: true, parseState: 'ready', faceModelState: 'ready', at: 5 });
+      const makeupBadge = badges()[0];
+      expect(makeupBadge.textContent).toBe('Face mask ready');
+      expect(makeupBadge.classList.contains('is-ok')).toBe(true);
+
+      seg('Hair');
+      emit({ faces: 0, capped: false, hasHair: true, parseHasFace: true, parseState: 'ready', faceModelState: 'ready', at: 6 });
+      const hairBadge = badges()[0];
+      expect(hairBadge.textContent).toBe('Hair mask ready');
+      expect(hairBadge.classList.contains('is-ok')).toBe(true);
+
+      emit({ faces: 0, capped: false, hasHair: false, parseHasFace: true, parseState: 'ready', faceModelState: 'ready', at: 7 });
+      expect(hairBadge.textContent).toBe('Face mask ready · No hair detected');
+      expect(hairBadge.classList.contains('is-warn')).toBe(true);
+    } finally {
+      detSpy.mockRestore();
+      subSpy.mockRestore();
+    }
+  });
+
+  it('decouples Skin Retouch from RVM cutout when desktop BiSeNet faceParse is available', () => {
+    const prevDesktop = window.sibcutDesktop;
+    try {
+      // Desktop mode with BiSeNet faceParse: Skin Retouch must NOT call RVM ready() or show cutout status.
+      window.sibcutDesktop = { isDesktop: true, faceParse: { info: vi.fn(), run: vi.fn() } };
+      expect(hasDesktopFaceParse()).toBe(true);
+      segState.state = 'failed';
+      segState.error = 'Cutout requires the Sibcut Desktop app.';
+      segReady.mockClear();
+      faceModelReady.mockClear();
+
+      // Remount inspector segment under desktop flag.
+      seg('Body');
+      seg('Face');
+      drag('Smooth skin', 45);
+      expect(segReady).not.toHaveBeenCalled();
+      expect(env.el.textContent).not.toContain('Skin retouch requires');
+      expect(env.el.textContent).not.toContain('Finding people in the shot');
+
+      // Skin fixes still trigger faceModelReady() so landmarks load in parallel.
+      drag('Dark circles', 30);
+      expect(faceModelReady).toHaveBeenCalled();
+
+      // Looks with skin smoothing also skip RVM ready() on desktop.
+      seg('Looks');
+      segReady.mockClear();
+      faceModelReady.mockClear();
+      [...env.el.querySelectorAll('.look-grid .choice')].find((b) => b.textContent === 'Natural').click();
+      expect(segReady).not.toHaveBeenCalled();
+
+      // Web mode (no faceParse): Skin Retouch still triggers RVM ready() and shows status.
+      delete window.sibcutDesktop;
+      expect(hasDesktopFaceParse()).toBe(false);
+      seg('Face');
+      drag('Brighten', 25);
+      expect(segReady).toHaveBeenCalled();
+      expect(env.el.textContent).toContain('Skin retouch requires the Sibcut Desktop app.');
+    } finally {
+      if (prevDesktop === undefined) delete window.sibcutDesktop;
+      else window.sibcutDesktop = prevDesktop;
+    }
   });
 });

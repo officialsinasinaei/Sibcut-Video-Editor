@@ -18,6 +18,11 @@ const MODELS = {
   pose: [poseModelState, poseModelError, poseModelReady],
 };
 
+/** Whether desktop BiSeNet semantic face parsing is available. */
+export function hasDesktopFaceParse() {
+  return Boolean(typeof window !== 'undefined' && window.sibcutDesktop?.isDesktop && window.sibcutDesktop?.faceParse);
+}
+
 /** Rewrite generic cutout error copy when displayed inside Skin Retouch. */
 export function retouchModelMessage(modelKey, rawMessage) {
   const msg = String(rawMessage || '');

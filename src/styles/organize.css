@@ -1248,11 +1248,16 @@
 .retouch-seg-dot {
   position: absolute;
   top: 4px;
-  right: 6px;
-  width: 6px;
-  height: 6px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--bg-input);
+  pointer-events: none;
+}
+.retouch-segs .insp-tab[aria-selected='true'] .retouch-seg-dot {
+  box-shadow: 0 0 0 1.5px var(--accent-soft);
 }
 .retouch-seg-dot[hidden] {
   display: none;
@@ -1263,18 +1268,47 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 6px 0 8px;
+  padding: 2px 0 8px;
   margin-bottom: 8px;
   border-bottom: 1px solid var(--border);
+}
+.retouch-toolbar .slider-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  margin-bottom: 0;
+}
+.retouch-toolbar .slider-field .field-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  line-height: 1.2;
 }
 .retouch-toolbar-actions {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 .retouch-toolbar-actions .spacer {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 2px;
+}
+.retouch-compare-btn,
+.retouch-split-btn,
+.retouch-reset-all {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  border: 1px solid var(--border);
 }
 .retouch-compare-btn[aria-pressed='true'],
 .retouch-split-btn[aria-pressed='true'],
@@ -1282,6 +1316,39 @@
   color: var(--accent-text);
   background: var(--accent-soft);
   border-color: var(--accent);
+}
+.retouch-split-btn[aria-pressed='true'] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.retouch-tab .prop-section {
+  padding: 0 0 4px;
+  margin-bottom: 4px;
+}
+.retouch-tab .section-body {
+  padding-top: 2px;
+}
+.retouch-tab .slider-field {
+  margin-bottom: 5px;
+}
+.retouch-tab .retouch-toolbar .slider-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  margin-bottom: 0;
+}
+.retouch-tab .asset-hint {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.retouch-target-row {
+  margin-bottom: 5px;
+}
+.retouch-target-row .segmented button {
+  padding: 0 8px;
+  font-size: 11px;
+  white-space: nowrap;
 }
 .retouch-section-top {
   display: flex;
@@ -1294,6 +1361,10 @@
   min-width: 0;
   margin-bottom: 0;
 }
+.retouch-section-top .retouch-target-row {
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px;
+}
 .prop-section.is-bypassed .section-body,
 .retouch-makeup-wrap.is-bypassed .prop-section .section-body {
   opacity: 0.48;
@@ -1304,8 +1375,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
-  margin: 4px 0 6px;
+  padding: 2px 8px;
+  margin: 4px 0 2px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 500;
@@ -1318,6 +1389,15 @@
 }
 .retouch-detect-badge.is-ok {
   color: var(--text-2);
+  border-color: color-mix(in srgb, var(--success, #2fb36e) 40%, var(--border));
+}
+.retouch-detect-badge.is-loading {
+  color: var(--text-2);
+  border-color: var(--border);
+}
+.retouch-detect-badge.is-hint {
+  color: var(--text-2);
+  border-color: var(--border-strong);
 }
 .retouch-detect-badge.is-warn {
   color: var(--warning, #d99125);
@@ -1488,7 +1568,7 @@
 .retouch-rule {
   border: 0;
   border-top: 1px solid var(--border);
-  margin: 10px 0;
+  margin: 6px 0;
 }
 
 .hair-swatches {
