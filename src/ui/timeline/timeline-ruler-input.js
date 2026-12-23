@@ -206,7 +206,7 @@ export function bindTimelineInput(ctx, env) {
     const drag = getDrag();
     // Scrolling under a drag (edge auto-scroll or the wheel) moves it with the view. A
     // press that hasn't started a drag yet stays put while playback scrolls the view.
-    if (drag?.last && drag.cls) drag.move(drag.last);
+    if (drag?.last && drag.active) drag.move(drag.last);
     queueRender();
     notifyView();
     if (getCentered()) scrollSeek();

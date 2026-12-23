@@ -192,18 +192,25 @@ export function createTimelineDrag(ctx, env) {
     const additive = e.shiftKey || e.metaKey || e.ctrlKey;
     // Grouped clips are picked together; Alt picks a single member.
     const members = e.altKey ? [id] : T.groupMembers(store.project, id);
+    let isolateOnClick = false;
     if (additive) {
       const on = !store.selection.has(id);
       const next = new Set(store.selection);
       for (const m of members) on ? next.add(m) : next.delete(m);
       store.select([...next]);
-    } else if (!store.selection.has(id)) store.select(members);
+      if (!on) return;
+    } else if (!store.selection.has(id)) {
+      store.select(members);
+    } else if (e.altKey && found.clip.group && store.selection.size > 1) {
+      if (found.track.locked) store.select([id]);
+      else isolateOnClick = true;
+    }
     if (found.track.locked) return;
     e.preventDefault();
     clipNode.focus({ preventScroll: true });
     tracksEl.setPointerCapture(e.pointerId);
     if (edge) startTrim(e, id, edge, p);
-    else startMove(e, id, p);
+    else startMove(e, id, p, { isolateOnClick });
   });
 
   /** Drag a keyframe (every property keyed at that time) along its clip. */
@@ -283,7 +290,7 @@ export function createTimelineDrag(ctx, env) {
     tracksEl.addEventListener('pointercancel', up);
   }
 
-  function startMove(e, id, p0, { withGroup = false } = {}) {
+  function startMove(e, id, p0, { withGroup = false, isolateOnClick = false } = {}) {
     const { clip, track } = T.findClip(store.project, id);
     const kind = track.kind;
     // A finger picks one clip (the phone's clip tools are for one), but a group still moves as one.
@@ -297,7 +304,7 @@ export function createTimelineDrag(ctx, env) {
     const moving = [...starts.keys()];
     const copying = Boolean(e.altKey);
     const exclude = new Set(moving);
-    drag = { type: 'move', ids: exclude, cls: '', copying, move: (ev) => move(ev), last: null };
+    drag = { type: 'move', ids: exclude, cls: '', copying, active: false, move: (ev) => move(ev), last: null };
     const points = T.snapPoints(store.project, { exclude: copying ? new Set() : exclude, playhead: store.time });
     let nodes = [];
     let ghosts = [];
@@ -316,6 +323,7 @@ export function createTimelineDrag(ctx, env) {
       autoScroll(ev); // reads layout, so before the writes below
       if (!moved) {
         moved = true;
+        drag.active = true;
         // Builds the off-screen moving clips too (drag.ids keeps them), then holds them all.
         render();
         const clipEls = getClipEls();
@@ -388,7 +396,7 @@ export function createTimelineDrag(ctx, env) {
         }
       }
     };
-    const up = () => {
+    const up = (ev) => {
       tracksEl.removeEventListener('pointermove', move);
       tracksEl.removeEventListener('pointerup', up);
       tracksEl.removeEventListener('pointercancel', up);
@@ -399,7 +407,10 @@ export function createTimelineDrag(ctx, env) {
       tracksEl.classList.remove('tl-copying');
       ghosts.forEach((g) => g.ghost.remove());
       nodes.forEach((n) => n.classList.remove('dragging'));
-      if (!moved) return;
+      if (!moved) {
+        if (isolateOnClick && ev?.type !== 'pointercancel') store.select([id]);
+        return;
+      }
       if (copying) {
         let createdIds = [];
         const label = moving.length > 1 ? 'Duplicate clips' : 'Duplicate clip';
@@ -459,7 +470,7 @@ export function createTimelineDrag(ctx, env) {
     const origEdge = edge === 'start' ? clip.start : T.clipEnd(clip);
     let at = origEdge;
     let moved = false;
-    drag = { type: 'trim', ids: new Set([id]), cls: '', move: (ev) => move(ev), last: null };
+    drag = { type: 'trim', ids: new Set([id]), cls: '', active: false, move: (ev) => move(ev), last: null };
     const move = (ev) => {
       const pps = getPps();
       drag.last = ev;
@@ -468,6 +479,7 @@ export function createTimelineDrag(ctx, env) {
       autoScroll(ev); // reads layout, so before the writes below
       if (!moved) {
         moved = true;
+        drag.active = true;
         drag.cls = 'trimming';
         player.pause();
         node.classList.add('trimming');

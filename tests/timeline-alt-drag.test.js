@@ -20,7 +20,11 @@ function mountTimeline(p) {
   tl.mounted();
   const content = tl.el.querySelector('.tl-content');
   const tracks = tl.el.querySelector('.tl-tracks');
-  content.getBoundingClientRect = () => ({ left: 0, top: 0, right: 5000, bottom: 400, width: 5000, height: 400, x: 0, y: 0 });
+  const scroller = tl.el.querySelector('.tl-scroll');
+  const contentAt = (left) => {
+    content.getBoundingClientRect = () => ({ left, top: 0, right: left + 5000, bottom: 400, width: 5000, height: 400, x: left, y: 0 });
+  };
+  contentAt(0);
   const node = (id) => tl.el.querySelector(`.tl-clip[data-id="${id}"]`);
   const pointer = (target, type, x, y = 0, extra = {}) =>
     target.dispatchEvent(new PointerEvent(type, {
@@ -33,7 +37,7 @@ function mountTimeline(p) {
       buttons: type === 'pointerup' ? 0 : 1,
       ...extra,
     }));
-  return { store, ctx, tl, content, tracks, node, pointer };
+  return { store, ctx, tl, content, tracks, scroller, contentAt, node, pointer };
 }
 
 afterEach(() => {
@@ -301,6 +305,117 @@ describe('Alt+drag duplication on timeline', () => {
     expect(T.allClips(store.project).length).toBe(3);
     expect(T.allClips(store.project).filter((c) => c.type === 'text').length).toBe(1);
     expect(T.allClips(store.project).filter((c) => c.type === 'video').length).toBe(2);
+    tl.dispose();
+  });
+
+  it('keeps the copy ghost and target.start synced when scrolling during Alt+drag duplication', () => {
+    const p = fixture();
+    const [v] = onMain(p, clip('video', 0, 2));
+    const { store, tl, tracks, scroller, contentAt, node, pointer } = mountTimeline(p);
+    store.setToggle('snap', false);
+    store.setToggle('ripple', false);
+    const pps = tl.pps;
+    const x0 = 16 + 10;
+
+    pointer(node(v.id), 'pointerdown', x0, 0, { altKey: true });
+    pointer(tracks, 'pointermove', x0 + pps, 0, { altKey: true });
+    const ghost = tl.el.querySelector('.tl-clip.copy-ghost');
+    expect(ghost).toBeTruthy();
+    const beforeTransform = ghost.style.transform;
+    expect(node(v.id).classList.contains('dragging')).toBe(false);
+
+    // Scroll 2 s further under the still pointer: ghost and drop target follow.
+    contentAt(-2 * pps);
+    scroller.dispatchEvent(new Event('scroll'));
+    expect(ghost.style.transform).not.toBe(beforeTransform);
+    expect(node(v.id).classList.contains('dragging')).toBe(false);
+
+    pointer(tracks, 'pointerup', x0 + pps, 0, { altKey: true });
+    const copy = T.allClips(store.project).find((c) => c.id !== v.id);
+    expect(T.findClip(store.project, v.id).clip.start).toBe(0);
+    expect(copy.start).toBe(s(3));
+    tl.dispose();
+  });
+
+  it('updates copy ghost and drops at scrolled target during edge auto-scroll', () => {
+    vi.useFakeTimers();
+    try {
+      const p = fixture();
+      const [v] = onMain(p, clip('video', 0, 60));
+      const { store, tl, tracks, scroller, contentAt, node, pointer } = mountTimeline(p);
+      store.setToggle('snap', false);
+      store.setToggle('ripple', false);
+      scroller.getBoundingClientRect = () => ({ left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0 });
+      Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 600 });
+      Object.defineProperty(scroller, 'scrollWidth', { configurable: true, value: 3000 });
+      let sl = 0;
+      Object.defineProperty(scroller, 'scrollLeft', {
+        configurable: true,
+        get: () => sl,
+        set: (val) => {
+          sl = Math.max(0, Math.min(2400, val));
+          contentAt(-sl);
+          scroller.dispatchEvent(new Event('scroll'));
+        },
+      });
+
+      const x0 = 16 + 10;
+      pointer(node(v.id), 'pointerdown', x0, 0, { altKey: true });
+      pointer(tracks, 'pointermove', 595, 0, { altKey: true });
+      const ghost = tl.el.querySelector('.tl-clip.copy-ghost');
+      const before = ghost.style.transform;
+      vi.advanceTimersByTime(160);
+      expect(sl).toBeGreaterThan(0);
+      expect(ghost.style.transform).not.toBe(before);
+
+      const expectedStart = Math.round(((595 + sl - x0) / tl.pps) * 1_000_000);
+      pointer(tracks, 'pointerup', 595, 0, { altKey: true });
+      const copy = T.allClips(store.project).find((c) => c.id !== v.id);
+      expect(T.findClip(store.project, v.id).clip.start).toBe(0);
+      expect(Math.abs(copy.start - expectedStart)).toBeLessThanOrEqual(2);
+      tl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Alt+click isolates an already-selected group member while Alt+drag still duplicates the group', () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 2));
+    const b = clip('text', 0, 2);
+    T.addClip(p, b, { ripple: false });
+    a.group = 'g1';
+    b.group = 'g1';
+    const { store, tl, tracks, node, pointer } = mountTimeline(p);
+    store.setToggle('snap', false);
+    store.setToggle('ripple', false);
+
+    // Select whole group first
+    pointer(node(a.id), 'pointerdown', 20, 0);
+    pointer(tracks, 'pointerup', 20, 0);
+    expect(new Set(store.selectedIds)).toEqual(new Set([a.id, b.id]));
+
+    // Alt+click already-selected member isolates selection to [b.id]
+    pointer(node(b.id), 'pointerdown', 20, 0, { altKey: true });
+    pointer(tracks, 'pointerup', 20, 0, { altKey: true });
+    expect(store.selectedIds).toEqual([b.id]);
+
+    // Select group again and Alt+drag duplicates both members
+    pointer(node(a.id), 'pointerdown', 20, 0);
+    pointer(tracks, 'pointerup', 20, 0);
+    expect(new Set(store.selectedIds)).toEqual(new Set([a.id, b.id]));
+    pointer(node(a.id), 'pointerdown', 20, 0, { altKey: true });
+    pointer(tracks, 'pointermove', 20 + 3 * tl.pps, 0, { altKey: true });
+    pointer(tracks, 'pointerup', 20 + 3 * tl.pps, 0, { altKey: true });
+    expect(T.allClips(store.project).length).toBe(4);
+
+    // Locked track: Alt+click already-selected group member isolates immediately
+    T.findClip(store.project, b.id).track.locked = true;
+    store.select([a.id, b.id]);
+    tl.render();
+    pointer(node(b.id), 'pointerdown', 20, 0, { altKey: true });
+    pointer(tracks, 'pointerup', 20, 0, { altKey: true });
+    expect(store.selectedIds).toEqual([b.id]);
     tl.dispose();
   });
 });

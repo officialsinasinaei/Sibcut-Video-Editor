@@ -32,7 +32,7 @@ function mountTimeline(p) {
   };
   contentAt(0);
   const node = (id) => tl.el.querySelector(`.tl-clip[data-id="${id}"]`);
-  const pointer = (target, type, x, y = 0) => target.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', button: 0, buttons: type === 'pointerup' ? 0 : 1 }));
+  const pointer = (target, type, x, y = 0, extra = {}) => target.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', button: 0, buttons: type === 'pointerup' ? 0 : 1, ...extra }));
   return { store, ctx, tl, content, tracks, scroller, contentAt, node, pointer };
 }
 
@@ -107,6 +107,31 @@ describe('timeline drags', () => {
     scroller.dispatchEvent(new Event('scroll'));
     pointer(tracks, 'pointerup', x0 - pps);
     expect(T.findClip(store.project, a.id).clip.duration).toBe(s(0.5));
+    tl.dispose();
+  });
+
+  it('does not initiate drag-move when Shift/Cmd-clicking a selected clip to deselect it', () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 2));
+    const title = clip('text', 0, 1);
+    T.addClip(p, title, { ripple: false });
+    const { store, tl, tracks, node, pointer } = mountTimeline(p);
+    store.setToggle('snap', false);
+    const pps = tl.pps;
+    const x0 = 16 + 10;
+    const steps = store.history.undoStack.length;
+
+    for (const mod of [{ shiftKey: true }, { metaKey: true }, { ctrlKey: true }]) {
+      store.select(title.id);
+      tl.render();
+      pointer(node(title.id), 'pointerdown', x0, 0, mod);
+      expect(store.selectedIds).toEqual([]);
+      pointer(tracks, 'pointermove', x0 + pps, 0, mod);
+      expect(node(title.id).classList.contains('dragging')).toBe(false);
+      pointer(tracks, 'pointerup', x0 + pps, 0, mod);
+      expect(T.findClip(store.project, title.id).clip.start).toBe(0);
+      expect(store.history.undoStack.length).toBe(steps);
+    }
     tl.dispose();
   });
 });
@@ -228,6 +253,33 @@ describe('transition chips', () => {
     pointer(tracks, 'pointerup', cut + 2 + pps / 2);
     expect(T.findClip(store.project, b.id).clip.start).toBe(s(2.5));
     expect(T.findClip(store.project, a.id).clip.duration).toBe(s(2));
+    tl.dispose();
+  });
+
+  it('does not open transitions panel or select a ghost transition when the track is locked', () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    T.mainTrack(p).locked = true;
+    const { store, ctx, tl } = mountTimeline(p);
+    const show = vi.spyOn(ctx.assets, 'show');
+    const chip = tl.el.querySelector('.tl-transition');
+    chip.click();
+    expect(T.findClip(store.project, a.id).clip.transition).toBe(null);
+    expect(store.transition).toBe(null);
+    expect(show).not.toHaveBeenCalled();
+    tl.dispose();
+  });
+
+  it('does not open transitions panel or select a ghost transition when clips are too short', () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 0.05), clip('video', 0.05, 0.05));
+    const { store, ctx, tl } = mountTimeline(p);
+    const show = vi.spyOn(ctx.assets, 'show');
+    const chip = tl.el.querySelector('.tl-transition');
+    chip.click();
+    expect(T.findClip(store.project, a.id).clip.transition).toBe(null);
+    expect(store.transition).toBe(null);
+    expect(show).not.toHaveBeenCalled();
     tl.dispose();
   });
 });

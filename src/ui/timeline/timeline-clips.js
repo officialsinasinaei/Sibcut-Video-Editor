@@ -190,9 +190,8 @@ export function createClipsRenderer(ctx, env) {
             e.stopPropagation();
             const clip = T.findClip(store.project, id)?.clip;
             if (clip?.transition) store.selectTransition(id);
-            else {
+            else if (actions.applyTransition('mix', { clipId: id })) {
               ctx.assets.show('transitions');
-              actions.applyTransition('mix', { clipId: id });
               store.selectTransition(id);
             }
           });

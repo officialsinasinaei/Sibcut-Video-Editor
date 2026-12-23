@@ -321,6 +321,22 @@ describe('EditorStore selection', () => {
     expect(store.transition).toBe(null);
   });
 
+  it('refuses to select a missing clip or a clip without a transition', () => {
+    const store = storeWith(clip('video', 0, 2), clip('video', 2, 2));
+    const [a, b] = mainTrack(store.project).clips;
+    store.select(b.id);
+    const sel = events(store, 'select');
+    expect(store.selectTransition('missing')).toBe(false);
+    expect(store.selectTransition(a.id)).toBe(false);
+    expect(store.selectTransition(null)).toBe(false);
+    expect(store.transition).toBe(null);
+    expect(store.selectedIds).toEqual([b.id]);
+    expect(sel).toEqual([]);
+    store.update('Transition', (p) => setTransition(p, a.id, 'mix'));
+    expect(store.selectTransition(a.id)).toBe(true);
+    expect(store.transition).toBe(a.id);
+  });
+
   it('clears everything when another project is loaded', () => {
     const store = storeWith(clip('video', 0, 2), clip('video', 2, 2));
     const [a] = mainTrack(store.project).clips;

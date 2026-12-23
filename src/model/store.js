@@ -362,9 +362,11 @@ export class EditorStore extends Emitter {
 
   /** Select the transition after clipId (shown in the details panel). */
   selectTransition(clipId) {
+    if (!clipId || !findClip(this.project, clipId)?.clip.transition) return false;
     this.selection.clear();
     this.transition = clipId;
     this.emit('select', { ids: [], transition: clipId });
+    return true;
   }
 
   select(ids, { add = false, toggle = false } = {}) {
