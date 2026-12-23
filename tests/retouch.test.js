@@ -209,7 +209,7 @@ describe('retouch model', () => {
     applyAttributes(d, got, ['retouch'], c.duration);
     expect(d.faceShape).toEqual(c.faceShape);
     expect(d.hairColor).toEqual(c.hairColor);
-    expect(LAYER_FS).toMatch(/vec2 uv = warped\(v_uv\);/);
+    expect(LAYER_FS).toMatch(/vec2 uv = showOrig \? v_uv : warped\(v_uv\);/);
     expect(LAYER_FS).toMatch(/return u_warpFaces > 0 \? warpUv\(uv\) : uv;/);
     expect(LAYER_FS).toMatch(/if \(u_faceFixOn == 1\) c\.rgb = faceFix\(uv, c\.rgb\)/);
     expect(LAYER_FS).toMatch(/if \(u_hairOn == 1\) c\.rgb = hairRecolor\(uv, c\.rgb\)/);
