@@ -460,8 +460,9 @@ describe('peaks caching, status, and FFmpeg fallback', () => {
     expect(getDesktopPeaks()).toBeNull();
     expect(await extractPeaks({ sourcePath: 'C:\\a.mp4' })).toBeNull();
 
-    vi.stubGlobal('window', {
-      sibcutDesktop: {
+    const prevDesktop = window.sibcutDesktop;
+    try {
+      window.sibcutDesktop = {
         isDesktop: true,
         peaks: {
           extract: vi.fn(async () => ({
@@ -471,12 +472,15 @@ describe('peaks caching, status, and FFmpeg fallback', () => {
             duration: 1,
           })),
         },
-      },
-    });
-    const api = getDesktopPeaks();
-    expect(api).not.toBeNull();
-    const res = await api.extractPeaks({ sourcePath: 'C:\\a.mp4', rate: 100 });
-    expect(res.data[1]).toBe(0.5);
-    expect(res.rms[0]).toBeCloseTo(0.35, 5);
+      };
+      const api = getDesktopPeaks();
+      expect(api).not.toBeNull();
+      const res = await api.extractPeaks({ sourcePath: 'C:\\a.mp4', rate: 100 });
+      expect(res.data[1]).toBe(0.5);
+      expect(res.rms[0]).toBeCloseTo(0.35, 5);
+    } finally {
+      if (prevDesktop === undefined) delete window.sibcutDesktop;
+      else window.sibcutDesktop = prevDesktop;
+    }
   });
 });
