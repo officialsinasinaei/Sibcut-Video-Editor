@@ -166,6 +166,21 @@ describe('commands', () => {
     expect(commands.get('extractAudio').enabled()).toBe(false);
   });
 
+  it('pauses playback and reveals the playhead when stepping frames', async () => {
+    const { commands, store, ctx } = await load(false);
+    const pause = vi.fn(() => { ctx.player.playing = false; });
+    const revealPlayhead = vi.fn();
+    ctx.player = { playing: true, pause };
+    ctx.timeline = { ...ctx.timeline, revealPlayhead };
+    commands.run('frameForward');
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(store.time).toBe(33_333);
+    expect(revealPlayhead).toHaveBeenCalledTimes(1);
+    commands.run('framesBack');
+    expect(store.time).toBe(0);
+    expect(revealPlayhead).toHaveBeenCalledTimes(2);
+  });
+
   it('report the first key for menus and an empty string for keyless commands', async () => {
     const { commands } = await load(false);
     expect(commands.keyFor('redo')).toBe('Mod+Shift+Z');

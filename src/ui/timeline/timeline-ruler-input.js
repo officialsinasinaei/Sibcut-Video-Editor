@@ -3,7 +3,7 @@
  * tracks context menu, roving keyboard navigation, and payload/file drops.
  */
 import { announce } from '../../lib/dom.js';
-import { US, timecode, snapToFrame } from '../../lib/time.js';
+import { US, timecode, snapToFrame, frameIndex } from '../../lib/time.js';
 import * as T from '../../model/timeline.js';
 import { isBodyEffect } from '../../model/body-effects.js';
 import { canHaveEffects } from '../../model/clip-effects.js';
@@ -16,7 +16,7 @@ export function bindTimelineInput(ctx, env) {
   const {
     ruler, playhead, content, scroller, tracksEl, previewLine, insertLine, clipEls,
     dragCtrl, getRows, getPps, setPps, getCentered, getPressedId, getPointerFocus, setActiveId,
-    contentPoint, timeToX, xToTime, headerWidth, drawRulerNow, setMarkerPreview, render, queueRender, notifyView, scrollSeek,
+    contentPoint, timeToX, xToTime, headerWidth, drawRulerNow, setMarkerPreview, render, queueRender, notifyView, scrollSeek, revealPlayhead,
   } = env;
   const { tip, rowAt, dropTarget, snapThreshold, showSnap, autoScroll, stopAutoScroll, isAutoScrolling, getDrag } = dragCtrl;
 
@@ -177,19 +177,40 @@ export function bindTimelineInput(ctx, env) {
     ].filter(Boolean), { label: 'Ruler' });
   });
   playhead.querySelector('.tl-playhead-cap').addEventListener('pointerdown', scrub);
+  const stepByFrames = (frames) => {
+    if (player?.playing) player.pause();
+    const target = Math.max(0, Math.min(store.duration, Math.round(((frameIndex(store.time, store.fps) + frames) * US) / store.fps)));
+    store.seek(target);
+    revealPlayhead?.();
+  };
+  const runStep = (dir, big) => {
+    const id = big ? (dir < 0 ? 'framesBack' : 'framesForward') : (dir < 0 ? 'frameBack' : 'frameForward');
+    if (ctx.commands?.run && ctx.commands.byId?.has(id)) {
+      ctx.commands.run(id);
+      return;
+    }
+    stepByFrames(dir * (big ? 10 : 1));
+  };
   ruler.addEventListener('keydown', (e) => {
-    const f = Math.round(US / store.fps);
-    const map = { ArrowLeft: -f, ArrowRight: f, PageUp: -US, PageDown: US };
-    if (e.key in map) {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       e.stopPropagation();
-      store.seek(store.time + map[e.key] * (e.shiftKey ? 10 : 1));
+      runStep(e.key === 'ArrowRight' ? 1 : -1, e.shiftKey);
+    } else if (e.key === 'PageUp' || e.key === 'PageDown') {
+      e.preventDefault();
+      e.stopPropagation();
+      stepByFrames((e.key === 'PageDown' ? 1 : -1) * Math.round(store.fps) * (e.shiftKey ? 10 : 1));
     } else if (e.key === 'Home') {
       e.preventDefault();
+      e.stopPropagation();
       store.seek(0);
+      revealPlayhead?.();
     } else if (e.key === 'End') {
       e.preventDefault();
+      e.stopPropagation();
       store.seek(store.duration);
+      revealPlayhead?.();
     }
   });
   ruler.addEventListener('dblclick', (e) => {
@@ -279,7 +300,15 @@ export function bindTimelineInput(ctx, env) {
   }
 
   // Keyboard navigation inside the tracks (roving focus over clips).
+  // Bare / Shift Left & Right step the playhead frame-by-frame like pro NLEs;
+  // Ctrl/Cmd + Left & Right move selection between clips; Alt + Left & Right nudge.
   tracksEl.addEventListener('keydown', (e) => {
+    if (!e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      e.stopPropagation();
+      runStep(e.key === 'ArrowRight' ? 1 : -1, e.shiftKey);
+      return;
+    }
     const node = e.target.closest?.('.tl-clip');
     if (!node) return;
     const id = node.dataset.id;
@@ -305,7 +334,7 @@ export function bindTimelineInput(ctx, env) {
       store.update('Nudge clip', (p) => T.nudgeClips(p, id, d, { ...store.opts, with: store.selectedIds }), { coalesce: `nudge:${id}` });
       return;
     }
-    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
       e.preventDefault();
       e.stopPropagation();
       go(f.track.clips[f.index + (e.key === 'ArrowRight' ? 1 : -1)]);

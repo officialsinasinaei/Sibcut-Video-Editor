@@ -988,3 +988,89 @@ describe('Wave 2 timeline regressions', () => {
   });
 });
 
+describe('timeline arrow keys step the playhead', () => {
+  it('steps playhead frame-by-frame on Left/Right and 10 frames on Shift+Left/Right even with a clip focused, pausing playback', () => {
+    const p = fixture();
+    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    const { store, tl, tracks, node, ctx } = mountTimeline(p);
+    ctx.player.playing = true;
+    ctx.player.pause = vi.fn(() => { ctx.player.playing = false; });
+    node(a.id).focus();
+    store.select(a.id);
+
+    const key = (target, k, opts = {}) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...opts });
+      target.dispatchEvent(ev);
+      return ev;
+    };
+
+    key(node(a.id), 'ArrowRight');
+    expect(ctx.player.pause).toHaveBeenCalledTimes(1);
+    expect(store.time).toBe(33_333);
+    expect(store.selection.has(a.id)).toBe(true);
+
+    key(node(a.id), 'ArrowRight');
+    expect(store.time).toBe(66_667);
+
+    key(node(a.id), 'ArrowRight', { shiftKey: true });
+    expect(store.time).toBe(400_000);
+
+    key(node(a.id), 'ArrowLeft');
+    expect(store.time).toBe(366_667);
+
+    key(node(a.id), 'ArrowLeft', { shiftKey: true });
+    expect(store.time).toBe(33_333);
+
+    // Ctrl+ArrowRight still moves clip selection along the track
+    key(node(a.id), 'ArrowRight', { ctrlKey: true });
+    expect(store.selection.has(b.id)).toBe(true);
+    expect(store.time).toBe(33_333);
+
+    // Ruler Arrow keys also step on the exact whole-microsecond frame grid
+    const ruler = tl.el.querySelector('.tl-ruler');
+    store.seek(0);
+    key(ruler, 'ArrowRight');
+    expect(store.time).toBe(33_333);
+    key(ruler, 'ArrowRight');
+    expect(store.time).toBe(66_667);
+    key(ruler, 'ArrowLeft');
+    expect(store.time).toBe(33_333);
+
+    // Works when focus is on tracks container itself
+    tracks.focus();
+    key(tracks, 'ArrowRight');
+    expect(store.time).toBe(66_667);
+    tl.dispose();
+  });
+
+  it('reveals the playhead when stepping off the right or left edge of the timeline view', () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 20));
+    const { store, tl, scroller, node } = mountTimeline(p);
+    Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 300 });
+    Object.defineProperty(tl.el.querySelector('.tl-headers'), 'offsetWidth', { configurable: true, value: 98 });
+    let sl = 0;
+    Object.defineProperty(scroller, 'scrollLeft', {
+      configurable: true,
+      get: () => sl,
+      set: (v) => { sl = v; },
+    });
+    store.seek(0);
+    // Ensure zoomed in enough that stepping 6.7s crosses the right edge of the 202px viewport.
+    while (tl.pps < 40) tl.zoomBy(2);
+    const firstClip = tl.el.querySelector('.tl-clip');
+    firstClip.focus();
+    for (let i = 0; i < 20; i++) {
+      firstClip.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true, cancelable: true }));
+    }
+    expect(store.time).toBeGreaterThan(5_000_000);
+    expect(sl).toBeGreaterThan(0);
+    // Stepping back to 0 pulls scrollLeft back left
+    tl.el.querySelector('.tl-ruler').dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }));
+    expect(store.time).toBe(0);
+    expect(sl).toBe(0);
+    tl.dispose();
+  });
+});
+
+

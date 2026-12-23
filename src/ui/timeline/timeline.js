@@ -321,6 +321,7 @@ export function createTimeline(ctx) {
     getPointerFocus: () => pointerFocus,
     setActiveId: (id) => { activeId = id; },
     contentPoint, timeToX, xToTime, headerWidth, drawRulerNow, setMarkerPreview, render, queueRender, notifyView, scrollSeek,
+    revealPlayhead: () => followPlayhead(),
   });
 
   // ---- Store wiring --------------------------------------------------------
@@ -392,6 +393,7 @@ export function createTimeline(ctx) {
     },
     zoomToFit,
     setTool: toolbar.setTool,
+    revealPlayhead: () => followPlayhead(),
     dropPayload,
     render,
     get pps() {

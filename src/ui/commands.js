@@ -22,7 +22,17 @@ export function createCommands(ctx) {
   const player = () => ctx.player;
   const timeline = () => ctx.timeline;
   // From the frame on screen to the start of another, at the export's whole-microsecond frame times.
-  const step = (frames) => store.seek(Math.round(((frameIndex(store.time, store.fps) + frames) * US) / store.fps));
+  const step = (frames) => {
+    const p = player();
+    if (p?.playing) p.pause();
+    const target = Math.max(0, Math.min(store.duration, Math.round(((frameIndex(store.time, store.fps) + frames) * US) / store.fps)));
+    store.seek(target);
+    timeline()?.revealPlayhead?.();
+  };
+  const seekAndReveal = (t) => {
+    store.seek(t);
+    timeline()?.revealPlayhead?.();
+  };
   const hasSel = () => store.selection.size > 0;
   const multicamSel = () => isMulticam(store.selected?.clip);
   const stepTimeline = (dir) => {
@@ -38,10 +48,10 @@ export function createCommands(ctx) {
     { id: 'frameForward', label: 'Next frame', group: 'Playback', keys: ['ArrowRight'], run: () => step(1) },
     { id: 'framesBack', label: 'Back 10 frames', group: 'Playback', keys: ['Shift+ArrowLeft'], run: () => step(-10) },
     { id: 'framesForward', label: 'Forward 10 frames', group: 'Playback', keys: ['Shift+ArrowRight'], run: () => step(10) },
-    { id: 'prevEdit', label: 'Previous edit point', group: 'Playback', keys: ['ArrowUp'], run: () => store.seek(editPoint(store.project, store.time, -1)) },
-    { id: 'nextEdit', label: 'Next edit point', group: 'Playback', keys: ['ArrowDown'], run: () => store.seek(editPoint(store.project, store.time, 1)) },
-    { id: 'toStart', label: 'Go to start', group: 'Playback', keys: ['Home'], run: () => store.seek(0) },
-    { id: 'toEnd', label: 'Go to end', group: 'Playback', keys: ['End'], run: () => store.seek(store.duration) },
+    { id: 'prevEdit', label: 'Previous edit point', group: 'Playback', keys: ['ArrowUp'], run: () => seekAndReveal(editPoint(store.project, store.time, -1)) },
+    { id: 'nextEdit', label: 'Next edit point', group: 'Playback', keys: ['ArrowDown'], run: () => seekAndReveal(editPoint(store.project, store.time, 1)) },
+    { id: 'toStart', label: 'Go to start', group: 'Playback', keys: ['Home'], run: () => seekAndReveal(0) },
+    { id: 'toEnd', label: 'Go to end', group: 'Playback', keys: ['End'], run: () => seekAndReveal(store.duration) },
     { id: 'playRange', label: 'Play in to out', group: 'Playback', keys: ['Shift+Space'], run: () => (player()?.playing ? player().pause() : player()?.play({ range: true })), enabled: () => Boolean(store.project.range) },
     { id: 'toggleLoop', label: 'Loop playback', group: 'Playback', keys: ['Mod+Shift+L'], run: () => ctx.toggleLoop?.(), checked: () => Boolean(ctx.player?.loop) },
     { id: 'shuttleBack', label: 'Shuttle back one second', group: 'Playback', keys: ['J'], run: () => { player()?.pause(); step(-store.fps); } },
