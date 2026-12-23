@@ -156,6 +156,7 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
   }),
   faceParse: Object.freeze({
     info: () => ipcRenderer.invoke('sibcut:face-parse-info'),
+    detect: (payload) => ipcRenderer.invoke('sibcut:face-parse-detect', payload),
     run: (payload) => ipcRenderer.invoke('sibcut:face-parse-run', payload),
   }),
   denoise: Object.freeze({

@@ -5,7 +5,19 @@ const os = require('node:os');
 const path = require('node:path');
 
 const MODEL_FILENAME = 'resnet18_v2.onnx';
+const YUNET_MODEL_FILENAME = 'face_detection_yunet_2023mar.onnx';
 const MODEL_INPUT_SIZE = 512;
+const YUNET_INPUT_SIZE = 640;
+const YUNET_STRIDES = Object.freeze([8, 16, 32]);
+const YUNET_SCORE_THRESHOLD = 0.55;
+const YUNET_NMS_IOU = 0.35;
+const YUNET_MAX_FACES = 3;
+const AUTO_ROI_SCALE = 2.1;
+const AUTO_ROI_MIN_SIDE = 128;
+const AUTO_ROI_SKIP_SQUARE_RATIO = 0.82;
+const HAIR_HAT_SUPPRESS = 1.15;
+const HAIR_PROB_LOW = 0.35;
+const HAIR_PROB_HIGH = 0.65;
 const NUM_CLASSES = 19;
 const DEFAULT_OUTPUT_SIZE = 512;
 const MIN_OUTPUT_SIZE = 256;
@@ -39,6 +51,34 @@ function resolveModelPath() {
     path.join(process.resourcesPath || '', 'models', 'face-parse', MODEL_FILENAME),
   ];
   return candidates.find((p) => p && fs.existsSync(p)) || null;
+}
+
+function resolveYunetModelPath(bisenetModelPath = null) {
+  if (process.env.SIBCUT_YUNET_MODEL_PATH && fs.existsSync(process.env.SIBCUT_YUNET_MODEL_PATH)) {
+    return path.resolve(process.env.SIBCUT_YUNET_MODEL_PATH);
+  }
+  const candidates = [];
+  if (bisenetModelPath) {
+    candidates.push(path.join(path.dirname(bisenetModelPath), YUNET_MODEL_FILENAME));
+  }
+  candidates.push(
+    path.join(__dirname, '..', 'build', 'face-parse', YUNET_MODEL_FILENAME),
+    path.join(process.resourcesPath || '', 'models', 'face-parse', YUNET_MODEL_FILENAME),
+  );
+  return candidates.find((p) => p && fs.existsSync(p)) || null;
+}
+
+function clamp01(v) {
+  if (!(v > 0)) return 0;
+  if (v >= 1) return 1;
+  return v;
+}
+
+function smoothstep01(edge0, edge1, x) {
+  if (x <= edge0) return 0;
+  if (x >= edge1) return 1;
+  const t = (x - edge0) / (edge1 - edge0);
+  return t * t * (3 - 2 * t);
 }
 
 function formatEp(ep) {
@@ -78,11 +118,32 @@ function computeOutputDims(width, height, requestedSize) {
   };
 }
 
+function validateDetectPayload(payload) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Face detect payload must be an object.');
+  }
+  const { rgba, width, height } = payload;
+  if (!Number.isInteger(width) || width <= 0 || width > MAX_INPUT_DIM) {
+    throw new Error(`Invalid face detect width: ${width}`);
+  }
+  if (!Number.isInteger(height) || height <= 0 || height > MAX_INPUT_DIM) {
+    throw new Error(`Invalid face detect height: ${height}`);
+  }
+  const bytes = toByteView(rgba);
+  const expectedBytes = width * height * 4;
+  if (!bytes || bytes.byteLength !== expectedBytes) {
+    throw new Error(
+      `Invalid face detect RGBA buffer size: expected ${expectedBytes} bytes, got ${bytes ? bytes.byteLength : 0}.`,
+    );
+  }
+  return { bytes, width, height };
+}
+
 function validateRunPayload(payload) {
   if (!payload || typeof payload !== 'object') {
     throw new Error('Face parse payload must be an object.');
   }
-  const { rgba, width, height, size } = payload;
+  const { rgba, width, height, size, roi } = payload;
   if (!Number.isInteger(width) || width <= 0 || width > MAX_INPUT_DIM) {
     throw new Error(`Invalid face parse width: ${width}`);
   }
@@ -96,8 +157,201 @@ function validateRunPayload(payload) {
       `Invalid face parse RGBA buffer size: expected ${expectedBytes} bytes, got ${bytes ? bytes.byteLength : 0}.`,
     );
   }
-  const out = computeOutputDims(width, height, size);
-  return { bytes, width, height, outW: out.width, outH: out.height };
+  const clampedSize = clampOutputSize(size);
+  const out = computeOutputDims(width, height, clampedSize);
+  return {
+    bytes,
+    width,
+    height,
+    size: clampedSize,
+    outW: out.width,
+    outH: out.height,
+    hasCallerRoi: roi !== undefined && roi !== null && roi !== false,
+  };
+}
+
+function rgbaToYunetLetterboxBgr(rgba, srcW, srcH, out = null, dstSize = YUNET_INPUT_SIZE) {
+  const plane = dstSize * dstSize;
+  const dst = out && out.length === plane * 3 ? out : new Float32Array(plane * 3);
+  dst.fill(0);
+
+  const scale = Math.min(dstSize / srcW, dstSize / srcH);
+  const drawW = Math.max(1, Math.min(dstSize, Math.round(srcW * scale)));
+  const drawH = Math.max(1, Math.min(dstSize, Math.round(srcH * scale)));
+  const padX = Math.floor((dstSize - drawW) * 0.5);
+  const padY = Math.floor((dstSize - drawH) * 0.5);
+  const gOff = plane;
+  const rOff = plane * 2;
+
+  if (srcW === dstSize && srcH === dstSize) {
+    for (let i = 0, p = 0; i < plane; i++, p += 4) {
+      dst[i] = rgba[p + 2];
+      dst[gOff + i] = rgba[p + 1];
+      dst[rOff + i] = rgba[p];
+    }
+    return { input: dst, dstSize, drawW, drawH, padX, padY, scale };
+  }
+
+  const invScaleX = srcW / drawW;
+  const invScaleY = srcH / drawH;
+
+  for (let dy = 0; dy < drawH; dy++) {
+    const sy = Math.max(0, Math.min(srcH - 1, (dy + 0.5) * invScaleY - 0.5));
+    const y0 = sy | 0;
+    const y1 = y0 + 1 < srcH ? y0 + 1 : y0;
+    const wy = sy - y0;
+    const wy0 = 1 - wy;
+    const row0 = y0 * srcW * 4;
+    const row1 = y1 * srcW * 4;
+    const dstRow = (padY + dy) * dstSize + padX;
+
+    for (let dx = 0; dx < drawW; dx++) {
+      const sx = Math.max(0, Math.min(srcW - 1, (dx + 0.5) * invScaleX - 0.5));
+      const x0 = sx | 0;
+      const x1 = x0 + 1 < srcW ? x0 + 1 : x0;
+      const wx = sx - x0;
+      const wx0 = 1 - wx;
+      const c0 = x0 * 4;
+      const c1 = x1 * 4;
+
+      const p00 = row0 + c0;
+      const p01 = row0 + c1;
+      const p10 = row1 + c0;
+      const p11 = row1 + c1;
+
+      const w00 = wx0 * wy0;
+      const w01 = wx * wy0;
+      const w10 = wx0 * wy;
+      const w11 = wx * wy;
+
+      const i = dstRow + dx;
+      dst[i] = rgba[p00 + 2] * w00 + rgba[p01 + 2] * w01 + rgba[p10 + 2] * w10 + rgba[p11 + 2] * w11;
+      dst[gOff + i] = rgba[p00 + 1] * w00 + rgba[p01 + 1] * w01 + rgba[p10 + 1] * w10 + rgba[p11 + 1] * w11;
+      dst[rOff + i] = rgba[p00] * w00 + rgba[p01] * w01 + rgba[p10] * w10 + rgba[p11] * w11;
+    }
+  }
+
+  return { input: dst, dstSize, drawW, drawH, padX, padY, scale };
+}
+
+function computeBoxIou(a, b) {
+  const ax1 = a[0] + a[2];
+  const ay1 = a[1] + a[3];
+  const bx1 = b[0] + b[2];
+  const by1 = b[1] + b[3];
+  const ix0 = Math.max(a[0], b[0]);
+  const iy0 = Math.max(a[1], b[1]);
+  const ix1 = Math.min(ax1, bx1);
+  const iy1 = Math.min(ay1, by1);
+  const iw = Math.max(0, ix1 - ix0);
+  const ih = Math.max(0, iy1 - iy0);
+  const inter = iw * ih;
+  if (!(inter > 0)) return 0;
+  const union = a[2] * a[3] + b[2] * b[3] - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function decodeYunetOutputs(outputs, meta, {
+  scoreThreshold = YUNET_SCORE_THRESHOLD,
+  nmsIou = YUNET_NMS_IOU,
+  maxFaces = YUNET_MAX_FACES,
+} = {}) {
+  if (!outputs || !meta) return [];
+  const { dstSize = YUNET_INPUT_SIZE, drawW, drawH, padX, padY } = meta;
+  if (!(drawW > 0) || !(drawH > 0)) return [];
+
+  const candidates = [];
+  for (const stride of YUNET_STRIDES) {
+    const clsData = outputs[`cls_${stride}`]?.data;
+    const objData = outputs[`obj_${stride}`]?.data;
+    const bboxData = outputs[`bbox_${stride}`]?.data;
+    const kpsData = outputs[`kps_${stride}`]?.data;
+    if (!clsData || !objData || !bboxData) continue;
+
+    const cols = Math.floor(dstSize / stride);
+    const rows = Math.floor(dstSize / stride);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const idx = r * cols + c;
+        const score = Math.sqrt(clamp01(clsData[idx]) * clamp01(objData[idx]));
+        if (!(score >= scoreThreshold)) continue;
+
+        const bOff = idx * 4;
+        const cx = (c + bboxData[bOff]) * stride;
+        const cy = (r + bboxData[bOff + 1]) * stride;
+        const bw = Math.exp(bboxData[bOff + 2]) * stride;
+        const bh = Math.exp(bboxData[bOff + 3]) * stride;
+
+        const x0 = clamp01((cx - bw * 0.5 - padX) / drawW);
+        const y0 = clamp01((cy - bh * 0.5 - padY) / drawH);
+        const x1 = clamp01((cx + bw * 0.5 - padX) / drawW);
+        const y1 = clamp01((cy + bh * 0.5 - padY) / drawH);
+        const w = x1 - x0;
+        const h = y1 - y0;
+        if (!(w > 0 && h > 0)) continue;
+
+        const kps = [];
+        if (kpsData && kpsData.length >= (idx + 1) * 10) {
+          const kOff = idx * 10;
+          for (let k = 0; k < 5; k++) {
+            const kx = (c + kpsData[kOff + k * 2]) * stride;
+            const ky = (r + kpsData[kOff + k * 2 + 1]) * stride;
+            kps.push([
+              clamp01((kx - padX) / drawW),
+              clamp01((ky - padY) / drawH),
+            ]);
+          }
+          // Reject upside-down reflections (eye center below mouth center).
+          const eyeY = (kps[0][1] + kps[1][1]) * 0.5;
+          const mouthY = (kps[3][1] + kps[4][1]) * 0.5;
+          if (eyeY > mouthY) continue;
+        }
+
+        candidates.push({ box: [x0, y0, w, h], score, kps });
+      }
+    }
+  }
+
+  // Greedy NMS by score descending.
+  candidates.sort((a, b) => b.score - a.score);
+  const kept = [];
+  for (const cand of candidates) {
+    let suppressed = false;
+    for (const prev of kept) {
+      if (computeBoxIou(cand.box, prev.box) > nmsIou) {
+        suppressed = true;
+        break;
+      }
+    }
+    if (!suppressed) kept.push(cand);
+  }
+
+  // Prefer the dominant face: sort by area * score descending and cap at maxFaces.
+  kept.sort((a, b) => (b.box[2] * b.box[3] * b.score) - (a.box[2] * a.box[3] * a.score));
+  return kept.slice(0, maxFaces);
+}
+
+function computeSquareFaceRoi(box, srcW, srcH, scale = AUTO_ROI_SCALE, minSide = AUTO_ROI_MIN_SIDE) {
+  const [bx, by, bw, bh] = box;
+  const maxDim = Math.min(srcW, srcH);
+  const rawSide = Math.round(Math.max(bw * srcW, bh * srcH) * scale);
+  const side = Math.max(Math.min(minSide, maxDim), Math.min(maxDim, rawSide));
+  const cx = (bx + bw * 0.5) * srcW;
+  const cy = (by + bh * 0.48) * srcH;
+  const x0 = Math.max(0, Math.min(srcW - side, Math.round(cx - side * 0.5)));
+  const y0 = Math.max(0, Math.min(srcH - side, Math.round(cy - side * 0.5)));
+  return { x0, y0, side };
+}
+
+function cropRgbaSquare(src, srcW, _srcH, x0, y0, side) {
+  const dst = new Uint8Array(side * side * 4);
+  const rowBytes = side * 4;
+  const srcStride = srcW * 4;
+  for (let y = 0; y < side; y++) {
+    const sStart = (y0 + y) * srcStride + x0 * 4;
+    dst.set(src.subarray(sStart, sStart + rowBytes), y * rowBytes);
+  }
+  return dst;
 }
 
 function rgbaToModelNchw(rgba, srcW, srcH, out = null, dstSize = MODEL_INPUT_SIZE) {
@@ -300,7 +554,9 @@ function packSoftMasks(logits, modelW = MODEL_INPUT_SIZE, modelH = MODEL_INPUT_S
     const mouth = expBuf[11] * invSum;
     const lips = (expBuf[12] + expBuf[13]) * invSum;
     const neck = expBuf[14] * invSum;
-    const hair = expBuf[17] * invSum;
+    const hat = expBuf[18] * invSum;
+    const rawHair = expBuf[17] * invSum * Math.max(0, 1 - hat * HAIR_HAT_SUPPRESS);
+    const hair = rawHair * smoothstep01(HAIR_PROB_LOW, HAIR_PROB_HIGH, rawHair);
     const faceUnion = (
       expBuf[1] + expBuf[2] + expBuf[3] + expBuf[4] + expBuf[5]
       + expBuf[10] + expBuf[11] + expBuf[12] + expBuf[13]
@@ -420,15 +676,22 @@ function registerFaceParseIpc({
   app: appArg,
   ort: ortOverride = null,
   modelPath: modelPathOverride = null,
+  yunetModelPath: yunetModelPathOverride = null,
   logger = console,
   probeDml = true,
 } = {}) {
   let ort = ortOverride;
   let inferenceSession = null;
+  let yunetSession = null;
   let activeBackend = 'unavailable';
   let activeModelPath = null;
+  let activeYunetModelPath = null;
   let initPromise = null;
+  let yunetInitPromise = null;
+  let yunetMutex = Promise.resolve();
+  let warnedMissingYunet = false;
   let sharedNchw = null;
+  let sharedYunetBgr = null;
   let sharedMasks512 = null;
   let sharedFeatures512 = null;
 
@@ -473,6 +736,76 @@ function registerFaceParseIpc({
       return modelPathOverride && fs.existsSync(modelPathOverride) ? modelPathOverride : null;
     }
     return resolveModelPath();
+  }
+
+  function resolveEffectiveYunetModelPath() {
+    if (yunetModelPathOverride !== null) {
+      return yunetModelPathOverride && fs.existsSync(yunetModelPathOverride) ? yunetModelPathOverride : null;
+    }
+    return resolveYunetModelPath(resolveEffectiveModelPath());
+  }
+
+  async function ensureYunetSession() {
+    if (yunetSession) return yunetSession;
+    if (!yunetInitPromise) {
+      yunetInitPromise = (async () => {
+        const yunetPath = resolveEffectiveYunetModelPath();
+        activeYunetModelPath = yunetPath;
+        if (!yunetPath) {
+          if (!warnedMissingYunet) {
+            warnedMissingYunet = true;
+            logger?.warn?.('[face-parse-ipc] YuNet detector model not found; running full-frame parsing.');
+          }
+          return null;
+        }
+        if (!ort) ort = require('onnxruntime-node');
+        const cpuThreads = Math.max(2, Math.min(4, os.cpus()?.length || 4));
+        const sess = await ort.InferenceSession.create(yunetPath, {
+          executionProviders: ['cpu'],
+          graphOptimizationLevel: 'all',
+          executionMode: 'sequential',
+          enableCpuMemArena: true,
+          enableMemPattern: true,
+          logSeverityLevel: 3,
+          intraOpNumThreads: cpuThreads,
+          interOpNumThreads: 1,
+        });
+        yunetSession = sess;
+        logger?.info?.(`[face-parse-ipc] YuNet detector ready on cpu (${path.basename(yunetPath)})`);
+        return yunetSession;
+      })().catch((err) => {
+        yunetInitPromise = null;
+        logger?.warn?.(`[face-parse-ipc] YuNet init failed: ${err?.message || String(err)}`);
+        return null;
+      });
+    }
+    return yunetInitPromise;
+  }
+
+  function runYunetOnRgba(bytes, width, height) {
+    const task = yunetMutex.then(async () => {
+      const t0 = performance.now();
+      const session = await ensureYunetSession();
+      if (!session) return { faces: [], elapsedMs: 0 };
+
+      const letterbox = rgbaToYunetLetterboxBgr(bytes, width, height, sharedYunetBgr, YUNET_INPUT_SIZE);
+      sharedYunetBgr = letterbox.input;
+      const inputName = Array.isArray(session?.inputNames) && session.inputNames[0]
+        ? session.inputNames[0]
+        : 'input';
+      const tensor = new ort.Tensor('float32', sharedYunetBgr, [1, 3, YUNET_INPUT_SIZE, YUNET_INPUT_SIZE]);
+      let out = null;
+      try {
+        out = await session.run({ [inputName]: tensor });
+        const faces = decodeYunetOutputs(out, letterbox);
+        return { faces, elapsedMs: performance.now() - t0 };
+      } finally {
+        tensor.dispose?.();
+        for (const x of Object.values(out || {})) x?.dispose?.();
+      }
+    });
+    yunetMutex = task.catch(() => {});
+    return task;
   }
 
   async function ensureSession() {
@@ -673,15 +1006,24 @@ function registerFaceParseIpc({
   function disposeAll() {
     cancelAll();
     sharedNchw = null;
+    sharedYunetBgr = null;
     sharedMasks512 = null;
     sharedFeatures512 = null;
     const sess = inferenceSession;
+    const detSess = yunetSession;
     inferenceSession = null;
+    yunetSession = null;
     initPromise = null;
+    yunetInitPromise = null;
     activeBackend = 'unavailable';
-    return sess?.release?.().catch((err) => {
+    activeYunetModelPath = null;
+    const releaseMain = sess?.release?.().catch((err) => {
       logger?.warn?.(`[face-parse-ipc] session release failed: ${err?.message || String(err)}`);
     }) || Promise.resolve();
+    const releaseDet = detSess?.release?.().catch((err) => {
+      logger?.warn?.(`[face-parse-ipc] YuNet release failed: ${err?.message || String(err)}`);
+    }) || Promise.resolve();
+    return Promise.all([releaseMain, releaseDet]).then(() => undefined);
   }
 
   const electronApp = appArg || (() => { try { return require('electron').app; } catch { return null; } })();
@@ -704,8 +1046,15 @@ function registerFaceParseIpc({
     };
   });
 
+  ipcMain.handle('sibcut:face-parse-detect', async (_event, payload) => {
+    const { bytes, width, height } = validateDetectPayload(payload);
+    return runYunetOnRgba(bytes, width, height);
+  });
+
   ipcMain.handle('sibcut:face-parse-run', async (event, payload) => {
-    const { bytes, width, height, outW, outH } = validateRunPayload(payload);
+    const validated = validateRunPayload(payload);
+    const { bytes, width, height, size, hasCallerRoi } = validated;
+    let { outW, outH } = validated;
     const sender = event?.sender || null;
     watchSender(sender);
 
@@ -716,7 +1065,35 @@ function registerFaceParseIpc({
       }
 
       const t0 = performance.now();
-      sharedNchw = rgbaToModelNchw(bytes, width, height, sharedNchw, MODEL_INPUT_SIZE);
+      let runBytes = bytes;
+      let runW = width;
+      let runH = height;
+      let roiNorm = [0, 0, 1, 1];
+      let cropped = false;
+
+      if (!hasCallerRoi && resolveEffectiveYunetModelPath()) {
+        try {
+          const detected = await runYunetOnRgba(bytes, width, height);
+          const primary = detected.faces?.[0];
+          if (primary?.box) {
+            const { x0, y0, side } = computeSquareFaceRoi(primary.box, width, height);
+            const alreadyCloseSquare = width === height && side >= width * AUTO_ROI_SKIP_SQUARE_RATIO;
+            if (!alreadyCloseSquare && side > 0) {
+              runBytes = cropRgbaSquare(bytes, width, height, x0, y0, side);
+              runW = side;
+              runH = side;
+              roiNorm = [x0 / width, y0 / height, (x0 + side) / width, (y0 + side) / height];
+              outW = size;
+              outH = size;
+              cropped = true;
+            }
+          }
+        } catch (err) {
+          logger?.warn?.(`[face-parse-ipc] auto-ROI detection failed, using full frame: ${err?.message || String(err)}`);
+        }
+      }
+
+      sharedNchw = rgbaToModelNchw(runBytes, runW, runH, sharedNchw, MODEL_INPUT_SIZE);
       const execute = async (activeSess) => {
         const inputName = Array.isArray(activeSess?.inputNames) && activeSess.inputNames[0]
           ? activeSess.inputNames[0]
@@ -765,7 +1142,15 @@ function registerFaceParseIpc({
         }
       }
 
-      const stats = computeStats(packed.masks, packed.features, bytes, width, height, outW, outH);
+      const stats = computeStats(packed.masks, packed.features, runBytes, runW, runH, outW, outH);
+      const faceBox = stats.faceBox && cropped
+        ? [
+            roiNorm[0] + stats.faceBox[0] * (roiNorm[2] - roiNorm[0]),
+            roiNorm[1] + stats.faceBox[1] * (roiNorm[3] - roiNorm[1]),
+            roiNorm[0] + stats.faceBox[2] * (roiNorm[2] - roiNorm[0]),
+            roiNorm[1] + stats.faceBox[3] * (roiNorm[3] - roiNorm[1]),
+          ]
+        : stats.faceBox;
       return {
         width: outW,
         height: outH,
@@ -775,7 +1160,8 @@ function registerFaceParseIpc({
         faceCoverage: stats.faceCoverage,
         hairCoverage: stats.hairCoverage,
         hairLuma: stats.hairLuma,
-        faceBox: stats.faceBox,
+        faceBox,
+        roi: roiNorm,
         backend: activeBackend,
         elapsedMs: performance.now() - t0,
       };
@@ -793,6 +1179,7 @@ function registerFaceParseIpc({
     getStats: () => ({
       activeBackend,
       activeModelPath,
+      activeYunetModelPath,
       queueLength: queue.length,
     }),
   };
@@ -801,17 +1188,35 @@ function registerFaceParseIpc({
 module.exports = {
   registerFaceParseIpc,
   resolveModelPath,
+  resolveYunetModelPath,
+  validateDetectPayload,
   validateRunPayload,
   clampOutputSize,
   computeOutputDims,
   rgbaToModelNchw,
+  rgbaToYunetLetterboxBgr,
+  computeBoxIou,
+  decodeYunetOutputs,
+  computeSquareFaceRoi,
+  cropRgbaSquare,
   packSoftMasks,
   bilinearResampleRgba,
   computeStats,
   comparePackedOutputs,
   buildProbeInput,
   MODEL_FILENAME,
+  YUNET_MODEL_FILENAME,
   MODEL_INPUT_SIZE,
+  YUNET_INPUT_SIZE,
+  YUNET_STRIDES,
+  YUNET_SCORE_THRESHOLD,
+  YUNET_NMS_IOU,
+  YUNET_MAX_FACES,
+  AUTO_ROI_SCALE,
+  AUTO_ROI_MIN_SIDE,
+  HAIR_HAT_SUPPRESS,
+  HAIR_PROB_LOW,
+  HAIR_PROB_HIGH,
   NUM_CLASSES,
   DEFAULT_OUTPUT_SIZE,
   MIN_OUTPUT_SIZE,

@@ -113,7 +113,8 @@
         "from": "build/face-parse",
         "to": "models/face-parse",
         "filter": [
-          "resnet18_v2.onnx"
+          "resnet18_v2.onnx",
+          "face_detection_yunet_2023mar.onnx"
         ]
       }
     ],

@@ -98,6 +98,10 @@ export function getDesktopDenoise() {
   return getDesktopBridge()?.denoise ?? null;
 }
 
+/**
+ * Returns `{ info, run, detect? }` on desktop when the face-parse IPC bridge is available.
+ * `detect(payload)` runs YuNet face detection and returns normalized `[0..1]` boxes and keypoints.
+ */
 export function getDesktopFaceParse() {
   const fp = getDesktopBridge()?.faceParse;
   if (!fp || typeof fp.info !== 'function' || typeof fp.run !== 'function') return null;

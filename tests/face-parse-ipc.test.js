@@ -6,18 +6,30 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   registerFaceParseIpc,
   resolveModelPath,
+  resolveYunetModelPath,
+  validateDetectPayload,
   validateRunPayload,
   clampOutputSize,
   computeOutputDims,
   rgbaToModelNchw,
+  rgbaToYunetLetterboxBgr,
+  decodeYunetOutputs,
+  computeSquareFaceRoi,
   packSoftMasks,
   computeStats,
   MODEL_INPUT_SIZE,
+  YUNET_INPUT_SIZE,
   NUM_CLASSES,
   MAX_PENDING_QUEUE,
 } from '../electron/face-parse-ipc.cjs';
 import { getDesktopFaceParse } from '../src/desktop/bridge.js';
-import { FACE_PARSE_MODEL, fetchFaceParseModel, sha256Buffer } from '../tools/fetch-face-parse-model.mjs';
+import {
+  FACE_PARSE_MODEL,
+  YUNET_MODEL,
+  FACE_PARSE_MODELS,
+  fetchFaceParseModel,
+  sha256Buffer,
+} from '../tools/fetch-face-parse-model.mjs';
 
 function createFakeIpc() {
   const handlers = new Map();
@@ -90,11 +102,56 @@ function makeFakeOrt({ createImpl, runImpl } = {}) {
   };
 }
 
-function makeTempModelFile() {
+function makeTempModelFile({ withYunet = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-fp-test-'));
   const file = path.join(dir, 'resnet18_v2.onnx');
   fs.writeFileSync(file, 'fake-onnx');
-  return { dir, file };
+  let yunetFile = null;
+  if (withYunet) {
+    yunetFile = path.join(dir, 'face_detection_yunet_2023mar.onnx');
+    fs.writeFileSync(yunetFile, 'fake-yunet');
+  }
+  return { dir, file, yunetFile };
+}
+
+function makeYunetOutputs(detections = []) {
+  const outputs = {};
+  for (const stride of [8, 16, 32]) {
+    const grid = Math.floor(YUNET_INPUT_SIZE / stride);
+    const n = grid * grid;
+    outputs[`cls_${stride}`] = { data: new Float32Array(n), dispose: vi.fn() };
+    outputs[`obj_${stride}`] = { data: new Float32Array(n), dispose: vi.fn() };
+    outputs[`bbox_${stride}`] = { data: new Float32Array(n * 4), dispose: vi.fn() };
+    outputs[`kps_${stride}`] = { data: new Float32Array(n * 10), dispose: vi.fn() };
+  }
+  for (const det of detections) {
+    const stride = det.stride ?? 16;
+    const grid = Math.floor(YUNET_INPUT_SIZE / stride);
+    const { cx, cy, w, h, cls = 0.9, obj = 0.95, upsideDown = false } = det;
+    const c = Math.max(0, Math.min(grid - 1, Math.floor(cx / stride)));
+    const r = Math.max(0, Math.min(grid - 1, Math.floor(cy / stride)));
+    const idx = r * grid + c;
+    outputs[`cls_${stride}`].data[idx] = cls;
+    outputs[`obj_${stride}`].data[idx] = obj;
+    outputs[`bbox_${stride}`].data[idx * 4 + 0] = cx / stride - c;
+    outputs[`bbox_${stride}`].data[idx * 4 + 1] = cy / stride - r;
+    outputs[`bbox_${stride}`].data[idx * 4 + 2] = Math.log(w / stride);
+    outputs[`bbox_${stride}`].data[idx * 4 + 3] = Math.log(h / stride);
+    const eyeY = upsideDown ? cy + h * 0.2 : cy - h * 0.2;
+    const mouthY = upsideDown ? cy - h * 0.2 : cy + h * 0.2;
+    const pts = [
+      [cx - w * 0.18, eyeY],
+      [cx + w * 0.18, eyeY],
+      [cx, cy],
+      [cx - w * 0.15, mouthY],
+      [cx + w * 0.15, mouthY],
+    ];
+    for (let k = 0; k < 5; k++) {
+      outputs[`kps_${stride}`].data[idx * 10 + k * 2] = pts[k][0] / stride - c;
+      outputs[`kps_${stride}`].data[idx * 10 + k * 2 + 1] = pts[k][1] / stride - r;
+    }
+  }
+  return outputs;
 }
 
 function delay(ms) {
@@ -103,6 +160,7 @@ function delay(ms) {
 
 describe('electron/face-parse-ipc.cjs', () => {
   const prevEnvModel = process.env.SIBCUT_FACE_PARSE_MODEL_PATH;
+  const prevEnvYunet = process.env.SIBCUT_YUNET_MODEL_PATH;
   const prevEnvEp = process.env.SIBCUT_ORT_EP;
   const prevEnvFpEp = process.env.SIBCUT_FACE_PARSE_EP;
   const tempDirs = [];
@@ -114,6 +172,7 @@ describe('electron/face-parse-ipc.cjs', () => {
 
   beforeEach(() => {
     delete process.env.SIBCUT_FACE_PARSE_MODEL_PATH;
+    delete process.env.SIBCUT_YUNET_MODEL_PATH;
     delete process.env.SIBCUT_ORT_EP;
     delete process.env.SIBCUT_FACE_PARSE_EP;
   });
@@ -121,6 +180,8 @@ describe('electron/face-parse-ipc.cjs', () => {
   afterEach(() => {
     if (prevEnvModel === undefined) delete process.env.SIBCUT_FACE_PARSE_MODEL_PATH;
     else process.env.SIBCUT_FACE_PARSE_MODEL_PATH = prevEnvModel;
+    if (prevEnvYunet === undefined) delete process.env.SIBCUT_YUNET_MODEL_PATH;
+    else process.env.SIBCUT_YUNET_MODEL_PATH = prevEnvYunet;
     if (prevEnvEp === undefined) delete process.env.SIBCUT_ORT_EP;
     else process.env.SIBCUT_ORT_EP = prevEnvEp;
     if (prevEnvFpEp === undefined) delete process.env.SIBCUT_FACE_PARSE_EP;
@@ -132,10 +193,14 @@ describe('electron/face-parse-ipc.cjs', () => {
   });
 
   it('resolves model path from SIBCUT_FACE_PARSE_MODEL_PATH when it exists', () => {
-    const { dir, file } = makeTempModelFile();
+    const { dir, file, yunetFile } = makeTempModelFile({ withYunet: true });
     trackTemp(dir);
     process.env.SIBCUT_FACE_PARSE_MODEL_PATH = file;
     expect(resolveModelPath()).toBe(path.resolve(file));
+    expect(resolveYunetModelPath(file)).toBe(path.resolve(yunetFile));
+
+    process.env.SIBCUT_YUNET_MODEL_PATH = yunetFile;
+    expect(resolveYunetModelPath()).toBe(path.resolve(yunetFile));
   });
 
   it('reports unavailable when model file is missing', async () => {
@@ -227,17 +292,215 @@ describe('electron/face-parse-ipc.cjs', () => {
     expect(features[2]).toBe(0);
     expect(features[3]).toBe(255);
 
-    // Pixel 1: each active class ~ 1/6 (43/255)
+    // Pixel 1: each active class ~ 1/6 (43/255); hair (1/6 < 0.35) is suppressed to 0 to kill haze bleed.
     const sixth = Math.round((1 / 6) * 255);
     expect(Math.abs(masks[4] - 0)).toBeLessThanOrEqual(1); // skin
     expect(Math.abs(masks[5] - sixth)).toBeLessThanOrEqual(1); // lips
     expect(Math.abs(masks[6] - sixth)).toBeLessThanOrEqual(1); // mouth
-    expect(Math.abs(masks[7] - sixth)).toBeLessThanOrEqual(1); // hair
+    expect(masks[7]).toBe(0); // hair below 0.35 threshold suppressed
     expect(Math.abs(features[4] - sixth)).toBeLessThanOrEqual(1); // brows
     expect(Math.abs(features[5] - sixth)).toBeLessThanOrEqual(1); // eyes
     expect(Math.abs(features[6] - sixth)).toBeLessThanOrEqual(1); // neck
     // faceUnion = brows + eyes + mouth + lips = 4/6
     expect(Math.abs(features[7] - Math.round((4 / 6) * 255))).toBeLessThanOrEqual(1);
+  });
+
+  it('suppresses hair haze below 0.35, ramps 0.35..0.65, and suppresses hat/hijab overlap', () => {
+    const plane = 4;
+    const logits = new Float32Array(NUM_CLASSES * plane).fill(-1000);
+    // Pixel 0: pure hair (p ~ 1.0) -> 255
+    logits[17 * plane + 0] = 10;
+    // Pixel 1: hair = 0.5, hat = 0.5 -> rawHair = 0.5 * (1 - 0.5*1.15) = 0.2125 < 0.35 -> 0
+    logits[17 * plane + 1] = 10;
+    logits[18 * plane + 1] = 10;
+    // Pixel 2: hair = 0.5, background = 0.5 -> rawHair = 0.5 -> smooth ramp midpoint (~0.25 -> ~64)
+    logits[17 * plane + 2] = 10;
+    logits[0 * plane + 2] = 10;
+    // Pixel 3: hair = 0.85, hat = 0.15 -> rawHair = 0.85 * (1 - 0.15*1.15) = 0.703 >= 0.65 -> preserved
+    logits[17 * plane + 3] = Math.log(0.85);
+    logits[18 * plane + 3] = Math.log(0.15);
+
+    const { masks } = packSoftMasks(logits, 4, 1);
+    expect(masks[0 * 4 + 3]).toBe(255);
+    expect(masks[1 * 4 + 3]).toBe(0);
+    expect(masks[2 * 4 + 3]).toBeGreaterThan(50);
+    expect(masks[2 * 4 + 3]).toBeLessThan(80);
+    expect(masks[3 * 4 + 3]).toBeGreaterThan(170);
+    expect(masks[3 * 4 + 3]).toBeLessThan(190);
+  });
+
+  it('letterboxes RGBA to 640x640 BGR without squish and decodes YuNet outputs with NMS and orientation filter', () => {
+    const srcW = 1080;
+    const srcH = 1920;
+    const rgba = new Uint8Array(srcW * srcH * 4);
+    for (let i = 0; i < srcW * srcH; i++) {
+      rgba[i * 4 + 0] = 200; // R
+      rgba[i * 4 + 1] = 100; // G
+      rgba[i * 4 + 2] = 50;  // B
+      rgba[i * 4 + 3] = 255;
+    }
+    const lb = rgbaToYunetLetterboxBgr(rgba, srcW, srcH);
+    expect(lb.drawW).toBe(360);
+    expect(lb.drawH).toBe(640);
+    expect(lb.padX).toBe(140);
+    expect(lb.padY).toBe(0);
+
+    const plane = 640 * 640;
+    // Left black pad pixel must be 0,0,0
+    expect(lb.input[0]).toBe(0);
+    expect(lb.input[plane]).toBe(0);
+    expect(lb.input[plane * 2]).toBe(0);
+    // Center pixel must be BGR = [50, 100, 200]
+    const center = 320 * 640 + 320;
+    expect(lb.input[center]).toBeCloseTo(50, 1);
+    expect(lb.input[plane + center]).toBeCloseTo(100, 1);
+    expect(lb.input[plane * 2 + center]).toBeCloseTo(200, 1);
+
+    const outputs = makeYunetOutputs([
+      // Main face inside letterboxed region (score ~ 0.925)
+      { stride: 16, cx: 320, cy: 200, w: 100, h: 120, cls: 0.9, obj: 0.95 },
+      // Duplicate overlapping face with lower score (should be NMS-suppressed)
+      { stride: 8, cx: 324, cy: 202, w: 100, h: 120, cls: 0.7, obj: 0.8 },
+      // Upside-down reflection (should be skipped)
+      { stride: 16, cx: 320, cy: 520, w: 100, h: 120, cls: 0.95, obj: 0.95, upsideDown: true },
+      // Larger face with slightly lower score (should sort first by area * score)
+      { stride: 32, cx: 220, cy: 320, w: 140, h: 160, cls: 0.85, obj: 0.85 },
+      // Below score threshold (should be ignored)
+      { stride: 16, cx: 400, cy: 100, w: 60, h: 60, cls: 0.2, obj: 0.9 },
+      // Two more valid smaller faces to verify top-3 cap
+      { stride: 16, cx: 180, cy: 100, w: 40, h: 48, cls: 0.8, obj: 0.8 },
+      { stride: 16, cx: 450, cy: 450, w: 30, h: 36, cls: 0.8, obj: 0.8 },
+    ]);
+
+    const faces = decodeYunetOutputs(outputs, lb);
+    expect(faces).toHaveLength(3);
+    // Largest area*score first
+    expect(faces[0].box[2] * faces[0].box[3]).toBeGreaterThan(faces[1].box[2] * faces[1].box[3]);
+    expect(faces[0].score).toBeCloseTo(Math.sqrt(0.85 * 0.85), 3);
+    expect(faces[1].score).toBeCloseTo(Math.sqrt(0.9 * 0.95), 3);
+    // Normalized box maps back into [0..1] of the 1080x1920 frame
+    expect(faces[1].box[0]).toBeCloseTo((320 - 50 - 140) / 360, 2);
+    expect(faces[1].box[1]).toBeCloseTo((200 - 60) / 640, 2);
+    expect(faces[1].kps).toHaveLength(5);
+
+    const roi = computeSquareFaceRoi(faces[1].box, srcW, srcH);
+    expect(roi.side).toBeGreaterThanOrEqual(128);
+    expect(roi.side).toBeLessThanOrEqual(srcW);
+    expect(roi.x0).toBeGreaterThanOrEqual(0);
+    expect(roi.y0).toBeGreaterThanOrEqual(0);
+    expect(roi.x0 + roi.side).toBeLessThanOrEqual(srcW);
+    expect(roi.y0 + roi.side).toBeLessThanOrEqual(srcH);
+  });
+
+  it('validates detect payload and handles missing YuNet model gracefully', async () => {
+    expect(() => validateDetectPayload(null)).toThrow();
+    expect(() => validateDetectPayload({ rgba: new Uint8Array(4), width: 2, height: 2 })).toThrow(/size/i);
+
+    const { dir, file } = makeTempModelFile({ withYunet: false });
+    trackTemp(dir);
+    const ipc = createFakeIpc();
+    const app = new EventEmitter();
+    const ort = makeFakeOrt();
+    registerFaceParseIpc({
+      ipcMain: ipc,
+      app,
+      ort,
+      modelPath: file,
+      yunetModelPath: path.join(dir, 'missing-yunet.onnx'),
+      probeDml: false,
+      logger: { info: vi.fn(), warn: vi.fn() },
+    });
+
+    const rgba = new Uint8Array(64 * 64 * 4);
+    const det = await ipc.invoke('sibcut:face-parse-detect', {}, { rgba, width: 64, height: 64 });
+    expect(det).toEqual({ faces: [], elapsedMs: 0 });
+  });
+
+  it('exposes sibcut:face-parse-detect and auto-crops portrait frames in sibcut:face-parse-run', async () => {
+    process.env.SIBCUT_ORT_EP = 'cpu';
+    const { dir, file, yunetFile } = makeTempModelFile({ withYunet: true });
+    trackTemp(dir);
+    const ipc = createFakeIpc();
+    const app = new EventEmitter();
+    const yunetRelease = vi.fn(async () => {});
+    const bisenetRelease = vi.fn(async () => {});
+    let yunetCalls = 0;
+
+    // Put a skin square inside the center of the BiSeNet 512x512 output
+    const bisenetLogits = makeLogits({
+      setPixel: (arr, x, y, i, plane) => {
+        if (x >= 128 && x < 384 && y >= 128 && y < 384) arr[1 * plane + i] = 8;
+      },
+    });
+    const yunetOutputs = makeYunetOutputs([
+      { stride: 16, cx: 320, cy: 200, w: 96, h: 120, cls: 0.92, obj: 0.95 },
+    ]);
+
+    const ort = makeFakeOrt({
+      createImpl: async (modelPath) => {
+        const isYunet = modelPath === yunetFile;
+        return {
+          inputNames: ['input'],
+          outputNames: isYunet ? Object.keys(yunetOutputs) : ['output'],
+          run: vi.fn(async () => {
+            if (isYunet) {
+              yunetCalls++;
+              return yunetOutputs;
+            }
+            return { output: { data: bisenetLogits, dispose: vi.fn() } };
+          }),
+          release: isYunet ? yunetRelease : bisenetRelease,
+        };
+      },
+    });
+
+    const ctrl = registerFaceParseIpc({
+      ipcMain: ipc,
+      app,
+      ort,
+      modelPath: file,
+      yunetModelPath: yunetFile,
+      probeDml: false,
+      logger: { info: vi.fn(), warn: vi.fn() },
+    });
+
+    const portraitW = 360;
+    const portraitH = 640;
+    const portraitRgba = new Uint8Array(portraitW * portraitH * 4).fill(180);
+
+    // Direct detect endpoint returns normalized boxes & keypoints
+    const det = await ipc.invoke('sibcut:face-parse-detect', {}, { rgba: portraitRgba, width: portraitW, height: portraitH });
+    expect(det.faces).toHaveLength(1);
+    expect(det.faces[0].score).toBeCloseTo(Math.sqrt(0.92 * 0.95), 3);
+    expect(typeof det.elapsedMs).toBe('number');
+    expect(yunetCalls).toBe(1);
+
+    // Auto-ROI run on full portrait frame crops square ROI at 512x512 and returns normalized roi + mapped faceBox
+    const autoRes = await ipc.invoke('sibcut:face-parse-run', {}, { rgba: portraitRgba, width: portraitW, height: portraitH, size: 512 });
+    expect(yunetCalls).toBe(2);
+    expect(autoRes.width).toBe(512);
+    expect(autoRes.height).toBe(512);
+    expect(autoRes.roi[0]).toBeGreaterThanOrEqual(0);
+    expect(autoRes.roi[2]).toBeLessThanOrEqual(1);
+    expect(autoRes.roi[3] - autoRes.roi[1]).toBeLessThan(0.9);
+    expect(autoRes.faceBox[1]).toBeGreaterThan(autoRes.roi[1]);
+    expect(autoRes.faceBox[3]).toBeLessThan(autoRes.roi[3]);
+
+    // Caller-cropped ROI skips YuNet and returns roi: [0, 0, 1, 1]
+    const roiRgba = new Uint8Array(512 * 512 * 4).fill(180);
+    const cropRes = await ipc.invoke('sibcut:face-parse-run', {}, {
+      rgba: roiRgba,
+      width: 512,
+      height: 512,
+      size: 512,
+      roi: [0, 0, 1, 1],
+    });
+    expect(yunetCalls).toBe(2);
+    expect(cropRes.roi).toEqual([0, 0, 1, 1]);
+
+    await ctrl.dispose();
+    expect(yunetRelease).toHaveBeenCalledTimes(1);
+    expect(bisenetRelease).toHaveBeenCalledTimes(1);
   });
 
   it('computes hasFace, coverages, alpha-weighted hairLuma, and normalized faceBox', () => {
@@ -579,20 +842,26 @@ describe('getDesktopFaceParse bridge & Electron wiring', () => {
     expect(mainSrc).toContain("require('./face-parse-ipc.cjs')");
     expect(mainSrc).toContain('registerFaceParseIpc({ ipcMain, app })');
     expect(preloadSrc).toContain("info: () => ipcRenderer.invoke('sibcut:face-parse-info')");
+    expect(preloadSrc).toContain("detect: (payload) => ipcRenderer.invoke('sibcut:face-parse-detect', payload)");
     expect(preloadSrc).toContain("run: (payload) => ipcRenderer.invoke('sibcut:face-parse-run', payload)");
     expect(pkg.scripts['fetch:face-parse']).toBe('node tools/fetch-face-parse-model.mjs');
     expect(pkg.build.extraResources).toContainEqual({
       from: 'build/face-parse',
       to: 'models/face-parse',
-      filter: ['resnet18_v2.onnx'],
+      filter: ['resnet18_v2.onnx', 'face_detection_yunet_2023mar.onnx'],
     });
   });
 
-  it('exposes verified BiSeNet model metadata and rejects missing file in --verify-only', async () => {
+  it('exposes verified BiSeNet and YuNet model metadata and rejects missing file in --verify-only', async () => {
     expect(FACE_PARSE_MODEL.license).toBe('MIT');
     expect(FACE_PARSE_MODEL.url).toBe('https://github.com/yakhyo/face-parsing/releases/download/weights/resnet18_v2.onnx');
     expect(FACE_PARSE_MODEL.sha256).toBe('e2be78c67f667d59d2ab4a21071b00954824c4c3b329dd92593afd319dd70a16');
     expect(FACE_PARSE_MODEL.bytes).toBe(53374205);
+    expect(YUNET_MODEL.license).toBe('MIT');
+    expect(YUNET_MODEL.url).toBe('https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx');
+    expect(YUNET_MODEL.sha256).toBe('8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4');
+    expect(YUNET_MODEL.bytes).toBe(232589);
+    expect(FACE_PARSE_MODELS).toEqual([FACE_PARSE_MODEL, YUNET_MODEL]);
     expect(sha256Buffer(Buffer.from('abc'))).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
 
     const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-fp-fetch-'));
