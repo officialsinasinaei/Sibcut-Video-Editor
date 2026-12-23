@@ -11,11 +11,14 @@
  */
 import { detectFacesRich, faceModelReady, faceModelState, onFaceModelChange, MAX_FACES } from '../media/face-landmarks.js';
 import { HAIR_SIZE, segmentHair, hairModelReady, hairModelState, onHairModelChange } from '../media/hair-segmenter.js';
+import {
+  faceParseState, faceParseAvailable, faceParseReady, onFaceParseChange, onFaceParseFrameReady, createFaceParseCache,
+} from '../media/face-parser.js';
 import { trackFaces, warpPlan, packHandles, faceMasks, faceWidth, spotRadius, hairRegion } from './face-geometry.js';
 import { stabilizeBytes } from '../model/cutout.js';
 import { makeupMasks } from './makeup-geometry.js';
 import { poseModelReady, onPoseModelChange } from '../media/pose-landmarks.js';
-import { faceShapeAmounts, skinFixAmounts, hairColorOn, faceModelsFor, makeupAmounts } from '../model/retouch.js';
+import { retouchAmounts, faceShapeAmounts, skinFixAmounts, hairColorOn, faceModelsFor, makeupAmounts } from '../model/retouch.js';
 import { allClipsDeep } from '../model/compound.js';
 import { makeCanvas } from '../lib/canvas.js';
 
@@ -24,6 +27,8 @@ export const HAIR_UNIT = 9;
 export const WARP_UNIT = 10;
 export const MAKEUP_UNIT = 12;
 export const SCULPT_UNIT = 13;
+export const FACE_PARSE_UNIT = 14;
+export const FACE_FEAT_UNIT = 15;
 
 /** Longest side of the picture the face model is given. */
 const DETECT_SIDE = 640;
@@ -37,15 +42,26 @@ const clamp01 = (v) => Math.min(1, Math.max(0, Number.isFinite(+v) ? +v : 0));
 
 /* Retouch detection status emitter (shared contract with UI) ---------------- */
 
-const _detections = new Map(); // clipId -> { faces, capped, hasHair, at }
+const _detections = new Map(); // clipId -> { faces, capped, hasHair, parseHasFace, parseState, faceModelState, at }
 const _detectionListeners = new Set();
 
-function setRetouchDetection(clipId, faces, hasHair) {
+function setRetouchDetection(clipId, faces, hasHair, extra = {}) {
   if (!clipId) return;
   const capped = faces >= MAX_FACES;
+  const parseHasFace = Boolean(extra.parseHasFace);
+  const parseState = extra.parseState ?? faceParseState();
+  const fmState = extra.faceModelState ?? faceModelState();
   const prev = _detections.get(clipId);
-  if (prev && prev.faces === faces && prev.capped === capped && prev.hasHair === hasHair) return;
-  const next = { faces, capped, hasHair, at: Date.now() };
+  if (
+    prev
+    && prev.faces === faces
+    && prev.capped === capped
+    && prev.hasHair === hasHair
+    && prev.parseHasFace === parseHasFace
+    && prev.parseState === parseState
+    && prev.faceModelState === fmState
+  ) return;
+  const next = { faces, capped, hasHair, parseHasFace, parseState, faceModelState: fmState, at: Date.now() };
   _detections.set(clipId, next);
   for (const fn of _detectionListeners) {
     try { fn(clipId, next); } catch { /* ignore listener errors */ }
@@ -95,8 +111,8 @@ export function drawUpright(g, src, w, h, crop = null, srcH = 0) {
   }
   try {
     if (crop) {
-      const actualW = src?.width || src?.naturalWidth || src?.videoWidth || 0;
-      const actualH = src?.height || src?.naturalHeight || src?.videoHeight || srcH || 0;
+      const actualW = src?.displayWidth || src?.codedWidth || src?.width || src?.naturalWidth || src?.videoWidth || 0;
+      const actualH = src?.displayHeight || src?.codedHeight || src?.height || src?.naturalHeight || src?.videoHeight || srcH || 0;
       const scaleX = actualW && srcH && actualH !== srcH ? actualW / ((srcH * actualW) / actualH) : 1;
       const scaleY = actualH && srcH ? actualH / srcH : 1;
       let sx = crop[0] * scaleX;
@@ -158,13 +174,22 @@ export function faceModelsIn(project) {
 /** Load the face, hair and pose models a project needs. Resolves to whether they can render. opts as for ready(). */
 export async function ensureFaceModels(project, opts) {
   const n = faceModelsIn(project);
-  const ok = await Promise.all([n.face ? faceModelReady(opts) : true, n.hair ? hairModelReady(opts) : true, n.pose ? poseModelReady(opts) : true]);
+  const wantParse = faceParseAvailable() && (n.face || n.hair);
+  const ok = await Promise.all([
+    n.face ? faceModelReady(opts) : true,
+    n.hair ? hairModelReady(opts) : true,
+    n.pose ? poseModelReady(opts) : true,
+    wantParse ? faceParseReady(opts) : true,
+  ]);
   return ok.every(Boolean);
 }
 
-/** Call fn whenever the face, hair or pose model finishes loading. */
+/** Call fn whenever the face, hair, pose or semantic face-parse model finishes loading or delivers a new frame mask. */
 export function onFaceModelsReady(fn) {
-  const offs = [onFaceModelChange, onHairModelChange, onPoseModelChange].map((on) => on((s) => s === 'ready' && fn()));
+  const offs = [
+    ...[onFaceModelChange, onHairModelChange, onPoseModelChange, onFaceParseChange].map((on) => on((s) => s === 'ready' && fn())),
+    onFaceParseFrameReady(fn),
+  ];
   return () => offs.forEach((off) => off());
 }
 
@@ -569,6 +594,7 @@ export function bindFaceLayer(comp, p, layer, info) {
   const paintRaw = media && makeupActive ? makeupAmounts(layer.makeup) : null;
   const paint = paintRaw ? { amounts: paintRaw.amounts.map((v) => v * master), colors: paintRaw.colors } : null;
   const hair = media && hairActive && hairColorOn(layer.hairColor);
+  const wantSkin = Boolean(media && skinActive && retouchAmounts(ret));
 
   const skinTarget = ret?.skinTarget === 'largest' ? 'largest' : 'all';
   const makeupTarget = ret?.makeupTarget === 'largest' ? 'largest' : 'all';
@@ -581,87 +607,180 @@ export function bindFaceLayer(comp, p, layer, info) {
   let makeupOn = 0;
   let eyeFxOn = 0;
   let hairOn = 0;
-  let detectedCount = 0;
+  let parseOn = 0;
+  let faceMaskOn = 0;
+  let makeupMaskOn = 0;
+  let hairMaskOn = 0;
+  let parseHasFace = false;
   let hasHair = false;
 
-  if (shape || fixes || paint || wantEyes || hair) {
-    const cache = comp.caches.get('face', () => new FaceCache());
-    const e = cache.get(layer, info);
+  const parseAvail = faceParseAvailable();
+  const needAny = Boolean(wantSkin || shape || fixes || paint || wantEyes || hair);
+  if (needAny) {
     const id = layer.clip.id;
-    detectedCount = e?.faces.length || 0;
-    if (detectedCount > 0) {
-      comp._set(p, 'u_srcSize', e.W, e.H);
-      if (shape) {
-        const plan = cache.plan(e, shape, layer.faceShape.faces);
-        if (plan.handles.length) {
-          const uploaded = uploadWarpTexture(comp, `faceWarp:${id}`, `${e.planVersion}|${e.planFor}`, plan.handles);
-          if (uploaded) {
-            const fv = new Float32Array(12);
-            const ends = [0, 0, 0];
-            plan.groups.slice(0, 3).forEach((g, i) => {
-              fv.set([g.cx, g.cy, g.reach, g.first], i * 4);
-              ends[i] = g.end;
-            });
-            const loc = p.u.get('u_warpFace');
-            if (loc) gl.uniform4fv(loc, fv);
-            comp._set(p, 'u_warpEnd', ends);
-            faces = Math.min(3, plan.groups.length);
-          }
+    const srcW = info.width || layer.width || 1;
+    const srcH = info.height || layer.height || 1;
+    let pe = null;
+
+    // Desktop BiSeNet 19-class semantic face parsing (zero RVM stall, pixel-exact masks).
+    if (parseAvail) {
+      const parseCache = comp.caches.get('faceParse', () => createFaceParseCache());
+      pe = parseCache.get(layer, info);
+      if (pe && pe.masks && pe.features) {
+        rawTexture(comp, FACE_PARSE_UNIT, `faceParse:${id}`, pe.version, pe.width, pe.height, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pe.masks, gl.LINEAR);
+        rawTexture(comp, FACE_FEAT_UNIT, `faceFeat:${id}`, pe.version, pe.width, pe.height, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pe.features, gl.LINEAR);
+        parseOn = 1;
+        parseHasFace = Boolean(pe.hasFace || pe.faceCoverage >= 0.004);
+        comp._set(p, 'u_srcSize', srcW, srcH);
+        const boxW = pe.faceBox ? Math.max(0.05, pe.faceBox[2] - pe.faceBox[0]) : 0.35;
+        const parseSpotR = Math.max(3, Math.min(28, boxW * srcW * 0.02));
+        comp._set(p, 'u_spotR', parseSpotR);
+
+        if (fixes) {
+          comp._set(p, 'u_faceFix', fixes);
+          comp._set(p, 'u_lipColor', hexRgb(ret?.lipColor || '#b8434e'));
+          fixOn = 1;
         }
-      }
-      if (hair) {
-        const hairSel = selectFaces(e.faces, e.metas, hairTarget);
-        const he = comp.caches.get('hair', () => new HairCache()).get(layer, info, hairSel.faces, e.W, e.H);
-        if (he) {
-          rawTexture(comp, HAIR_UNIT, `hair:${id}`, he.version, he.w, he.h, gl.R8, gl.RED, gl.UNSIGNED_BYTE, he.raw, gl.LINEAR);
-          comp._set(p, 'u_hairRect', he.rect);
-          comp._set(p, 'u_hairTexel', 1 / he.w, 1 / he.h);
+        if (paint) {
+          const [blush, shadow, liner, brows, contour, glow] = paint.colors.map(hexRgb);
+          comp._set(p, 'u_makeup', paint.amounts.slice(0, 4));
+          comp._set(p, 'u_sculpt', paint.amounts[4], paint.amounts[5]);
+          comp._set(p, 'u_blushColor', blush);
+          comp._set(p, 'u_shadowColor', shadow);
+          comp._set(p, 'u_linerColor', liner);
+          comp._set(p, 'u_browColor', brows);
+          comp._set(p, 'u_contourColor', contour);
+          comp._set(p, 'u_glowColor', glow);
+          makeupOn = 1;
+        }
+        if (wantEyes) eyeFxOn = 1;
+        if (hair) {
           comp._set(p, 'u_hairColor', hexRgb(layer.hairColor.color));
           comp._set(p, 'u_hairAmount', (layer.hairColor.strength / 100) * master);
-          comp._set(p, 'u_hairLuma', he.luma);
+          comp._set(p, 'u_hairLuma', pe.hairLuma ?? 0.25);
           comp._set(p, 'u_hairShine', hairShine);
           comp._set(p, 'u_hairRootFeather', hairRootFeather);
           hairOn = 1;
-          hasHair = true;
-        }
-      }
-      if (fixes) {
-        const m = cache.masks(e, skinTarget);
-        if (m) {
-          rawTexture(comp, FACE_MASK_UNIT, `faceMask:${id}`, `${e.masksFor}|${skinTarget}`, m.width, m.height, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, m.data, gl.LINEAR);
-          comp._set(p, 'u_faceMaskRect', m.rect);
-          comp._set(p, 'u_faceFix', fixes);
-          comp._set(p, 'u_lipColor', hexRgb(ret?.lipColor || '#b8434e'));
-          comp._set(p, 'u_spotR', spotRadius(Math.max(...e.faces.map(faceWidth))));
-          fixOn = 1;
-        }
-      }
-      if (paint || wantEyes) {
-        const target = paint ? makeupTarget : skinTarget;
-        const m = cache.makeup(e, target);
-        if (m) {
-          rawTexture(comp, SCULPT_UNIT, `sculpt:${id}`, `${e.makeupFor}|${target}`, m.width, m.height, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, m.sculpt, gl.LINEAR);
-          comp._set(p, 'u_makeupRect', m.rect);
-          if (paint) {
-            rawTexture(comp, MAKEUP_UNIT, `makeup:${id}`, `${e.makeupFor}|${target}`, m.width, m.height, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, m.color, gl.LINEAR);
-            const [blush, shadow, liner, brows, contour, glow] = paint.colors.map(hexRgb);
-            comp._set(p, 'u_makeup', paint.amounts.slice(0, 4));
-            comp._set(p, 'u_sculpt', paint.amounts[4], paint.amounts[5]);
-            comp._set(p, 'u_blushColor', blush);
-            comp._set(p, 'u_shadowColor', shadow);
-            comp._set(p, 'u_linerColor', liner);
-            comp._set(p, 'u_browColor', brows);
-            comp._set(p, 'u_contourColor', contour);
-            comp._set(p, 'u_glowColor', glow);
-            makeupOn = 1;
-          }
-          if (wantEyes) eyeFxOn = 1;
+          hasHair = pe.hairCoverage >= 0.004;
         }
       }
     }
-    setRetouchDetection(id, detectedCount, hasHair);
+
+    // MediaPipe landmarks: needed for face shape warps, dark circles, blush/eyeshadow/eyeliner/contour/highlight,
+    // and as fallback on web (or before BiSeNet delivers a frame mask).
+    const needFaceTools = Boolean(shape || fixes || paint || wantEyes || hair);
+    const needLandmarks = Boolean(
+      needFaceTools && (
+        !parseOn
+        || shape
+        || (fixes && fixes[1] > 0)
+        || (paint && (paint.amounts[0] > 0 || paint.amounts[1] > 0 || paint.amounts[2] > 0 || paint.amounts[4] > 0 || paint.amounts[5] > 0))
+      ),
+    );
+    const prevDet = _detections.get(id);
+    let reportedFaces = prevDet?.faces ?? 0;
+    let shouldReport = Boolean(pe || needLandmarks || parseAvail);
+
+    if (needLandmarks) {
+      const cache = comp.caches.get('face', () => new FaceCache());
+      const e = cache.get(layer, info);
+      // Only overwrite reportedFaces with 0 when detection actually ran!
+      if (e) {
+        reportedFaces = e.faces.length;
+      } else {
+        shouldReport = Boolean(parseAvail || prevDet || faceModelState() === 'loading' || faceModelState() === 'failed');
+      }
+      if (e && e.faces.length > 0) {
+        comp._set(p, 'u_srcSize', e.W, e.H);
+        if (shape) {
+          const plan = cache.plan(e, shape, layer.faceShape.faces);
+          if (plan.handles.length) {
+            const uploaded = uploadWarpTexture(comp, `faceWarp:${id}`, `${e.planVersion}|${e.planFor}`, plan.handles);
+            if (uploaded) {
+              const fv = new Float32Array(12);
+              const ends = [0, 0, 0];
+              plan.groups.slice(0, 3).forEach((g, i) => {
+                fv.set([g.cx, g.cy, g.reach, g.first], i * 4);
+                ends[i] = g.end;
+              });
+              const loc = p.u.get('u_warpFace');
+              if (loc) gl.uniform4fv(loc, fv);
+              comp._set(p, 'u_warpEnd', ends);
+              faces = Math.min(3, plan.groups.length);
+            }
+          }
+        }
+        if (hair && !parseOn) {
+          const hairSel = selectFaces(e.faces, e.metas, hairTarget);
+          const he = comp.caches.get('hair', () => new HairCache()).get(layer, info, hairSel.faces, e.W, e.H);
+          if (he) {
+            rawTexture(comp, HAIR_UNIT, `hair:${id}`, he.version, he.w, he.h, gl.R8, gl.RED, gl.UNSIGNED_BYTE, he.raw, gl.LINEAR);
+            comp._set(p, 'u_hairRect', he.rect);
+            comp._set(p, 'u_hairTexel', 1 / he.w, 1 / he.h);
+            comp._set(p, 'u_hairColor', hexRgb(layer.hairColor.color));
+            comp._set(p, 'u_hairAmount', (layer.hairColor.strength / 100) * master);
+            comp._set(p, 'u_hairLuma', he.luma);
+            comp._set(p, 'u_hairShine', hairShine);
+            comp._set(p, 'u_hairRootFeather', hairRootFeather);
+            hairOn = 1;
+            hairMaskOn = 1;
+            hasHair = true;
+          }
+        }
+        if (fixes) {
+          const m = cache.masks(e, skinTarget);
+          if (m) {
+            rawTexture(comp, FACE_MASK_UNIT, `faceMask:${id}`, `${e.masksFor}|${skinTarget}`, m.width, m.height, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, m.data, gl.LINEAR);
+            comp._set(p, 'u_faceMaskRect', m.rect);
+            comp._set(p, 'u_faceFix', fixes);
+            comp._set(p, 'u_lipColor', hexRgb(ret?.lipColor || '#b8434e'));
+            comp._set(p, 'u_spotR', spotRadius(Math.max(...e.faces.map(faceWidth))));
+            fixOn = 1;
+            faceMaskOn = 1;
+          }
+        }
+        if (paint || wantEyes) {
+          const target = paint ? makeupTarget : skinTarget;
+          const m = cache.makeup(e, target);
+          if (m) {
+            rawTexture(comp, SCULPT_UNIT, `sculpt:${id}`, `${e.makeupFor}|${target}`, m.width, m.height, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, m.sculpt, gl.LINEAR);
+            comp._set(p, 'u_makeupRect', m.rect);
+            makeupMaskOn = 1;
+            if (paint) {
+              rawTexture(comp, MAKEUP_UNIT, `makeup:${id}`, `${e.makeupFor}|${target}`, m.width, m.height, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, m.color, gl.LINEAR);
+              const [blush, shadow, liner, brows, contour, glow] = paint.colors.map(hexRgb);
+              comp._set(p, 'u_makeup', paint.amounts.slice(0, 4));
+              comp._set(p, 'u_sculpt', paint.amounts[4], paint.amounts[5]);
+              comp._set(p, 'u_blushColor', blush);
+              comp._set(p, 'u_shadowColor', shadow);
+              comp._set(p, 'u_linerColor', liner);
+              comp._set(p, 'u_browColor', brows);
+              comp._set(p, 'u_contourColor', contour);
+              comp._set(p, 'u_glowColor', glow);
+              makeupOn = 1;
+            }
+            if (wantEyes) eyeFxOn = 1;
+          }
+        }
+      }
+    }
+
+    if (shouldReport) {
+      setRetouchDetection(id, reportedFaces, hasHair || Boolean(pe && pe.hairCoverage >= 0.004), {
+        parseHasFace,
+        parseState: faceParseState(),
+        faceModelState: faceModelState(),
+      });
+    }
   }
 
+  comp._seti(p, 'u_parseMask', FACE_PARSE_UNIT);
+  comp._seti(p, 'u_parseFeat', FACE_FEAT_UNIT);
+  comp._seti(p, 'u_parseOn', parseOn);
+  comp._seti(p, 'u_parseAvail', parseAvail ? 1 : 0);
+  comp._seti(p, 'u_faceMaskOn', faceMaskOn);
+  comp._seti(p, 'u_makeupMaskOn', makeupMaskOn);
+  comp._seti(p, 'u_hairMaskOn', hairMaskOn);
   comp._seti(p, 'u_warpTex', WARP_UNIT);
   comp._seti(p, 'u_faceMask', FACE_MASK_UNIT);
   comp._seti(p, 'u_hairTex', HAIR_UNIT);

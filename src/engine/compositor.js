@@ -16,7 +16,7 @@ import { bindLayerMatte } from './cutout.js';
 import { effectPass, drawLayerWithEffects, freeClipFx, sweepClipFx, warmEffectProgram } from './fx-render.js';
 import { withFilterLook } from '../model/filter-looks.js';
 import {
-  retouchAmounts, skinFixAmounts, faceShapeAmounts, hairColorOn, bodyShapeAmounts, makeupAmounts,
+  retouchAmounts, skinFixAmounts, eyeFixAmounts, faceShapeAmounts, hairColorOn, bodyShapeAmounts, makeupAmounts,
 } from '../model/retouch.js';
 import { betweenTexture } from './slow-motion.js';
 import { processSource } from './source-fx.js';
@@ -849,7 +849,7 @@ export class Compositor {
     if (p.u.has('u_retouchCompare')) this._seti(p, 'u_retouchCompare', cmpMode);
     if (p.u.has('u_retouchSplit')) this._set(p, 'u_retouchSplit', cmpSplit);
     bindLayerMask(this, p, layer, box);
-    const hasActiveRetouch = Boolean(layer.retouch && (retouchAmounts(layer.retouch) || skinFixAmounts(layer.retouch)));
+    const hasActiveRetouch = Boolean(layer.retouch && (retouchAmounts(layer.retouch) || skinFixAmounts(layer.retouch) || eyeFixAmounts(layer.retouch)));
     const hasActiveFace = Boolean(layer.faceShape && faceShapeAmounts(layer.faceShape));
     const hasActiveHair = Boolean(layer.hairColor && hairColorOn(layer.hairColor));
     const hasActiveBody = Boolean(layer.bodyShape && bodyShapeAmounts(layer.bodyShape));

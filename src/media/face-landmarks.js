@@ -18,8 +18,8 @@ export const FACE_POINTS = 478;
 const BASE_OPTS = {
   runningMode: 'IMAGE',
   numFaces: MAX_FACES,
-  minFaceDetectionConfidence: 0.5,
-  minFacePresenceConfidence: 0.5,
+  minFaceDetectionConfidence: 0.3,
+  minFacePresenceConfidence: 0.3,
   outputFaceBlendshapes: true,
   outputFacialTransformationMatrixes: true,
 };
@@ -34,9 +34,10 @@ async function createLandmarker(FaceLandmarker, delegate) {
 const model = lazyModel(async () => {
   const { FaceLandmarker } = await import('@mediapipe/tasks-vision');
   try {
-    return await createLandmarker(FaceLandmarker, 'GPU');
+    // Prefer CPU first: Electron ANGLE WebGL2 GPU delegate silently returns empty landmarks on some Windows drivers.
+    return await createLandmarker(FaceLandmarker, 'CPU');
   } catch {
-    return createLandmarker(FaceLandmarker, 'CPU');
+    return createLandmarker(FaceLandmarker, 'GPU');
   }
 }, 'Face detection could not start in this browser.');
 

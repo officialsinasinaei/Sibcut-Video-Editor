@@ -31,6 +31,7 @@ import {
 
 export { MATTE_MAX_FPS, matteFpsFor, matteFrameIdx, matteFrameCount, clipMatteFrameRange };
 import { retouchAmounts } from '../model/retouch.js';
+import { faceParseAvailable } from '../media/face-parser.js';
 import { clipUsesBodyEffect } from '../model/body-effects.js';
 import { allClipsDeep } from '../model/compound.js';
 import { makeCanvas } from '../lib/canvas.js';
@@ -307,19 +308,22 @@ export function clearCutoutProgress() {
   scheduleProgressEmit();
 }
 
-export const clipNeedsPersonMatte = (clip) => Boolean(clip && (clip.cutout || retouchAmounts(clip.retouch) || clipUsesBodyEffect(clip) || clip.colorTarget));
+export const clipNeedsPersonMatte = (clip) => Boolean(
+  clip && (clip.cutout || (retouchAmounts(clip.retouch) && !faceParseAvailable()) || clipUsesBodyEffect(clip) || clip.colorTarget),
+);
 
-const personMatteMemo = new WeakMap(); // project -> { rev, value }
+const personMatteMemo = new WeakMap(); // project -> { rev, fp, value }
 
 /** Whether a project has any clip that needs the person matte (background removal, retouch, body effects, person or background color). */
 export function usesPersonMatte(project) {
   if (!project || typeof project !== 'object') return false;
   const rev = projectRevision(project);
+  const fp = faceParseAvailable();
   if (rev > 0) {
     const cached = personMatteMemo.get(project);
-    if (cached && cached.rev === rev) return cached.value;
+    if (cached && cached.rev === rev && cached.fp === fp) return cached.value;
     const value = allClipsDeep({ tracks: project?.tracks || [] }, { includeDisabled: false }).some(clipNeedsPersonMatte);
-    personMatteMemo.set(project, { rev, value });
+    personMatteMemo.set(project, { rev, fp, value });
     return value;
   }
   return allClipsDeep({ tracks: project?.tracks || [] }, { includeDisabled: false }).some(clipNeedsPersonMatte);
@@ -1397,7 +1401,8 @@ export function bindLayerMatte(comp, p, layer, info) {
   const cut = Boolean(media && layer.cutout);
   const touch = media ? retouchAmounts(layer.retouch) : null;
   const target = media ? COLOR_TARGETS[layer.colorTarget] || 0 : 0;
-  if ((cut || touch || target) && !info?._holdUnmattedToggle) {
+  const needMatte = Boolean(cut || target || (touch && !faceParseAvailable()));
+  if (needMatte && !info?._holdUnmattedToggle) {
     const t = bindPersonMatte(comp, layer, info);
     if (t) {
       on = 1;

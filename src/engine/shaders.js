@@ -236,6 +236,13 @@ uniform float u_eyeWhiten;      // 0..1 blink-gated sclera whitening
 uniform float u_eyeSparkle;     // 0..1 blink-gated iris clarity + catchlight
 uniform float u_hairShine;      // 0..1 hair gloss highlight boost
 uniform float u_hairRootFeather; // 0..1 soft root edge feathering
+uniform int u_parseOn;          // 1 when BiSeNet semantic face parse masks are bound (units 14, 15)
+uniform int u_parseAvail;       // 1 when BiSeNet face parser is available on this platform
+uniform sampler2D u_parseMask;  // R=skin+nose, G=lips, B=mouth/teeth, A=hair (top-down, soft 0..1)
+uniform sampler2D u_parseFeat;  // R=brows, G=eyes, B=neck, A=faceUnion (top-down, soft 0..1)
+uniform int u_faceMaskOn;       // 1 when MediaPipe u_faceMask (unit 8) is bound
+uniform int u_makeupMaskOn;     // 1 when MediaPipe u_makeupMask/u_sculptMask (units 12, 13) are bound
+uniform int u_hairMaskOn;       // 1 when MediaPipe u_hairTex (unit 9) is bound
 out vec4 outColor;
 ${COLOR_FN}
 vec4 tap(vec2 uv) {
@@ -336,21 +343,47 @@ float skinW(vec3 c) {
   float lumOk = smoothstep(0.03, 0.11, y) * (1.0 - smoothstep(0.95, 1.0, y));
   return clamp(smoothstep(1.35, 0.45, d2) * hueOk * lumOk, 0.0, 1.0);
 }
+// Top-down semantic parse UV (source uv has y=1 at top, rawUpload texture has y=0 at top).
+vec2 parseUv(vec2 uv) { return vec2(uv.x, 1.0 - uv.y); }
+// Semantic skin weight (face skin + nose + soft neck, excluding eyes/brows/lips/mouth/hair).
+float parseSkinW(vec2 uv) {
+  vec2 puv = parseUv(uv);
+  vec4 pm = texture(u_parseMask, puv);
+  vec4 pf = texture(u_parseFeat, puv);
+  float nonSkin = max(max(pm.g, pm.b), max(pf.r, max(pf.g, pm.a)));
+  return clamp(pm.r + pf.b * 0.65, 0.0, 1.0) * (1.0 - smoothstep(0.35, 0.72, nonSkin));
+}
 // Frequency-separated dual-radius skin retouch in source space: tight 5x5
 // edge-preserving bilateral smooth + wide 8-tap tone evening + pore/micro-
 // texture preservation + neutral luminance lift + non-skin unsharp mask.
 vec3 retouch(vec2 uv, vec3 c) {
   float skinScale = u_skinMasterOn == 1 ? u_skinMaster : 1.0;
   if (skinScale <= 0.001) return c;
-  float person = u_matteOn == 1 ? smoothstep(0.25, 0.6, texture(u_matteTex, uv).a) : u_matteOn == 2 ? 0.0 : 1.0;
-  if (person <= 0.002) return c;
-  float w0 = skinW(c) * person;
+  bool useSemantic = (u_parseOn == 1);
+  float person = 1.0;
+  float w0 = 0.0;
+  if (useSemantic) {
+    w0 = parseSkinW(uv);
+  } else {
+    if (u_parseAvail == 1 || u_matteOn == 2) return c;
+    if (u_matteOn == 1) {
+      person = smoothstep(0.25, 0.6, texture(u_matteTex, uv).a);
+      if (person <= 0.002) return c;
+      w0 = skinW(c) * person;
+    } else {
+      // Strict fallback when neither BiSeNet nor person matte is available: avoid washing out walls/hijab.
+      float lum = luma(c);
+      float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+      float tightGate = smoothstep(0.08, 0.16, sat) * (1.0 - smoothstep(0.84, 0.94, lum));
+      w0 = skinW(c) * skinW(c) * tightGate;
+    }
+  }
   float smoothAmt = u_retouch.x * skinScale;
   float evenAmt = u_retouch.y * skinScale;
   float brightAmt = u_retouch.z * skinScale;
   float sharpAmt = u_retouch.w * skinScale;
   if (w0 <= 0.002 && sharpAmt <= 0.001) return c;
-  // Scale kernel radius with face width when face landmarks are active, else 1080p-normalized.
+  // Scale kernel radius with face width when face landmarks/box are active, else 1080p-normalized.
   float fwPx = u_spotR > 0.0 ? (u_spotR / 0.012) : 0.0;
   float basePx = fwPx > 20.0 ? clamp(fwPx * 0.014, 1.0, 7.0) : max(1.0, 0.75 / max(u_texel.y * 1080.0, 1e-4));
   vec2 st = u_texel * (1.0 + 1.8 * smoothAmt) * basePx;
@@ -361,11 +394,12 @@ vec3 retouch(vec2 uv, vec3 c) {
   if (w0 > 0.002 && (smoothAmt > 0.001 || evenAmt > 0.001) || needSharp) {
     for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) {
       vec2 o = vec2(float(i), float(j));
-      vec3 s = tap(uv + o * st).rgb;
+      vec2 suv = uv + o * st;
+      vec3 s = tap(suv).rgb;
       if (needSharp) near += s;
       if (w0 > 0.002) {
         vec3 d = s - c;
-        float sk = skinW(s);
+        float sk = useSemantic ? parseSkinW(suv) : skinW(s);
         float w = exp(-dot(o, o) * 0.20 - dot(d, d) * 95.0) * sk;
         acc += s * w;
         wa += w;
@@ -387,9 +421,10 @@ vec3 retouch(vec2 uv, vec3 c) {
       float ww = 0.6;
       for (int k = 0; k < 8; k++) {
         float ang = float(k) * 0.78539816;
-        vec3 s = tap(uv + vec2(cos(ang), sin(ang)) * wst).rgb;
+        vec2 suv = uv + vec2(cos(ang), sin(ang)) * wst;
+        vec3 s = tap(suv).rgb;
         vec3 d = s - c;
-        float sk = skinW(s) * exp(-dot(d, d) * 28.0);
+        float sk = (useSemantic ? parseSkinW(suv) : skinW(s)) * exp(-dot(d, d) * 28.0);
         wide += s * sk;
         ww += sk;
       }
@@ -476,7 +511,7 @@ float spotV(vec3 s) { return luma(s) - 0.35 * clamp(s.r - s.g - 0.12, 0.0, 0.25)
 // Outlier-rejected, per-tap-masked blemish healing: every ring sample must be
 // skin and consistent in luminance so hair strands, glasses, and shadows are
 // never smudged across skin.
-vec3 clearSpots(vec2 uv, vec3 c, float amt) {
+vec3 clearSpots(vec2 uv, vec3 c, float amt, bool useSemantic) {
   float v = spotV(c);
   vec3 fill = c;
   float best = 0.0;
@@ -490,9 +525,10 @@ vec3 clearSpots(vec2 uv, vec3 c, float amt) {
     float tapSk[10];
     for (int k = 0; k < 10; k++) {
       float a = float(k) * 0.6283185 + float(sc) * 0.3;
-      vec3 s = tap(uv + vec2(cos(a), sin(a)) * r).rgb;
+      vec2 suv = uv + vec2(cos(a), sin(a)) * r;
+      vec3 s = tap(suv).rgb;
       taps[k] = s;
-      float sk = skinW(s);
+      float sk = useSemantic ? clamp(texture(u_parseMask, parseUv(suv)).r, 0.0, 1.0) : skinW(s);
       tapSk[k] = sk;
       float lv = luma(s);
       maxL = max(maxL, lv);
@@ -514,29 +550,44 @@ vec3 clearSpots(vec2 uv, vec3 c, float amt) {
       fill = avg / wsum;
     }
   }
-  return mix(c, fill, best * amt * skinW(fill));
+  return mix(c, fill, useSemantic ? (best * amt) : (best * amt * skinW(fill)));
 }
-// Skin fixes in the regions drawn from the face landmarks.
+// Skin fixes using BiSeNet semantic masks when available (works even if MediaPipe fails)
+// and MediaPipe region masks for dark circles / web fallback.
 vec3 faceFix(vec2 uv, vec3 c) {
-  vec4 m = faceMaskAt(uv);
-  if (m.r + m.g + m.b + m.a <= 0.0) return c;
-  if (u_faceFix.x > 0.0 && m.r > 0.0) c = clearSpots(uv, c, u_faceFix.x * m.r);
-  if (u_faceFix.y > 0.0 && m.g > 0.0) {
+  bool useSemantic = (u_parseOn == 1);
+  vec4 m = u_faceMaskOn == 1 ? faceMaskAt(uv) : vec4(0.0);
+  vec4 pm = vec4(0.0);
+  vec4 pf = vec4(0.0);
+  if (useSemantic) {
+    vec2 puv = parseUv(uv);
+    pm = texture(u_parseMask, puv);
+    pf = texture(u_parseFeat, puv);
+  }
+  float blemishMask = useSemantic
+    ? clamp(pm.r, 0.0, 1.0) * (1.0 - smoothstep(0.25, 0.65, max(max(pm.g, pm.b), max(pf.r, pf.g))))
+    : m.r;
+  float underEyeMask = useSemantic ? m.g * smoothstep(0.05, 0.35, pm.r) : m.g;
+  float teethMask = useSemantic ? smoothstep(0.22, 0.68, pm.b) : m.a;
+  float lipMask = useSemantic ? smoothstep(0.18, 0.65, pm.g) : m.b;
+  if (blemishMask + underEyeMask + teethMask + lipMask <= 0.002) return c;
+  if (u_faceFix.x > 0.0 && blemishMask > 0.002) c = clearSpots(uv, c, u_faceFix.x * blemishMask, useSemantic);
+  if (u_faceFix.y > 0.0 && underEyeMask > 0.002) {
     // Dark circles: luminance-domain lift (no muddy orange shift on deep skin)
     // and proportional cool-blue reduction.
-    float k = u_faceFix.y * m.g;
+    float k = u_faceFix.y * underEyeMask;
     float l = luma(c);
     float lift = k * 0.24 * (1.0 - smoothstep(0.1, 0.85, l)) * smoothstep(0.02, 0.14, l);
     float blueExcess = max(c.b - 0.5 * (c.r + c.g), 0.0);
     c += vec3(lift + blueExcess * 0.25 * k, lift + blueExcess * 0.10 * k, lift - blueExcess * 0.35 * k);
   }
-  if (u_faceFix.z > 0.0 && m.a > 0.0) {
+  if (u_faceFix.z > 0.0 && teethMask > 0.002) {
     // Teeth: ratio-based a* pink-gum exclusion + LAB b*-style yellow desaturation.
     float l = luma(c);
     float aStar = (c.r - c.g) / max(l, 0.08);
     float red = c.r - 0.5 * (c.g + c.b);
     float gumFree = (1.0 - smoothstep(0.14, 0.32, aStar)) * (1.0 - smoothstep(0.07, 0.18, red));
-    float k = u_faceFix.z * m.a * smoothstep(0.16, 0.38, l) * gumFree;
+    float k = u_faceFix.z * teethMask * smoothstep(0.16, 0.38, l) * gumFree;
     float bYellow = max(0.5 * (c.r + c.g) - c.b, 0.0);
     float desat = clamp(bYellow * 4.5, 0.0, 0.92) * k;
     c.r -= bYellow * desat * 0.5;
@@ -544,7 +595,7 @@ vec3 faceFix(vec2 uv, vec3 c) {
     c.b += bYellow * desat * 0.85;
     c += (1.0 - c) * 0.20 * k * smoothstep(0.2, 0.6, l);
   }
-  if (u_faceFix.w > 0.0 && m.b > 0.0) {
+  if (u_faceFix.w > 0.0 && lipMask > 0.002) {
     // Lips: luminance-preserving chrominance transfer keeps specular gloss and
     // natural depth on dark shades and deep skin tones.
     float l = luma(c);
@@ -552,7 +603,7 @@ vec3 faceFix(vec2 uv, vec3 c) {
     vec3 lipChroma = u_lipColor - vec3(tl);
     float spec = smoothstep(0.62, 0.92, l);
     vec3 tinted = clamp(vec3(mix(l, tl, 0.22)) + lipChroma * (0.82 - 0.45 * spec), 0.0, 1.0);
-    float k = u_faceFix.w * m.b * 0.78 * (1.0 - 0.35 * spec);
+    float k = u_faceFix.w * lipMask * 0.78 * (1.0 - 0.35 * spec);
     c = mix(c, tinted, k);
   }
   return clamp(c, 0.0, 1.0);
@@ -563,15 +614,36 @@ vec3 softLight(vec3 b, vec3 s) {
 }
 // A color's hue at about full light, so tints keep the skin's own light.
 vec3 hueOf(vec3 col) { return min(col / max(luma(col), 0.05), vec3(1.8)); }
-// Makeup in the regions drawn from the face landmarks. Skin gating keeps
-// contour, highlight, and blush cleanly off hair, glasses, and beards.
+// Makeup using BiSeNet brow mask (pf.r) + face-union gating (pf.a) when
+// available, combined with MediaPipe region masks for blush/shadow/liner/sculpt.
 vec3 makeup(vec2 uv, vec3 c) {
-  vec2 m = (srcPx(uv) - u_makeupRect.xy) / u_makeupRect.zw;
-  if (m.x <= 0.0 || m.y <= 0.0 || m.x >= 1.0 || m.y >= 1.0) return c;
-  vec4 k = texture(u_makeupMask, m) * u_makeup;
-  vec2 s = texture(u_sculptMask, m).rg * u_sculpt;
+  bool useSemantic = (u_parseOn == 1);
+  vec4 pm = vec4(0.0);
+  vec4 pf = vec4(0.0);
+  float faceUnion = 1.0;
+  if (useSemantic) {
+    vec2 puv = parseUv(uv);
+    pm = texture(u_parseMask, puv);
+    pf = texture(u_parseFeat, puv);
+    faceUnion = smoothstep(0.15, 0.55, pf.a);
+  }
+  vec4 k = vec4(0.0);
+  vec2 s = vec2(0.0);
+  if (u_makeupMaskOn == 1) {
+    vec2 m = (srcPx(uv) - u_makeupRect.xy) / u_makeupRect.zw;
+    if (m.x > 0.0 && m.y > 0.0 && m.x < 1.0 && m.y < 1.0) {
+      k = texture(u_makeupMask, m) * u_makeup * faceUnion;
+      s = texture(u_sculptMask, m).rg * u_sculpt * faceUnion;
+    }
+  }
+  // Brow tint uses pixel-exact BiSeNet brow mask even when MediaPipe fails.
+  if (useSemantic) {
+    k.a = smoothstep(0.15, 0.62, pf.r) * u_makeup.a;
+  }
   if (k.r + k.g + k.b + k.a + s.x + s.y <= 0.0) return c;
-  float skin = mix(0.05, 1.0, smoothstep(0.08, 0.45, skinW(c)));
+  float skin = useSemantic
+    ? clamp(pm.r, 0.0, 1.0) * faceUnion
+    : mix(0.05, 1.0, smoothstep(0.08, 0.45, skinW(c)));
   if (s.x > 0.0) {
     vec3 shade = u_contourColor / max(max(u_contourColor.r, max(u_contourColor.g, u_contourColor.b)), 0.05);
     c = mix(c, c * mix(vec3(1.0), shade, 0.55) * 0.82, s.x * skin * 0.72);
@@ -597,28 +669,41 @@ vec3 makeup(vec2 uv, vec3 c) {
   }
   return clamp(c, 0.0, 1.0);
 }
-// Blink-gated eye whitening (sclera) and iris clarity/catchlight sparkle,
-// reading SCULPT_UNIT B (sclera) and A (iris).
+// Eye whitening (sclera) and iris clarity/catchlight sparkle.
+// Uses BiSeNet eye mask (pf.g) with lum/sat separation when available (works
+// even if MediaPipe fails), otherwise MediaPipe SCULPT_UNIT B/A.
 vec3 eyeFx(vec2 uv, vec3 c) {
-  vec2 m = (srcPx(uv) - u_makeupRect.xy) / u_makeupRect.zw;
-  if (m.x <= 0.0 || m.y <= 0.0 || m.x >= 1.0 || m.y >= 1.0) return c;
-  vec2 eyeM = texture(u_sculptMask, m).ba;
-  if (eyeM.x + eyeM.y <= 0.002) return c;
-  if (u_eyeWhiten > 0.0 && eyeM.x > 0.002) {
+  float scleraMask = 0.0;
+  float irisMask = 0.0;
+  if (u_parseOn == 1) {
+    float eyeM = smoothstep(0.15, 0.60, texture(u_parseFeat, parseUv(uv)).g);
+    if (eyeM <= 0.002) return c;
     float l = luma(c);
-    float mx = max(c.r, max(c.g, c.b));
-    float mn = min(c.r, min(c.g, c.b));
-    float sat = mx - mn;
-    float scleraOk = smoothstep(0.18, 0.42, l) * (1.0 - smoothstep(0.28, 0.56, sat));
-    float k = u_eyeWhiten * eyeM.x * scleraOk;
+    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    scleraMask = eyeM * smoothstep(0.28, 0.56, l) * (1.0 - smoothstep(0.16, 0.42, sat));
+    irisMask = eyeM * (1.0 - smoothstep(0.50, 0.82, l) * 0.65);
+  } else {
+    if (u_makeupMaskOn != 1) return c;
+    vec2 m = (srcPx(uv) - u_makeupRect.xy) / u_makeupRect.zw;
+    if (m.x <= 0.0 || m.y <= 0.0 || m.x >= 1.0 || m.y >= 1.0) return c;
+    vec2 eyeM = texture(u_sculptMask, m).ba;
+    if (eyeM.x + eyeM.y <= 0.002) return c;
+    float l = luma(c);
+    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    scleraMask = eyeM.x * smoothstep(0.18, 0.42, l) * (1.0 - smoothstep(0.28, 0.56, sat));
+    irisMask = eyeM.y;
+  }
+  if (u_eyeWhiten > 0.0 && scleraMask > 0.002) {
+    float l = luma(c);
+    float k = u_eyeWhiten * scleraMask;
     c = mix(c, vec3(l), k * 0.65);
     c += (vec3(0.97, 0.98, 1.0) - c) * (k * 0.22);
   }
-  if (u_eyeSparkle > 0.0 && eyeM.y > 0.002) {
+  if (u_eyeSparkle > 0.0 && irisMask > 0.002) {
     float l = luma(c);
     vec2 d = u_texel * 1.5;
     vec3 blur = (tapRgb(uv + vec2(d.x, 0.0)) + tapRgb(uv - vec2(d.x, 0.0)) + tapRgb(uv + vec2(0.0, d.y)) + tapRgb(uv - vec2(0.0, d.y))) * 0.25;
-    float k = u_eyeSparkle * eyeM.y;
+    float k = u_eyeSparkle * irisMask;
     c += (c - blur) * (k * 1.35);
     // Natural glint/catchlight boost on existing bright iris reflections.
     float glint = smoothstep(0.55, 0.85, l);
@@ -640,21 +725,51 @@ float hairAt(vec2 uv, vec2 h, vec3 rgb) {
   }
   return smoothstep(0.18, 0.72, acc / max(wsum, 1e-5));
 }
+float parseHairAt(vec2 uv, vec2 puv, vec2 pStep, vec3 rgb) {
+  vec2 st = pStep * vec2(1.0, -1.0);
+  float acc = 0.0;
+  float wsum = 0.0;
+  for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) {
+    vec2 o = vec2(float(i), float(j));
+    vec3 d = tap(uv + o * st).rgb - rgb;
+    float w = exp(-dot(o, o) * 0.4 - dot(d, d) * 35.0);
+    acc += texture(u_parseMask, puv + o * pStep).a * w;
+    wsum += w;
+  }
+  return smoothstep(0.18, 0.72, acc / max(wsum, 1e-5));
+}
 // Hair color: preserves jet-black dye richness, bright highlights, and wispy
 // flyaway strands, with optional root feathering and anisotropic gloss shine.
+// Uses BiSeNet hair mask (pm.a) when available (works even if MediaPipe fails).
 vec3 hairRecolor(vec2 uv, vec3 c) {
-  vec2 hp = (srcPx(uv) - u_hairRect.xy) / u_hairRect.zw;
-  if (hp.x <= 0.0 || hp.y <= 0.0 || hp.x >= 1.0 || hp.y >= 1.0) return c;
-  // Fast skip for clearly non-hair pixels without clipping wispy edge strands.
-  float hRaw = max(
-    texture(u_hairTex, hp).r,
-    max(
-      max(texture(u_hairTex, hp + vec2(u_hairTexel.x, 0.0)).r, texture(u_hairTex, hp - vec2(u_hairTexel.x, 0.0)).r),
-      max(texture(u_hairTex, hp + vec2(0.0, u_hairTexel.y)).r, texture(u_hairTex, hp - vec2(0.0, u_hairTexel.y)).r)
-    )
-  );
-  if (hRaw < 0.01) return c;
-  float h = hairAt(uv, hp, c);
+  float h = 0.0;
+  if (u_parseOn == 1) {
+    vec2 puv = parseUv(uv);
+    vec2 pStep = 1.0 / max(vec2(textureSize(u_parseMask, 0)), vec2(1.0));
+    float hRaw = max(
+      texture(u_parseMask, puv).a,
+      max(
+        max(texture(u_parseMask, puv + vec2(pStep.x, 0.0)).a, texture(u_parseMask, puv - vec2(pStep.x, 0.0)).a),
+        max(texture(u_parseMask, puv + vec2(0.0, pStep.y)).a, texture(u_parseMask, puv - vec2(0.0, pStep.y)).a)
+      )
+    );
+    if (hRaw < 0.01) return c;
+    h = parseHairAt(uv, puv, pStep, c);
+  } else {
+    if (u_hairMaskOn != 1) return c;
+    vec2 hp = (srcPx(uv) - u_hairRect.xy) / u_hairRect.zw;
+    if (hp.x <= 0.0 || hp.y <= 0.0 || hp.x >= 1.0 || hp.y >= 1.0) return c;
+    // Fast skip for clearly non-hair pixels without clipping wispy edge strands.
+    float hRaw = max(
+      texture(u_hairTex, hp).r,
+      max(
+        max(texture(u_hairTex, hp + vec2(u_hairTexel.x, 0.0)).r, texture(u_hairTex, hp - vec2(u_hairTexel.x, 0.0)).r),
+        max(texture(u_hairTex, hp + vec2(0.0, u_hairTexel.y)).r, texture(u_hairTex, hp - vec2(0.0, u_hairTexel.y)).r)
+      )
+    );
+    if (hRaw < 0.01) return c;
+    h = hairAt(uv, hp, c);
+  }
   if (h <= 0.0) return c;
   if (u_hairRootFeather > 0.0) {
     // Softly feather the boundary where the hair matte fades into roots/forehead.
