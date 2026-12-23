@@ -9,6 +9,7 @@ import { US, timecode, snapToFrame } from '../../lib/time.js';
 import * as T from '../../model/timeline.js';
 import { pref } from '../preferences-dialog.js';
 import { createTimelineTouch } from './timeline-touch.js';
+import { snapVolume, formatVolumeTip, formatFadeTip } from './timeline-clips.js';
 
 const SNAP_PX = 8;
 const SCROLL_EDGE_PX = 20;
@@ -26,7 +27,30 @@ export function createTimelineDrag(ctx, env) {
 
   // Floating readout during trims and marker/keyframe drags.
   const tipEl = h('div.tl-tip', { hidden: true, 'aria-hidden': 'true' });
-  el.append(tipEl);
+  const waveTipEl = h('div.clip-wave-tip', { hidden: true, 'aria-hidden': 'true' });
+  el.append(tipEl, waveTipEl);
+  let waveTipTimer = 0;
+  const waveTip = {
+    show(ev, text, autoHideMs = 0) {
+      clearTimeout(waveTipTimer);
+      waveTipTimer = 0;
+      waveTipEl.hidden = false;
+      waveTipEl.textContent = text;
+      const r = el.getBoundingClientRect();
+      waveTipEl.style.transform = `translate(${(ev?.clientX ?? r.left) - r.left + 12}px, ${(ev?.clientY ?? r.top) - r.top - 28}px)`;
+      if (autoHideMs > 0) {
+        waveTipTimer = setTimeout(() => {
+          waveTipEl.hidden = true;
+          waveTipTimer = 0;
+        }, autoHideMs);
+      }
+    },
+    hide() {
+      clearTimeout(waveTipTimer);
+      waveTipTimer = 0;
+      waveTipEl.hidden = true;
+    },
+  };
   const tip = {
     show(ev, text) {
       tipEl.hidden = false;
@@ -195,6 +219,29 @@ export function createTimelineDrag(ctx, env) {
       store.update('Split', (proj) => Boolean(T.splitClip(proj, id, t)));
       return;
     }
+    const waveVol = e.target.closest('.clip-wave-vol');
+    if (waveVol && !found.track.locked) {
+      e.stopPropagation();
+      try {
+        tracksEl.setPointerCapture(e.pointerId);
+      } catch {
+        /* pointer may not be active in synthetic tests */
+      }
+      startWaveVolDrag(e, id, clipNode, waveVol);
+      return;
+    }
+    const waveFade = e.target.closest('.clip-wave-fade-in, .clip-wave-fade-out');
+    if (waveFade && !found.track.locked) {
+      e.stopPropagation();
+      e.preventDefault();
+      try {
+        tracksEl.setPointerCapture(e.pointerId);
+      } catch {
+        /* pointer may not be active in synthetic tests */
+      }
+      startWaveFadeDrag(e, id, clipNode, waveFade);
+      return;
+    }
     const dot = e.target.closest('.kf-dot');
     if (dot && store.selection.has(id) && !found.track.locked) {
       e.preventDefault();
@@ -234,6 +281,137 @@ export function createTimelineDrag(ctx, env) {
     if (edge) startTrim(e, id, edge, p);
     else startMove(e, id, p, { isolateOnClick });
   });
+
+  tracksEl.addEventListener('dblclick', (e) => {
+    const volLine = e.target.closest?.('.clip-wave-vol');
+    if (!volLine) return;
+    const clipNode = volLine.closest('.tl-clip');
+    const id = clipNode?.dataset.id;
+    const found = id && T.findClip(store.project, id);
+    if (!found || found.track.locked) return;
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    if ((found.clip.volume ?? 1) !== 1) {
+      store.update('Reset volume', (proj) => {
+        const f = T.findClip(proj, id);
+        if (!f || f.track.locked) return false;
+        f.clip.volume = 1;
+      }, { structural: false });
+    }
+    waveTip.show(e, formatVolumeTip(1), 900);
+  });
+
+  /** Drag the volume rubber-band line vertically (0..200%, snaps near unity gain). */
+  function startWaveVolDrag(e, id, clipNode, volLine) {
+    const { clip } = T.findClip(store.project, id);
+    const waveUi = volLine.closest('.clip-wave-ui');
+    const stripH = Math.max(1, waveUi?.getBoundingClientRect().height || parseFloat(waveUi?.style.height) || 24);
+    const origVol = clamp(clip.volume ?? 1, 0, 2);
+    const origTop = volLine.style.top;
+    const origDatasetVol = volLine.dataset.volume;
+    const y0 = e.clientY;
+    let moved = false;
+    let next = origVol;
+    drag = { type: 'wave-vol', waveClipId: id, ids: new Set([id]), cls: '', active: false };
+    clipNode.classList.add('wave-dragging');
+    if (waveUi) waveUi.dataset.dragging = 'vol';
+    waveTip.show(e, formatVolumeTip(origVol));
+    const move = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      const dy = ev.clientY - y0;
+      if (!moved && Math.abs(dy) < 2) return;
+      moved = true;
+      drag.active = true;
+      next = snapVolume(origVol - (dy / stripH) * 2);
+      volLine.style.top = `${(1 - next / 2) * 100}%`;
+      volLine.dataset.volume = String(next);
+      waveTip.show(ev, formatVolumeTip(next));
+    };
+    const up = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      tracksEl.removeEventListener('pointermove', move);
+      tracksEl.removeEventListener('pointerup', up);
+      tracksEl.removeEventListener('pointercancel', up);
+      clipNode.classList.remove('wave-dragging');
+      if (waveUi) delete waveUi.dataset.dragging;
+      waveTip.hide();
+      drag = null;
+      if (ev.type === 'pointercancel' || !moved || next === origVol) {
+        volLine.style.top = origTop;
+        volLine.dataset.volume = origDatasetVol ?? String(origVol);
+        return;
+      }
+      store.update('Volume', (proj) => {
+        const f = T.findClip(proj, id);
+        if (!f || f.track.locked) return false;
+        f.clip.volume = next;
+      }, { structural: false });
+    };
+    tracksEl.addEventListener('pointermove', move);
+    tracksEl.addEventListener('pointerup', up);
+    tracksEl.addEventListener('pointercancel', up);
+  }
+
+  /** Drag a fade-in or fade-out corner handle horizontally (clamped to clip duration). */
+  function startWaveFadeDrag(e, id, clipNode, fadeHandle) {
+    const { clip } = T.findClip(store.project, id);
+    const waveUi = fadeHandle.closest('.clip-wave-ui');
+    const side = fadeHandle.classList.contains('clip-wave-fade-in') ? 'in' : 'out';
+    const prop = side === 'in' ? 'fadeIn' : 'fadeOut';
+    const otherProp = side === 'in' ? 'fadeOut' : 'fadeIn';
+    const origFade = Math.max(0, clip[prop] || 0);
+    const maxFade = Math.max(0, clip.duration - (clip[otherProp] || 0));
+    const origPos = side === 'in' ? fadeHandle.style.left : fadeHandle.style.right;
+    const origHasFade = fadeHandle.dataset.hasFade;
+    const x0 = e.clientX;
+    let moved = false;
+    let next = origFade;
+    drag = { type: 'wave-fade', waveClipId: id, ids: new Set([id]), cls: '', active: false };
+    clipNode.classList.add('wave-dragging');
+    if (waveUi) waveUi.dataset.dragging = side === 'in' ? 'fade-in' : 'fade-out';
+    waveTip.show(e, formatFadeTip(side, origFade));
+    const move = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      const dx = ev.clientX - x0;
+      if (!moved && Math.abs(dx) < 2) return;
+      moved = true;
+      drag.active = true;
+      const pps = getPps();
+      const signedDx = side === 'in' ? dx : -dx;
+      let raw = origFade + (signedDx / pps) * US;
+      if (raw <= (4 / pps) * US) raw = 0;
+      next = Math.round(clamp(raw, 0, maxFade));
+      const px = clamp((next / US) * pps, 0, Math.max(0, (clip.duration / US) * pps));
+      if (side === 'in') fadeHandle.style.left = `${px}px`;
+      else fadeHandle.style.right = `${px}px`;
+      fadeHandle.dataset.hasFade = String(next > 0);
+      waveTip.show(ev, formatFadeTip(side, next));
+    };
+    const up = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      tracksEl.removeEventListener('pointermove', move);
+      tracksEl.removeEventListener('pointerup', up);
+      tracksEl.removeEventListener('pointercancel', up);
+      clipNode.classList.remove('wave-dragging');
+      if (waveUi) delete waveUi.dataset.dragging;
+      waveTip.hide();
+      drag = null;
+      if (ev.type === 'pointercancel' || !moved || next === origFade) {
+        if (side === 'in') fadeHandle.style.left = origPos;
+        else fadeHandle.style.right = origPos;
+        fadeHandle.dataset.hasFade = origHasFade ?? String(origFade > 0);
+        return;
+      }
+      store.update(side === 'in' ? 'Fade in' : 'Fade out', (proj) => {
+        const f = T.findClip(proj, id);
+        if (!f || f.track.locked) return false;
+        f.clip[prop] = next;
+      }, { structural: false });
+    };
+    tracksEl.addEventListener('pointermove', move);
+    tracksEl.addEventListener('pointerup', up);
+    tracksEl.addEventListener('pointercancel', up);
+  }
 
   /** Drag a keyframe (every property keyed at that time) along its clip. */
   function startKeyDrag(e, id, from, p0) {
@@ -653,6 +831,7 @@ export function createTimelineDrag(ctx, env) {
     stopAutoScroll,
     isAutoScrolling,
     dispose() {
+      waveTip.hide();
       stopAutoScroll();
       touch.dispose();
     },

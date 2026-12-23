@@ -18,6 +18,16 @@ export function openTrackMenu({ store, actions }, anchor, track, trackNames) {
     { label: 'Rename track...', icon: 'pencil', onSelect: () => actions.renameTrack(track.id) },
     { label: 'Select all clips on track', icon: 'select', disabled: !track.clips.length, onSelect: () => actions.selectTrackClips(track.id) },
     av ? { label: track.solo ? 'Unsolo track' : 'Solo track', icon: 'solo', checked: Boolean(track.solo), onSelect: () => actions.toggleSolo(track.id) } : null,
+    track.kind === 'video' ? {
+      label: 'Show audio waveform',
+      icon: 'waveform',
+      checked: track.showWaveform !== false,
+      onSelect: () => store.update('Toggle audio waveform', (proj) => {
+        const t = T.findTrack(proj, track.id);
+        if (!t) return false;
+        t.showWaveform = !(t.showWaveform !== false);
+      }, { structural: false }),
+    } : null,
     { label: 'Track height', icon: 'rows', submenu: () => ['small', 'medium', 'large'].map((sz) => ({ label: sz[0].toUpperCase() + sz.slice(1), radio: true, checked: (track.size || 'medium') === sz, onSelect: () => actions.setTrackSize(track.id, sz) })) },
     'separator',
     { label: 'Move up', icon: 'arrowUp', disabled: !canUp, onSelect: () => actions.moveTrack(track.id, -1) },

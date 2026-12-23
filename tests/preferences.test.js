@@ -22,6 +22,7 @@ describe('preferences', () => {
 
   it('falls back to defaults and converts lengths', () => {
     expect(pref('imageDuration')).toBe(5);
+    expect(pref('showVideoWaveforms')).toBe(true);
     expect(defaultLength.transition()).toBe(s(0.5));
     setPref('imageDuration', 2.5);
     expect(defaultLength.image()).toBe(s(2.5));
@@ -52,6 +53,12 @@ describe('preferences', () => {
     const loop = d.el.querySelector('#pref-loopPlayback');
     loop.click();
     expect(pref('loopPlayback')).toBe(true);
+    const videoWaves = d.el.querySelector('#pref-showVideoWaveforms');
+    expect(videoWaves).toBeTruthy();
+    expect(videoWaves.getAttribute('aria-checked')).toBe('true');
+    videoWaves.click();
+    expect(pref('showVideoWaveforms')).toBe(false);
+    expect(videoWaves.getAttribute('aria-checked')).toBe('false');
     // Values outside the range are clamped, including 0 (must not fall back to default).
     input.value = '1000';
     input.dispatchEvent(new Event('change'));

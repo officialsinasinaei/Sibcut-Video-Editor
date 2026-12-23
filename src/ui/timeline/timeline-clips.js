@@ -2,7 +2,7 @@
  * Timeline clip elements, badges, multi-camera angle labels/cuts, transition
  * chips, and roving focus restoration after re-renders.
  */
-import { h } from '../../lib/dom.js';
+import { h, clamp } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import { US, timecode, spokenDuration } from '../../lib/time.js';
 import * as T from '../../model/timeline.js';
@@ -12,7 +12,56 @@ import { TRANSITIONS } from '../../model/catalog.js';
 import { LABEL_COLORS, easeLabel } from '../organize-actions.js';
 import { angleAt, angleName, visibleCuts } from '../../model/multicam.js';
 import { getCutoutClipProgress } from '../../engine/cutout.js';
+import { pref } from '../preferences-dialog.js';
 import { trackNames } from './timeline-headers.js';
+
+const MIN_WAVE_UI_W = 28;
+
+export function calcVideoWaveHeight(rowH, { trackSize, hasAudio, showWaveform, audioDetached } = {}) {
+  if (!hasAudio || !showWaveform || audioDetached || trackSize === 'small') return 0;
+  const bodyH = rowH - 18;
+  if (bodyH < 32) return 0;
+  return Math.max(14, Math.min(32, Math.round(bodyH * 0.35)));
+}
+
+export function snapVolume(raw, snapDelta = 0.06) {
+  const v = clamp(raw, 0, 2);
+  if (Math.abs(v - 1) <= snapDelta) return 1;
+  if (v <= 0.02) return 0;
+  if (v >= 1.98) return 2;
+  return Math.round(v * 100) / 100;
+}
+
+export function formatVolumeTip(volume) {
+  const v = clamp(volume ?? 1, 0, 2);
+  const pct = Math.round(v * 100);
+  if (v <= 0.0005) return `-∞ dB (0%)`;
+  const db = 20 * Math.log10(v);
+  if (Math.abs(db) < 0.05) return `0.0 dB (${pct}%)`;
+  const sign = db > 0 ? '+' : '-';
+  return `${sign}${Math.abs(db).toFixed(1)} dB (${pct}%)`;
+}
+
+export function formatFadeTip(side, us) {
+  const sec = Math.max(0, us) / US;
+  return `${side === 'in' ? 'Fade in' : 'Fade out'} ${sec.toFixed(2)}s`;
+}
+
+export function clipWaveHeight(clip, track, rowH, asset, media) {
+  if (!clip || !track || track.locked) return 0;
+  if (clip.type !== 'audio' && clip.type !== 'video') return 0;
+  if (!asset || asset.hasAudio === false) return 0;
+  if (media?.peaksStatus?.(asset) === 'empty') return 0;
+  if (clip.type === 'audio') return Math.max(0, rowH - 16);
+  if (clip.freeze) return 0;
+  const showWaveform = pref('showVideoWaveforms') !== false && track.showWaveform !== false;
+  return calcVideoWaveHeight(rowH, {
+    trackSize: track.size,
+    hasAudio: Boolean(asset.hasAudio),
+    showWaveform,
+    audioDetached: Boolean(clip.audioDetached),
+  });
+}
 
 const TYPE_LABEL = { video: 'Video', image: 'Photo', audio: 'Audio', text: 'Text', sticker: 'Graphic', avatar: 'Avatar', effect: 'Effect', filter: 'Filter', adjust: 'Color layer', compound: 'Compound clip' };
 
@@ -37,7 +86,7 @@ function clipAria(clip, track, e) {
 }
 
 export function createClipsRenderer(ctx, env) {
-  const { store, actions } = ctx;
+  const { store, media, actions } = ctx;
   const { content, tracksEl, clipEls, trChips, timeToX, getPps, getRows, getDrag, getActiveId, setActiveId, render, chipDown } = env;
   // Multi-camera clips on screen: their label names the angle at the playhead.
   let multicams = [];
@@ -72,7 +121,11 @@ export function createClipsRenderer(ctx, env) {
         h('div.clip-trim.l', { 'data-edge': 'start', 'aria-hidden': 'true' }),
         h('div.clip-trim.r', { 'data-edge': 'end', 'aria-hidden': 'true' }),
       );
-      e = { node, name, dur, badges, cv, kf, cuts, cutoutBar, cutoutFill, sig: '', cutSig: '', cutoutSig: '', kfSig: '' };
+      e = {
+        node, name, dur, badges, cv, kf, cuts, cutoutBar, cutoutFill,
+        waveUi: null, waveVol: null, waveFadeIn: null, waveFadeOut: null,
+        sig: '', cutSig: '', cutoutSig: '', kfSig: '', waveSig: '',
+      };
       clipEls.set(clip.id, e);
     }
     return e;
@@ -118,6 +171,54 @@ export function createClipsRenderer(ctx, env) {
         : `Cutout pending analysis (${fpsLabel})`;
       e.cutoutBar.setAttribute('aria-valuetext', e.cutoutBar.title);
     }
+  }
+
+  function updateWaveUi(e, clip, track, rowH, w, pps, drag) {
+    const asset = clip.assetId ? store.project.assets?.[clip.assetId] : null;
+    const waveH = w >= MIN_WAVE_UI_W ? clipWaveHeight(clip, track, rowH, asset, media) : 0;
+    if (waveH <= 0) {
+      if (e.waveUi) {
+        e.waveUi.remove();
+        e.waveUi = null;
+        e.waveVol = null;
+        e.waveFadeIn = null;
+        e.waveFadeOut = null;
+        e.waveSig = '';
+      }
+      return;
+    }
+    if (drag?.waveClipId === clip.id && e.waveUi) return;
+    if (!e.waveUi) {
+      const waveVol = h('div.clip-wave-vol', { 'aria-hidden': 'true' });
+      const waveFadeIn = h('div.clip-wave-fade-in', { 'aria-hidden': 'true' });
+      const waveFadeOut = h('div.clip-wave-fade-out', { 'aria-hidden': 'true' });
+      const waveUi = h('div.clip-wave-ui', { 'aria-hidden': 'true' }, waveVol, waveFadeIn, waveFadeOut);
+      const leftTrim = e.node.querySelector('.clip-trim.l');
+      e.node.insertBefore(waveUi, leftTrim || null);
+      e.waveUi = waveUi;
+      e.waveVol = waveVol;
+      e.waveFadeIn = waveFadeIn;
+      e.waveFadeOut = waveFadeOut;
+    }
+    const vol = clamp(clip.volume ?? 1, 0, 2);
+    const fadeIn = Math.max(0, clip.fadeIn || 0);
+    const fadeOut = Math.max(0, clip.fadeOut || 0);
+    const sig = `${clip.type}|${waveH}|${w}|${pps}|${vol}|${fadeIn}|${fadeOut}|${clip.duration}`;
+    if (e.waveSig === sig) return;
+    e.waveSig = sig;
+    e.waveUi.dataset.kind = clip.type;
+    e.waveUi.style.height = `${waveH}px`;
+    e.waveVol.style.top = `${(1 - vol / 2) * 100}%`;
+    e.waveVol.dataset.volume = String(vol);
+    e.waveVol.title = `Volume ${formatVolumeTip(vol)} (drag to adjust, double-click to reset)`;
+    const fiPx = clamp((fadeIn / US) * pps, 0, w);
+    const foPx = clamp((fadeOut / US) * pps, 0, w);
+    e.waveFadeIn.style.left = `${fiPx}px`;
+    e.waveFadeOut.style.right = `${foPx}px`;
+    e.waveFadeIn.dataset.hasFade = String(fadeIn > 0);
+    e.waveFadeOut.dataset.hasFade = String(fadeOut > 0);
+    e.waveFadeIn.title = formatFadeTip('in', fadeIn);
+    e.waveFadeOut.title = formatFadeTip('out', fadeOut);
   }
 
   /** Update cutout progress bars in place without rebuilding any timeline clip DOM. */
@@ -314,6 +415,7 @@ export function createClipsRenderer(ctx, env) {
         }
         if (clip.multicam || e.cutSig) renderCuts(e, clip, pps);
         updateCutoutBar(e, clip);
+        updateWaveUi(e, clip, row.track, row.h, w, pps, drag);
         // Keyframe diamonds for the selected clip.
         if (store.selection.has(clip.id) && clip.keyframes && Object.keys(clip.keyframes).length) {
           const times = keyTimes(clip.keyframes);

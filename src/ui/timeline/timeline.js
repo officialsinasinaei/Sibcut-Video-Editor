@@ -351,6 +351,7 @@ export function createTimeline(ctx) {
       } else if (player.playing) followPlayhead();
     }),
     onCutoutProgress(() => clipsView.refreshCutoutBars()),
+    media.on('peaks', () => queueRender()),
   ];
 
   function followPlayhead() {
