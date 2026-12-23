@@ -180,3 +180,60 @@ describe('editor shell and orphaned layout CSS', () => {
     expect(rule(inspector, '.insp-tabs.subtabs')).toMatch(/overflow-x:\s*auto/);
   });
 });
+
+function themeTokens(theme) {
+  const src = css('tokens.css');
+  const parse = (sel) => {
+    const block = new RegExp(`${sel.replace(/[[\]]/g, '\\$&')}\\s*\\{([^}]*)\\}`).exec(src)[1];
+    return Object.fromEntries([...block.matchAll(/(--[\w-]+):\s*(#[0-9a-f]{6});/gi)].map((m) => [m[1], m[2]]));
+  };
+  return { ...parse(':root'), ...parse(`:root[data-theme-resolved='${theme}']`) };
+}
+
+describe('Wave 3 WCAG contrast, focus rings, timeline CSS, and dead selector cleanup', () => {
+  it('clears 4.5:1 AA contrast for icon chips and nudged dark/light tokens', () => {
+    const dark = themeTokens('dark');
+    const light = themeTokens('light');
+
+    expect(rule(css('export.css'), '.export-done-icon')).toMatch(/color:\s*var\(--on-accent\)/);
+    expect(rule(css('text.css'), ".mark-chip[aria-pressed='true']")).toMatch(/color:\s*var\(--on-accent\)/);
+    expect(rule(css('text.css'), '.fav-remove:hover')).toMatch(/color:\s*var\(--on-accent\)/);
+
+    for (const t of [dark, light]) {
+      expect(contrast(t['--on-accent'], t['--success'])).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(t['--on-accent'], t['--accent'])).toBeGreaterThanOrEqual(4.5);
+    }
+    for (const bg of ['--bg-panel-2', '--bg-elev', '--bg-track-main']) {
+      expect(contrast(dark['--text-3'], dark[bg])).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(contrast(dark['--danger'], dark['--bg-elev'])).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(light['--text-3'], light['--bg-player'])).toBeGreaterThanOrEqual(4.5);
+    for (const bg of ['--bg-panel', '--bg-panel-2', '--bg-elev', '--bg-input', '--bg-track-main', '--bg-app']) {
+      expect(contrast(light['--star'], light[bg])).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('restores visible 2px focus rings on project cards and text/number inputs', () => {
+    const ring = /outline:\s*2px solid var\(--focus\)/;
+    expect(rule(css('home.css'), '.project-open:focus-visible')).toMatch(ring);
+    const base = css('base.css');
+    expect(rule(base, '.num-input:focus-visible')).toMatch(ring);
+    expect(base).toMatch(/\.input:focus-visible,\s*\.select:focus-visible,\s*\.textarea:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus\)/);
+  });
+
+  it('scopes timeline will-change, narrows transition chip hover, and styles drop-target lanes', () => {
+    const tl = css('timeline.css');
+    expect(rule(tl, '.tl-clip')).not.toMatch(/will-change:\s*transform/);
+    expect(tl).toMatch(/\.tl-clip\.dragging,\s*\.tl-clip\.trimming\s*\{[^}]*will-change:\s*transform/);
+    expect(tl).not.toContain('.tl-content:hover .tl-transition');
+    expect(tl).not.toContain('.tl-lane:hover ~ .tl-transition');
+    expect(rule(tl, '.tl-lane.drop-target')).toMatch(/outline:\s*2px dashed var\(--accent\)/);
+  });
+
+  it('removes dead home selectors from responsive.css', () => {
+    const resp = css('responsive.css');
+    for (const dead of ['.home-top', '.ratio-row', '.ratio-chip', '.projects-tools']) {
+      expect(resp).not.toContain(dead);
+    }
+  });
+});

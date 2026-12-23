@@ -275,8 +275,8 @@ p {
 .input:focus-visible,
 .select:focus-visible,
 .textarea:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 1px var(--accent);
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 .select {
@@ -303,6 +303,11 @@ p {
 .num-input:focus {
   border-color: var(--accent);
   outline: none;
+}
+
+.num-input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 /* Range sliders */

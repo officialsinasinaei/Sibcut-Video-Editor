@@ -389,7 +389,7 @@
   height: 28px;
   border-radius: 50%;
   background: var(--success);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .export-files {

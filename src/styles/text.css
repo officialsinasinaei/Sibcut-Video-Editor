@@ -114,7 +114,7 @@
 .mark-chip[aria-pressed='true'] {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .mark-actions {
@@ -200,7 +200,7 @@
 .fav-remove:hover {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .fav-remove:focus-visible {
