@@ -28,13 +28,21 @@ export function readTimelineColors(el) {
   };
 }
 
+const TILE_PX = 256;
+const OVERSCAN_PX = 256;
+
 export function createTimelineCanvases({ el, scroller, store, media, getRows, getClipEls, getPps, timeToX }) {
   let canvasQueued = false;
+  let rafId = 0;
+  let disposed = false;
   let mediaEpoch = 1;
   let themeColors = null;
 
   const colors = () => (themeColors ||= readTimelineColors(el));
-  const invalidateTheme = () => { themeColors = null; };
+  const invalidateTheme = () => {
+    themeColors = null;
+    mediaEpoch++;
+  };
 
   function drawFilm(g, clip, asset, s0, cw, ch, pps) {
     const pictureSize = pictureSizeFor(clip, asset);
@@ -108,6 +116,8 @@ export function createTimelineCanvases({ el, scroller, store, media, getRows, ge
 
   function drawCanvases() {
     canvasQueued = false;
+    rafId = 0;
+    if (disposed) return;
     const dpr = Math.min(2, globalThis.devicePixelRatio || 1);
     const viewL = scroller.scrollLeft;
     const viewR = viewL + scroller.clientWidth;
@@ -122,21 +132,45 @@ export function createTimelineCanvases({ el, scroller, store, media, getRows, ge
         if (!e || !e.node.isConnected) continue;
         const x = timeToX(clip.start);
         const w = (clip.duration / US) * pps;
-        const s0 = Math.max(0, viewL - x - 50);
-        const s1 = Math.min(w, viewR - x + 50);
+        const vis0 = Math.max(0, viewL - x);
+        const vis1 = Math.min(w, viewR - x);
         const cv = e.cv;
-        if (s1 <= s0 || (clip.type !== 'video' && clip.type !== 'image' && clip.type !== 'audio')) {
+        if (Math.min(w, viewR - x + 50) <= Math.max(0, viewL - x - 50) || (clip.type !== 'video' && clip.type !== 'image' && clip.type !== 'audio')) {
           if (cv.width !== 0) cv.width = 0;
           e._cvSig = '';
+          e._cvBaseSig = '';
+          e._cvS0 = 0;
+          e._cvS1 = 0;
+          e._cvTargetW = 0;
+          e._cvTargetH = 0;
           continue;
         }
         const ch = row.h - (clip.type === 'audio' ? 16 : 18);
-        const cw = Math.ceil(s1 - s0);
-        const targetW = Math.ceil(cw * dpr);
-        const targetH = Math.ceil(ch * dpr);
         const asset = store.project.assets[clip.assetId];
         if (!asset) continue;
-        const sig = `${s0.toFixed(1)}|${cw}|${ch}|${dpr}|${pps}|${clip.in}|${clip.duration}|${clip.speed || 1}|${clip.freeze ? 1 : 0}|${clip.volume ?? 1}|${clip.beats ? clip.beats.length : 0}|${asset.id}|${mediaEpoch}`;
+        // Cache key excludes sub-pixel scroll offset; reuse while the visible slice stays inside the overscanned tile.
+        const baseSig = `${ch}|${dpr}|${pps}|${clip.in}|${clip.duration}|${clip.speed || 1}|${clip.freeze ? 1 : 0}|${clip.volume ?? 1}|${clip.beats ? clip.beats.length : 0}|${asset.id}|${mediaEpoch}`;
+        if (
+          e._cvBaseSig === baseSig &&
+          cv.width === e._cvTargetW &&
+          cv.height === e._cvTargetH &&
+          vis0 >= e._cvS0 &&
+          vis1 <= e._cvS1
+        ) {
+          continue;
+        }
+        const overscan = vis1 - vis0 > 3072 ? 64 : OVERSCAN_PX;
+        const s0 = Math.max(0, Math.floor(Math.max(0, vis0 - overscan) / TILE_PX) * TILE_PX);
+        const s1 = Math.min(w, Math.ceil(Math.min(w, vis1 + overscan) / TILE_PX) * TILE_PX);
+        const cw = Math.max(1, Math.ceil(s1 - s0));
+        const targetW = Math.ceil(cw * dpr);
+        const targetH = Math.ceil(ch * dpr);
+        const sig = `${s0}|${cw}|${baseSig}`;
+        e._cvBaseSig = baseSig;
+        e._cvS0 = s0;
+        e._cvS1 = s0 + cw;
+        e._cvTargetW = targetW;
+        e._cvTargetH = targetH;
         if (e._cvSig === sig && cv.width === targetW && cv.height === targetH) continue;
         e._cvSig = sig;
         cv.style.left = `${s0}px`;
@@ -163,9 +197,9 @@ export function createTimelineCanvases({ el, scroller, store, media, getRows, ge
   }
 
   function queueCanvases() {
-    if (canvasQueued) return;
+    if (canvasQueued || disposed) return;
     canvasQueued = true;
-    requestAnimationFrame(drawCanvases);
+    rafId = requestAnimationFrame(drawCanvases);
   }
 
   const onMediaUpdated = () => {
@@ -190,6 +224,12 @@ export function createTimelineCanvases({ el, scroller, store, media, getRows, ge
     colors,
     invalidateTheme,
     dispose() {
+      disposed = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      canvasQueued = false;
       mediaOffs.forEach((f) => f());
     },
   };

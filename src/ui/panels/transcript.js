@@ -394,7 +394,6 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
   const offs = [
     store.on('change', () => sync()),
     store.on('time', () => follow()),
-    player?.on?.('frame', () => follow()),
   ].filter(Boolean);
   sync();
   return {

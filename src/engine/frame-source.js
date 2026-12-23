@@ -1,35 +1,40 @@
 /**
  * Exact frames decoded with WebCodecs (through Mediabunny) for the preview.
- * Used when a media element cannot show the wanted frame yet, while paused or
- * scrubbing, or as the immutable hardware decode source for cutout clips.
- * Keeps one decoder per file and clones immutable snapshots so pooled
- * CanvasSink buffers are never mutated out from under async inference or GL.
+ * Keeps zero-copy `VideoFrame` instances directly when unrotated/unflipped
+ * `VideoSampleSink` output is available (calling `.close()` deterministically on
+ * release), and recycles a small bounded canvas pool for rotated/CanvasSink frames
+ * so playback never churns fresh full-size OffscreenCanvases every frame.
  */
+import * as Mediabunny from 'mediabunny';
 import { Input, BlobSource, ALL_FORMATS, CanvasSink } from 'mediabunny';
 import { FRAME_SLACK } from '../lib/time.js';
 import { mediaSourceFor } from '../storage/library.js';
+import { isVideoFrame, frameDims, isClosedFrame, releaseFrameSurface } from './frame-cache.js';
 
-function cloneCanvasSnapshot(srcCanvas) {
-  if (!srcCanvas) return null;
-  const w = srcCanvas.width || 0;
-  const h = srcCanvas.height || 0;
-  if (!w || !h) return srcCanvas;
-  const copy = typeof OffscreenCanvas === 'function'
+const MAX_CANVAS_POOL = 16;
+
+function makeWritableCanvas(w, h) {
+  return typeof OffscreenCanvas === 'function'
     ? new OffscreenCanvas(w, h)
     : Object.assign(document.createElement('canvas'), { width: w, height: h });
-  const ctx = copy.getContext?.('2d');
-  if (!ctx) return srcCanvas;
-  ctx.drawImage(srcCanvas, 0, 0, w, h);
-  return copy;
 }
 
-function releaseSnap(snap) {
-  if (snap?.canvas && snap.cloned !== false && !snap.handedOut) {
-    try {
-      snap.canvas.width = 0;
-      snap.canvas.height = 0;
-    } catch {}
-  }
+function isPoolableCanvas(src) {
+  return Boolean(
+    src
+    && typeof src === 'object'
+    && typeof src.getContext === 'function'
+    && typeof src.close !== 'function'
+    && !isVideoFrame(src),
+  );
+}
+
+function zeroCanvas(c) {
+  if (!c) return;
+  try {
+    c.width = 0;
+    c.height = 0;
+  } catch {}
 }
 
 /**
@@ -46,10 +51,7 @@ function releaseCanvasSink(sink) {
     for (let i = 0; i < pool.length; i++) {
       const c = pool[i];
       if (c) {
-        try {
-          c.width = 0;
-          c.height = 0;
-        } catch {}
+        zeroCanvas(c);
         pool[i] = null;
       }
     }
@@ -57,15 +59,18 @@ function releaseCanvasSink(sink) {
   }
 }
 
-function takeSnap(snap, fallbackTs) {
-  const c = snap?.canvas;
-  if (!c || !(c.width > 0 && c.height > 0)) return null;
-  if (snap.handedOut) {
-    const copy = cloneCanvasSnapshot(c);
-    return copy ? { canvas: copy, ts: snap.ts ?? fallbackTs } : null;
+function closeSample(s) {
+  if (!s) return;
+  try { s.close?.(); } catch {}
+}
+
+function getSampleSinkClass() {
+  try {
+    const cls = Mediabunny.VideoSampleSink;
+    return typeof cls === 'function' ? cls : null;
+  } catch {
+    return null;
   }
-  snap.handedOut = true;
-  return { canvas: c, ts: snap.ts ?? fallbackTs };
 }
 
 export class FrameSource {
@@ -79,6 +84,128 @@ export class FrameSource {
     this.onFrame = onFrame;
     this.height = height;
     this.entries = new Map(); // assetId -> { track, sink, exactSink, pairSink, input, ... }
+    this._canvasPool = [];
+  }
+
+  _acquireCanvas(w, h) {
+    for (let i = this._canvasPool.length - 1; i >= 0; i--) {
+      const c = this._canvasPool[i];
+      if (c && c.width === w && c.height === h) {
+        this._canvasPool.splice(i, 1);
+        return c;
+      }
+    }
+    if (this._canvasPool.length > 0) {
+      const c = this._canvasPool.pop();
+      try {
+        c.width = w;
+        c.height = h;
+        return c;
+      } catch {
+        zeroCanvas(c);
+      }
+    }
+    return makeWritableCanvas(w, h);
+  }
+
+  /** Return an evicted writable canvas to the small reuse pool (returns true if recycled). */
+  recycleCanvas(canvas) {
+    if (this.disposed || !isPoolableCanvas(canvas)) return false;
+    if (this._canvasPool.length >= MAX_CANVAS_POOL) return false;
+    if (this._canvasPool.includes(canvas)) return true;
+    const { w, h } = frameDims(canvas);
+    if (!(w > 0 && h > 0)) return false;
+    this._canvasPool.push(canvas);
+    return true;
+  }
+
+  _clearCanvasPool() {
+    while (this._canvasPool.length) zeroCanvas(this._canvasPool.pop());
+  }
+
+  _cloneSnapshot(src) {
+    if (!src) return null;
+    if (isVideoFrame(src)) {
+      if (isClosedFrame(src)) return null;
+      if (typeof src.clone === 'function') {
+        try { return src.clone(); } catch { return null; }
+      }
+      return null;
+    }
+    const { w, h } = frameDims(src);
+    if (!w || !h) return src;
+    const copy = this._acquireCanvas(w, h);
+    const ctx = copy.getContext?.('2d');
+    if (!ctx) {
+      this.recycleCanvas(copy);
+      return src;
+    }
+    ctx.drawImage(src, 0, 0, w, h);
+    return copy;
+  }
+
+  /**
+   * Convert a Mediabunny VideoSample into a zero-copy VideoFrame when unrotated
+   * & unflipped, or draw it upright & scaled into a pooled canvas otherwise.
+   * Always closes the VideoSample so decoder buffers never leak.
+   */
+  _sampleToFrame(sample, maxH) {
+    if (!sample) return null;
+    try {
+      const hasRotation = Boolean(sample.rotation || sample.flip);
+      if (!hasRotation && typeof sample.toVideoFrame === 'function' && typeof VideoFrame === 'function') {
+        try {
+          const vf = sample.toVideoFrame();
+          if (vf && !isClosedFrame(vf)) return vf;
+          vf?.close?.();
+        } catch {
+          // Fall through to upright canvas draw.
+        }
+      }
+      const dw = sample.displayWidth || sample.codedWidth || 0;
+      const dh = sample.displayHeight || sample.codedHeight || 0;
+      if (!(dw > 0 && dh > 0)) return null;
+      const scale = (maxH > 0 && dh > maxH) ? (maxH / dh) : 1;
+      const tw = Math.max(2, Math.round(dw * scale));
+      const th = Math.max(2, Math.round(dh * scale));
+      const canvas = this._acquireCanvas(tw, th);
+      const ctx = canvas.getContext?.('2d');
+      if (!ctx || typeof sample.draw !== 'function') {
+        this.recycleCanvas(canvas);
+        return null;
+      }
+      sample.draw(ctx, 0, 0, tw, th);
+      return canvas;
+    } finally {
+      closeSample(sample);
+    }
+  }
+
+  _releaseSnap(snap) {
+    const c = snap?.canvas;
+    if (!c || snap.handedOut) return;
+    if (isVideoFrame(c) || typeof c.close === 'function') {
+      releaseFrameSurface(c);
+      return;
+    }
+    if (snap.cloned !== false && !this.recycleCanvas(c)) {
+      zeroCanvas(c);
+    }
+  }
+
+  _takeSnap(snap, fallbackTs) {
+    const c = snap?.canvas;
+    if (!c || isClosedFrame(c)) return null;
+    if (snap.handedOut) {
+      const copy = this._cloneSnapshot(c);
+      return copy ? { canvas: copy, ts: snap.ts ?? fallbackTs } : null;
+    }
+    snap.handedOut = true;
+    return { canvas: c, ts: snap.ts ?? fallbackTs };
+  }
+
+  _canUseSampleSink() {
+    return getSampleSinkClass() !== null;
   }
 
   async _open(asset) {
@@ -147,6 +274,7 @@ export class FrameSource {
       e = {
         _sink: null,
         _exactSink: null,
+        _exactSampleSink: null,
         _pairSink: null,
         exactLock: Promise.resolve(),
         exactIter: null,
@@ -224,28 +352,25 @@ export class FrameSource {
     }
   }
 
-  _releaseSnap(snap) {
-    releaseSnap(snap);
-  }
-
   async _closeExactIter(e) {
     const it = e?.exactIter;
     if (!e) return;
     e.exactIter = null;
-    releaseSnap(e.exactCur);
-    releaseSnap(e.exactNext);
+    this._releaseSnap(e.exactCur);
+    this._releaseSnap(e.exactNext);
     e.exactCur = null;
     e.exactNext = null;
     e.exactLastSec = -Infinity;
     e.exactEnded = false;
+    e.exactUsesSamples = false;
     if (it) await it.return?.().catch(() => {});
   }
 
   /**
    * Decode a single exact frame at `sec` and return an owned immutable
-   * `{ canvas, ts }` snapshot (safe across async ONNX inference & seeks).
-   * Reuses a sequential iterator across small forward scrub deltas instead of
-   * re-seeking to an earlier keyframe on every pointer move.
+   * `{ canvas, ts }` snapshot (zero-copy `VideoFrame` when available, otherwise
+   * pooled upright canvas). Reuses a sequential iterator across small forward
+   * scrub deltas instead of re-seeking to an earlier keyframe on every move.
    */
   async decodeExact(asset, sec, checkActive = null) {
     if (this.disposed) return null;
@@ -255,15 +380,132 @@ export class FrameSource {
     const task = async () => {
       if (checkActive && !checkActive()) return null;
       await this._ready(asset, e);
+      if (!this._current(asset, e) || !e.track || (checkActive && !checkActive())) return null;
+
+      // Prefer zero-copy VideoSampleSink unless a caller explicitly injected a custom CanvasSink (`e._exactSink`).
+      const SampleSink = !e._exactSink ? getSampleSinkClass() : null;
+      if (SampleSink) {
+        if (!e._exactSampleSink) e._exactSampleSink = new SampleSink(e.track);
+        const sampleSink = e._exactSampleSink;
+        if (typeof sampleSink.samples === 'function') {
+          const refTs = e.exactCur?.ts ?? e.exactLastSec;
+          const forwardSmall = e.exactIter && e.exactUsesSamples && !e.exactEnded && targetSec >= refTs - 1e-4 && (targetSec - refTs) <= 0.45;
+          if (forwardSmall) {
+            if (e.exactNext && e.exactNext.ts <= targetSec + FRAME_SLACK) {
+              this._releaseSnap(e.exactCur);
+              e.exactCur = e.exactNext;
+              e.exactNext = null;
+            }
+            const needAdvance = !e.exactNext && (!e.exactCur || targetSec > e.exactCur.ts + 1e-4);
+            if (needAdvance) {
+              let bestSample = null;
+              try {
+                while (!e.exactEnded) {
+                  const nxt = await e.exactIter.next();
+                  if (!this._current(asset, e) || (checkActive && !checkActive())) {
+                    closeSample(nxt?.value);
+                    closeSample(bestSample);
+                    bestSample = null;
+                    await this._closeExactIter(e);
+                    return null;
+                  }
+                  if (nxt.done) {
+                    e.exactEnded = true;
+                    break;
+                  }
+                  const s = nxt.value;
+                  if (s.timestamp <= targetSec + FRAME_SLACK) {
+                    closeSample(bestSample);
+                    bestSample = s;
+                  } else {
+                    if (bestSample) {
+                      const bts = bestSample.timestamp;
+                      const f = this._sampleToFrame(bestSample, e.h);
+                      bestSample = null;
+                      if (f) {
+                        this._releaseSnap(e.exactCur);
+                        e.exactCur = { canvas: f, ts: bts, cloned: true, handedOut: false };
+                      }
+                    }
+                    const nextTs = s.timestamp;
+                    const nf = this._sampleToFrame(s, e.h);
+                    if (nf) e.exactNext = { canvas: nf, ts: nextTs, cloned: true, handedOut: false };
+                    break;
+                  }
+                }
+                if (bestSample) {
+                  const bts = bestSample.timestamp;
+                  const f = this._sampleToFrame(bestSample, e.h);
+                  bestSample = null;
+                  if (f) {
+                    this._releaseSnap(e.exactCur);
+                    e.exactCur = { canvas: f, ts: bts, cloned: true, handedOut: false };
+                  }
+                }
+              } finally {
+                closeSample(bestSample);
+              }
+            }
+            e.exactLastSec = targetSec;
+            const hit = e.exactCur || e.exactNext;
+            if (hit?.canvas) {
+              const out = this._takeSnap(hit, targetSec);
+              if (out) return out;
+              if (hit === e.exactCur) e.exactCur = null;
+              else e.exactNext = null;
+            }
+          }
+
+          await this._closeExactIter(e);
+          const it = sampleSink.samples(targetSec + FRAME_SLACK);
+          let kept = false;
+          try {
+            const r1 = await it.next();
+            if (!this._current(asset, e) || (checkActive && !checkActive())) {
+              closeSample(r1?.value);
+              return null;
+            }
+            if (!r1.done && r1.value) {
+              const ts = r1.value.timestamp;
+              const f = this._sampleToFrame(r1.value, e.h);
+              if (f) {
+                e.exactIter = it;
+                e.exactUsesSamples = true;
+                e.exactCur = { canvas: f, ts, cloned: true, handedOut: false };
+                e.exactEnded = false;
+                e.exactNext = null;
+                e.exactLastSec = targetSec;
+                kept = true;
+                return this._takeSnap(e.exactCur, targetSec);
+              }
+            }
+          } finally {
+            if (!kept) await it.return?.().catch(() => {});
+          }
+          if (typeof sampleSink.getSample === 'function') {
+            const s = await sampleSink.getSample(targetSec + FRAME_SLACK);
+            if (!this._current(asset, e) || !s || (checkActive && !checkActive())) {
+              closeSample(s);
+              return null;
+            }
+            const ts = s.timestamp ?? targetSec;
+            const f = this._sampleToFrame(s, e.h);
+            return f ? { canvas: f, ts } : null;
+          }
+          return null;
+        }
+      }
+
+      // Fallback / CanvasSink path (pooled canvas clones instead of fresh allocations).
       const exactSink = e.exactSink;
-      if (!this._current(asset, e) || !exactSink || (checkActive && !checkActive())) return null;
+      if (!exactSink) return null;
 
       // Fast path: reuse warm sequential iterator if scrubbing forward within ~0.45s.
       const refTs = e.exactCur?.ts ?? e.exactLastSec;
-      const forwardSmall = e.exactIter && !e.exactEnded && targetSec >= refTs - 1e-4 && (targetSec - refTs) <= 0.45;
+      const forwardSmall = e.exactIter && !e.exactUsesSamples && !e.exactEnded && targetSec >= refTs - 1e-4 && (targetSec - refTs) <= 0.45;
       if (forwardSmall && typeof exactSink.canvases === 'function') {
         if (e.exactNext && e.exactNext.ts <= targetSec + FRAME_SLACK) {
-          releaseSnap(e.exactCur);
+          this._releaseSnap(e.exactCur);
           e.exactCur = e.exactNext;
           e.exactNext = null;
         }
@@ -279,9 +521,9 @@ export class FrameSource {
               e.exactEnded = true;
               break;
             }
-            const snap = { canvas: cloneCanvasSnapshot(nxt.value.canvas), ts: nxt.value.timestamp, handedOut: false };
+            const snap = { canvas: this._cloneSnapshot(nxt.value.canvas), ts: nxt.value.timestamp, cloned: true, handedOut: false };
             if (!e.exactCur || snap.ts <= targetSec + FRAME_SLACK) {
-              releaseSnap(e.exactCur);
+              this._releaseSnap(e.exactCur);
               e.exactCur = snap;
             } else {
               e.exactNext = snap;
@@ -292,7 +534,7 @@ export class FrameSource {
         e.exactLastSec = targetSec;
         const hit = e.exactCur || e.exactNext;
         if (hit?.canvas) {
-          const out = takeSnap(hit, targetSec);
+          const out = this._takeSnap(hit, targetSec);
           if (out) return out;
           if (hit === e.exactCur) e.exactCur = null;
           else e.exactNext = null;
@@ -312,12 +554,13 @@ export class FrameSource {
           }
           if (!r1.done && r1.value?.canvas) {
             e.exactIter = it;
-            e.exactCur = { canvas: cloneCanvasSnapshot(r1.value.canvas), ts: r1.value.timestamp, handedOut: false };
+            e.exactUsesSamples = false;
+            e.exactCur = { canvas: this._cloneSnapshot(r1.value.canvas), ts: r1.value.timestamp, cloned: true, handedOut: false };
             e.exactEnded = false;
             e.exactNext = null;
             e.exactLastSec = targetSec;
             kept = true;
-            return takeSnap(e.exactCur, targetSec);
+            return this._takeSnap(e.exactCur, targetSec);
           }
         } finally {
           if (!kept) await it.return?.().catch(() => {});
@@ -326,7 +569,7 @@ export class FrameSource {
 
       const f = await exactSink.getCanvas(targetSec + FRAME_SLACK);
       if (!this._current(asset, e) || !f?.canvas || (checkActive && !checkActive())) return null;
-      const canvas = cloneCanvasSnapshot(f.canvas);
+      const canvas = this._cloneSnapshot(f.canvas);
       return canvas ? { canvas, ts: f.timestamp ?? targetSec } : null;
     };
     const next = e.exactLock.then(task, task);
@@ -353,13 +596,14 @@ export class FrameSource {
     let next = null;
     let ended = false;
     let closed = false;
+    let useSamples = false;
     let lastAsked = Math.max(0, startSec);
 
     const teardown = async () => {
       if (closed) return;
       closed = true;
-      releaseSnap(cur);
-      releaseSnap(next);
+      this._releaseSnap(cur);
+      this._releaseSnap(next);
       cur = null;
       next = null;
       try {
@@ -373,19 +617,34 @@ export class FrameSource {
     try {
       await this._ready(asset, e);
       if (!this._current(asset, e) || !e.track) return null;
-      streamSink = new CanvasSink(e.track, { height: e.h, fit: 'contain', poolSize: 3 });
-      iter = streamSink.canvases(Math.max(0, startSec + FRAME_SLACK));
+      const SampleSink = getSampleSinkClass();
+      useSamples = SampleSink !== null;
+      if (useSamples) {
+        streamSink = new SampleSink(e.track);
+        iter = streamSink.samples(Math.max(0, startSec + FRAME_SLACK));
+      } else {
+        streamSink = new CanvasSink(e.track, { height: e.h, fit: 'contain', poolSize: 3 });
+        iter = streamSink.canvases(Math.max(0, startSec + FRAME_SLACK));
+      }
       const pull = async () => {
         if (ended || closed || !this._current(asset, e)) return null;
         const r = await iter.next();
-        if (closed || !this._current(asset, e)) return null;
+        if (closed || !this._current(asset, e)) {
+          if (useSamples) closeSample(r?.value);
+          return null;
+        }
         if (r.done) {
           ended = true;
           return null;
         }
-        const snap = { canvas: cloneCanvasSnapshot(r.value.canvas), ts: r.value.timestamp, cloned: true, handedOut: false };
+        const ts = r.value.timestamp;
+        const frameObj = useSamples
+          ? this._sampleToFrame(r.value, e.h)
+          : this._cloneSnapshot(r.value.canvas);
+        if (!frameObj) return null;
+        const snap = { canvas: frameObj, ts, cloned: true, handedOut: false };
         if (closed || !this._current(asset, e)) {
-          releaseSnap(snap);
+          this._releaseSnap(snap);
           return null;
         }
         return snap;
@@ -397,7 +656,7 @@ export class FrameSource {
         return null;
       }
       return {
-        async at(targetSec) {
+        at: async (targetSec) => {
           if (closed || !e.input || e.failed) return { jump: true };
           const sec = Math.max(0, targetSec);
           if (sec < lastAsked - 1e-4) return { jump: true };
@@ -405,60 +664,117 @@ export class FrameSource {
           if (sec - refTs > 0.35) return { jump: true };
           lastAsked = sec;
           let bestRaw = null;
+          let bestSample = null;
           try {
             if (next && next.ts <= sec + FRAME_SLACK) {
-              releaseSnap(cur);
+              this._releaseSnap(cur);
               cur = null;
-              bestRaw = next;
-              next = null;
-              while (!ended && !closed && !e.failed) {
-                const r = await iter.next();
-                if (closed || !e.input || e.failed) {
-                  if (bestRaw?.cloned) releaseSnap(bestRaw);
-                  bestRaw = null;
-                  return null;
-                }
-                if (r.done) {
-                  ended = true;
-                  break;
-                }
-                const ts = r.value.timestamp;
-                if (ts <= sec + FRAME_SLACK) {
-                  // Skip intermediate frames without cloning their canvas backing store.
-                  if (bestRaw?.cloned) releaseSnap(bestRaw);
-                  bestRaw = { canvas: r.value.canvas, ts, cloned: false, handedOut: false };
-                } else {
-                  if (bestRaw) {
-                    cur = bestRaw.cloned
-                      ? bestRaw
-                      : { canvas: cloneCanvasSnapshot(bestRaw.canvas), ts: bestRaw.ts, cloned: true, handedOut: false };
+              if (useSamples) {
+                bestRaw = next;
+                next = null;
+                while (!ended && !closed && !e.failed) {
+                  const r = await iter.next();
+                  if (closed || !e.input || e.failed) {
+                    closeSample(r?.value);
+                    closeSample(bestSample);
+                    bestSample = null;
+                    this._releaseSnap(bestRaw);
                     bestRaw = null;
+                    return null;
                   }
-                  next = { canvas: cloneCanvasSnapshot(r.value.canvas), ts, cloned: true, handedOut: false };
-                  break;
+                  if (r.done) {
+                    ended = true;
+                    break;
+                  }
+                  const s = r.value;
+                  const ts = s.timestamp;
+                  if (ts <= sec + FRAME_SLACK) {
+                    // Close skipped intermediate samples immediately without allocating frames/canvases.
+                    if (bestRaw) {
+                      this._releaseSnap(bestRaw);
+                      bestRaw = null;
+                    }
+                    closeSample(bestSample);
+                    bestSample = s;
+                  } else {
+                    if (bestSample) {
+                      const bts = bestSample.timestamp;
+                      const f = this._sampleToFrame(bestSample, e.h);
+                      bestSample = null;
+                      if (f) cur = { canvas: f, ts: bts, cloned: true, handedOut: false };
+                    } else if (bestRaw) {
+                      cur = bestRaw;
+                      bestRaw = null;
+                    }
+                    const nf = this._sampleToFrame(s, e.h);
+                    if (nf) next = { canvas: nf, ts, cloned: true, handedOut: false };
+                    break;
+                  }
                 }
-              }
-              if (bestRaw) {
-                cur = bestRaw.cloned
-                  ? bestRaw
-                  : { canvas: cloneCanvasSnapshot(bestRaw.canvas), ts: bestRaw.ts, cloned: true, handedOut: false };
-                bestRaw = null;
+                if (bestSample) {
+                  const bts = bestSample.timestamp;
+                  const f = this._sampleToFrame(bestSample, e.h);
+                  bestSample = null;
+                  if (f) cur = { canvas: f, ts: bts, cloned: true, handedOut: false };
+                } else if (bestRaw) {
+                  cur = bestRaw;
+                  bestRaw = null;
+                }
+              } else {
+                bestRaw = next;
+                next = null;
+                while (!ended && !closed && !e.failed) {
+                  const r = await iter.next();
+                  if (closed || !e.input || e.failed) {
+                    if (bestRaw?.cloned) this._releaseSnap(bestRaw);
+                    bestRaw = null;
+                    return null;
+                  }
+                  if (r.done) {
+                    ended = true;
+                    break;
+                  }
+                  const ts = r.value.timestamp;
+                  if (ts <= sec + FRAME_SLACK) {
+                    // Skip intermediate frames without cloning their canvas backing store.
+                    if (bestRaw?.cloned) this._releaseSnap(bestRaw);
+                    bestRaw = { canvas: r.value.canvas, ts, cloned: false, handedOut: false };
+                  } else {
+                    if (bestRaw) {
+                      cur = bestRaw.cloned
+                        ? bestRaw
+                        : { canvas: this._cloneSnapshot(bestRaw.canvas), ts: bestRaw.ts, cloned: true, handedOut: false };
+                      bestRaw = null;
+                    }
+                    next = { canvas: this._cloneSnapshot(r.value.canvas), ts, cloned: true, handedOut: false };
+                    break;
+                  }
+                }
+                if (bestRaw) {
+                  cur = bestRaw.cloned
+                    ? bestRaw
+                    : { canvas: this._cloneSnapshot(bestRaw.canvas), ts: bestRaw.ts, cloned: true, handedOut: false };
+                  bestRaw = null;
+                }
               }
               if (closed) {
-                releaseSnap(cur);
-                releaseSnap(next);
+                this._releaseSnap(cur);
+                this._releaseSnap(next);
                 cur = next = null;
                 return null;
               }
             }
           } catch {
-            if (bestRaw?.cloned) releaseSnap(bestRaw);
+            closeSample(bestSample);
+            if (bestRaw?.cloned) this._releaseSnap(bestRaw);
             await teardown();
             return { jump: true };
+          } finally {
+            closeSample(bestSample);
           }
           const hit = cur || next;
           if (!hit?.canvas) return null;
-          return takeSnap(hit, sec) || { jump: true };
+          return this._takeSnap(hit, sec) || { jump: true };
         },
         close: teardown,
       };
@@ -570,6 +886,7 @@ export class FrameSource {
     releaseCanvasSink(e._sink);
     releaseCanvasSink(e._exactSink);
     releaseCanvasSink(e._pairSink);
+    e._exactSampleSink = null;
     // A decoder still opening is closed by _ready once it is open.
     e.input?.dispose();
   }
@@ -583,9 +900,11 @@ export class FrameSource {
       releaseCanvasSink(e._sink);
       releaseCanvasSink(e._exactSink);
       releaseCanvasSink(e._pairSink);
+      e._exactSampleSink = null;
       e.input?.dispose();
     }
     this.entries.clear();
+    this._clearCanvasPool();
   }
 }
 

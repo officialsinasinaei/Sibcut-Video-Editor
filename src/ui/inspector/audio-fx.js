@@ -15,6 +15,7 @@ import { segmented } from '../controls.js';
 import { toast } from '../dialog.js';
 import { slider, propSection, uidFor, restoreFocus } from './common.js';
 import { CHANNEL_MODES, LOUDNESS_TARGETS, NORMALIZE_LIMIT_DB, defaultAudioFx, ensureAudioFx, loudnessGain } from '../../model/audio.js';
+import { denoiseCacheKey, ensureDenoised, getMemoryCachedDenoised } from '../../media/dpdfnet.js';
 
 const fmtDb = (db) => `${db > 0 ? '+' : db < 0 ? '−' : ''}${Math.abs(db).toFixed(1)} dB`;
 const fmtLufs = (v) => `${v < 0 ? '−' : ''}${Math.abs(v).toFixed(1)} LUFS`;
@@ -295,30 +296,77 @@ export function denoiseSection(view) {
       d.amount = v;
     }, { key: 'denoise-amount', final }),
   });
-  const relearn = h('button.btn.small', { type: 'button' }, icon('audioLines', 14), 'Learn noise again');
-  const learn = async (signal, requireSource) => {
-    // A couple of minutes is plenty to find the quiet stretches, so no more than that is decoded
-    // (a long clip used to be decoded whole, twenty minutes of it, to use the first three).
-    const { kit, snd } = await clipSound(view, { maxSeconds: 180, signal, requireSource });
-    const max = snd.sampleRate * 180;
-    const chans = snd.channels.map((ch) => ch.subarray(0, Math.min(ch.length, max)));
-    return kit.noiseProfile(chans, snd.sampleRate);
+  const reprocess = h('button.btn.small', { type: 'button' }, icon('audioLines', 14), 'Process again');
+  const cancelBtn = h('button.btn.small', { type: 'button', hidden: true }, 'Cancel');
+  const decodeAsset = async (asset, signal, requireSource) => {
+    const kit = await analysisKit(view, signal);
+    signal.throwIfAborted();
+    requireSource();
+    const fullClip = {
+      type: 'audio',
+      assetId: asset.id,
+      in: 0,
+      duration: Math.max(US, asset.duration || view.clip?.duration || US),
+      speed: 1,
+    };
+    const snd = await kit.decodeClipSound(kit.open, asset, fullClip, { signal });
+    signal.throwIfAborted();
+    requireSource();
+    if (!snd || !snd.channels[0]?.length) throw new Error('No sound found in this clip.');
+    return snd;
+  };
+  let statusEl = null;
+  let jobsRef = null;
+  const runDenoise = async (signal, requireSource, { force = false } = {}) => {
+    const c = view.clip;
+    const asset = c && view.project.assets[c.assetId];
+    if (!asset) throw new Error('This clip has no media.');
+    const cacheKey = denoiseCacheKey(asset);
+    if (!force && c.audioFx?.denoise?.ready && c.audioFx.denoise.cacheKey === cacheKey && getMemoryCachedDenoised(cacheKey)) {
+      return { cacheKey, ready: true };
+    }
+    if (statusEl) statusEl.textContent = 'Removing noise… 0%';
+    cancelBtn.hidden = false;
+    try {
+      const res = await ensureDenoised(asset, {
+        force,
+        signal,
+        decode: ({ signal: decSignal }) => decodeAsset(asset, decSignal, requireSource),
+        onProgress: ({ progress, message }) => {
+          if (signal.aborted || !statusEl) return;
+          const pct = Math.round(Math.min(1, Math.max(0, progress || 0)) * 100);
+          statusEl.textContent = message && pct === 0 ? message : `Removing noise… ${pct}%`;
+        },
+      });
+      signal.throwIfAborted();
+      requireSource();
+      return { cacheKey: res.cacheKey || cacheKey, ready: true };
+    } finally {
+      cancelBtn.hidden = true;
+    }
   };
   const sec = fxSection(view, {
     key: 'denoise',
     title: 'Reduce noise',
-    description: 'Learns the background hiss and hum from the quietest moments of the clip and removes it.',
-    onEnable: async (signal, requireSource) => (view.clip?.audioFx?.denoise?.profile ? {} : { profile: await learn(signal, requireSource) }),
-    children: [amount.el, relearn],
+    description: 'AI speech noise reduction powered by DPDFNet (fast-dpdfnet).',
+    onEnable: (signal, requireSource) => runDenoise(signal, requireSource, { force: false }),
+    children: [amount.el, h('div.fx-buttons', reprocess, cancelBtn)],
   });
-  relearn.addEventListener('click', runBusy(view, relearn, sec.status, 'Listening for noise…', async (signal, requireSource) => {
-    const profile = await learn(signal, requireSource);
+  statusEl = sec.status;
+  jobsRef = sec.jobs;
+  cancelBtn.addEventListener('click', () => {
+    jobsRef?.cancel();
+    cancelBtn.hidden = true;
+  });
+  reprocess.addEventListener('click', runBusy(view, reprocess, sec.status, 'Removing noise… 0%', async (signal, requireSource) => {
+    const patch = await runDenoise(signal, requireSource, { force: true });
     signal.throwIfAborted();
-    fxEdit(view, 'denoise', 'Learn noise', (d) => {
+    fxEdit(view, 'denoise', 'Reduce noise', (d) => {
       requireSource();
-      d.profile = profile;
+      d.cacheKey = patch.cacheKey;
+      d.ready = true;
     });
-    announce('Noise profile updated');
+    announce('Noise reduction updated');
   }, { jobs: sec.jobs }));
   return sec.el;
 }

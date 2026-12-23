@@ -4,17 +4,63 @@
  * the 'thumb' / 'peaks' events arrive.
  */
 import { Emitter } from '../lib/emitter.js';
+import * as desktopBridge from '../desktop/bridge.js';
 
 const THUMB_H = 96;
 /** Thumbnails kept per video (about 65 KB each at this height). */
 const THUMBS_KEPT = 600;
 /** Times a file that could not be read is tried again on its own. */
 const READ_RETRIES = 4;
+/** Sample size for detecting completely black or empty decoded frames. */
+const LUM_SAMPLE = 16;
+
+let lumCanvas = null;
+let lumCtx = null;
+
+/**
+ * True if a decoded bitmap is effectively all black or transparent (common when
+ * WebCodecs silently fails on 10-bit HEVC or ProRes streams).
+ */
+export function isBlackFrame(bitmap) {
+  if (!bitmap || typeof document === 'undefined' && typeof OffscreenCanvas === 'undefined') return false;
+  try {
+    if (!lumCanvas) {
+      lumCanvas = typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(LUM_SAMPLE, LUM_SAMPLE)
+        : document.createElement('canvas');
+      lumCanvas.width = LUM_SAMPLE;
+      lumCanvas.height = LUM_SAMPLE;
+      lumCtx = lumCanvas.getContext?.('2d', { willReadFrequently: true }) || null;
+    }
+    if (!lumCtx || typeof lumCtx.drawImage !== 'function' || typeof lumCtx.getImageData !== 'function') return false;
+    lumCtx.clearRect(0, 0, LUM_SAMPLE, LUM_SAMPLE);
+    lumCtx.drawImage(bitmap, 0, 0, LUM_SAMPLE, LUM_SAMPLE);
+    const data = lumCtx.getImageData(0, 0, LUM_SAMPLE, LUM_SAMPLE)?.data;
+    if (!data?.length) return false;
+    let sumLum = 0;
+    const pixels = data.length / 4;
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3] / 255;
+      sumLum += (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) * a;
+    }
+    return (sumLum / pixels) < 2;
+  } catch {
+    return false;
+  }
+}
+
+function scaledThumbSize(asset, height) {
+  const aspect = asset?.width > 0 && asset?.height > 0 ? asset.width / asset.height : 16 / 9;
+  const w = Math.max(16, Math.round(height * aspect));
+  return { width: w, height };
+}
 
 export class MediaService extends Emitter {
-  constructor(library) {
+  constructor(library, { getDesktopThumbnail, checkBlackFrame } = {}) {
     super();
     this.library = library;
+    this._getDesktopThumbnail = getDesktopThumbnail ?? ((args) => desktopBridge.getDesktopThumbnail?.(args) ?? Promise.resolve(null));
+    this._isBlackFrame = checkBlackFrame ?? isBlackFrame;
     this.worker = null;
     this.workerFailures = 0;
     this.retryTimers = new Set();
@@ -219,6 +265,62 @@ export class MediaService extends Emitter {
     this._flushTimer = setTimeout(() => this._pump(), 16);
   }
 
+  /** FFmpeg desktop fallback for unsupported codecs (10-bit HEVC, ProRes) or black decodes. */
+  async _ffmpegThumb(asset, timeSec, height) {
+    if (this.disposed || !asset?.sourcePath) return null;
+    const { width } = scaledThumbSize(asset, height);
+    try {
+      const bytes = await this._getDesktopThumbnail({
+        sourcePath: asset.sourcePath,
+        timeSec: Math.max(0, Number(timeSec) || 0),
+        width,
+        height,
+      });
+      if (this.disposed || !bytes || !bytes.byteLength) return null;
+      const blob = new Blob([bytes], { type: 'image/jpeg' });
+      const bmp = await createImageBitmap(blob);
+      if (this.disposed) {
+        bmp?.close?.();
+        return null;
+      }
+      return bmp;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Candidate timestamps for black-frame fallback (handles fade-ins at t=0). */
+  _fallbackTimes(asset, primaryTime) {
+    const start = Math.max(0, Number(primaryTime) || 0);
+    const durSec = (Number(asset?.duration) || 0) / 1e6;
+    const raw = durSec > 0
+      ? [start, Math.min(2, durSec * 0.05), Math.min(5, durSec * 0.1)]
+      : [start, 0.5, 1, 2];
+    const out = [];
+    for (const t of raw) {
+      const clamped = durSec > 0 ? Math.min(Math.max(0, t), durSec) : Math.max(0, t);
+      if (!out.some((prev) => Math.abs(prev - clamped) < 0.05)) out.push(clamped);
+    }
+    return out;
+  }
+
+  /** Try FFmpeg thumbnail extraction, retrying later timestamps if the frame is black. */
+  async _ffmpegThumbNonBlack(asset, primaryTime, height) {
+    let best = null;
+    for (const t of this._fallbackTimes(asset, primaryTime)) {
+      if (this.disposed) { best?.close?.(); return null; }
+      const bmp = await this._ffmpegThumb(asset, t, height);
+      if (!bmp) continue;
+      if (!this._isBlackFrame(bmp)) {
+        best?.close?.();
+        return bmp;
+      }
+      if (!best) best = bmp;
+      else bmp.close?.();
+    }
+    return best;
+  }
+
   async _pump() {
     if (this.disposed || this.busy >= 2) return;
     const job = this.queue.find((j) => !j.started);
@@ -231,16 +333,75 @@ export class MediaService extends Emitter {
       // A replaced read may never answer. Release its slot immediately while
       // safely discarding any late decode result from the old job.
       await Promise.race([cancelled, (async () => {
-        const blob = await this._pictureBlob(job.asset);
-        if (!current()) return;
         const items = job.items.sort((a, b) => a.sec - b.sec);
         const strip = this.strips.get(job.asset.hash);
-        await this._call({ op: 'thumbs', blob, times: items.map((i) => i.sec), height: THUMB_H }, ({ index, bitmap }) => {
-          if (!current()) { bitmap?.close?.(); return; }
-          strip.set(items[index].key, bitmap);
-          this._trimStrip(strip);
-          this.emit('thumb', { hash: job.asset.hash });
-        });
+        const received = new Set();
+        const blackSlots = [];
+        const fillMissingWithFfmpeg = async (targets) => {
+          let any = false;
+          for (const item of targets) {
+            if (!current()) return any;
+            const fb = await this._ffmpegThumb(job.asset, item.sec, THUMB_H);
+            if (!current()) { fb?.close?.(); return any; }
+            if (fb) {
+              any = true;
+              strip.set(item.key, fb);
+              this._trimStrip(strip);
+              this.emit('thumb', { hash: job.asset.hash });
+            }
+          }
+          return any;
+        };
+        let blob;
+        try {
+          blob = await this._pictureBlob(job.asset);
+        } catch (err) {
+          if (!current()) return;
+          if (job.asset.sourcePath && (await fillMissingWithFfmpeg(items))) return;
+          throw err;
+        }
+        if (!current()) return;
+        try {
+          await this._call({ op: 'thumbs', blob, times: items.map((i) => i.sec), height: THUMB_H }, ({ index, bitmap }) => {
+            if (!current()) { bitmap?.close?.(); return; }
+            const item = items[index];
+            if (!item) { bitmap?.close?.(); return; }
+            received.add(item.key);
+            if (job.asset.sourcePath && this._isBlackFrame(bitmap)) {
+              blackSlots.push({ item, bitmap });
+              return;
+            }
+            strip.set(item.key, bitmap);
+            this._trimStrip(strip);
+            this.emit('thumb', { hash: job.asset.hash });
+          });
+          // Replace any black/empty WebCodecs frames via FFmpeg fallback.
+          for (const { item, bitmap } of blackSlots) {
+            if (!current()) { bitmap?.close?.(); continue; }
+            const fb = await this._ffmpegThumb(job.asset, item.sec, THUMB_H);
+            if (!current()) { fb?.close?.(); bitmap?.close?.(); continue; }
+            if (fb) {
+              bitmap?.close?.();
+              strip.set(item.key, fb);
+            } else {
+              strip.set(item.key, bitmap);
+            }
+            this._trimStrip(strip);
+            this.emit('thumb', { hash: job.asset.hash });
+          }
+          // Fill any frames WebCodecs silently skipped without throwing.
+          if (job.asset.sourcePath) {
+            const missing = items.filter((item) => !received.has(item.key));
+            if (missing.length) await fillMissingWithFfmpeg(missing);
+          }
+        } catch (err) {
+          for (const { bitmap } of blackSlots) bitmap?.close?.();
+          if (err?.readFailed || err?.workerFailed || !job.asset.sourcePath) throw err;
+          // Codec unsupported by WebCodecs (e.g. 10-bit HEVC / ProRes): extract via FFmpeg.
+          const remaining = items.filter((item) => !received.has(item.key) || strip.get(item.key) === 'pending');
+          const any = await fillMissingWithFfmpeg(remaining);
+          if (!any) throw err;
+        }
       })()]);
     } catch (error) {
       if (!current()) return;
@@ -266,7 +427,19 @@ export class MediaService extends Emitter {
     if (!entry) {
       entry = { value: null, promise: null };
       entry.promise = (async () => {
-        const blob = asset.kind === 'video' ? await this._pictureBlob(asset) : await this._mediaBlob(asset);
+        if (asset.kind === 'audio') return null;
+        const t = Math.min(1, (asset.duration || 0) / 2e6);
+        let blob;
+        try {
+          blob = asset.kind === 'video' ? await this._pictureBlob(asset) : await this._mediaBlob(asset);
+        } catch (err) {
+          if (this.disposed || this.posters.get(asset.hash) !== entry) return null;
+          if (asset.kind === 'video' && asset.sourcePath) {
+            const fb = await this._ffmpegThumbNonBlack(asset, t, 240);
+            if (fb) return fb;
+          }
+          throw err;
+        }
         if (this.disposed || this.posters.get(asset.hash) !== entry) return null;
         if (asset.kind === 'image') {
           const bmp = await createImageBitmap(blob, { resizeHeight: 240, resizeQuality: 'medium' });
@@ -274,13 +447,23 @@ export class MediaService extends Emitter {
         }
         if (asset.kind !== 'video') return null;
         let first = null;
-        const t = Math.min(1, (asset.duration || 0) / 2e6);
+        let workerErr = null;
         try {
           await this._call({ op: 'thumbs', blob, times: [t], height: 240 }, ({ bitmap }) => (first = bitmap));
         } catch (err) {
           first?.close?.();
-          throw err;
+          first = null;
+          workerErr = err;
         }
+        const needFallback = Boolean(asset.sourcePath) && (!first || this._isBlackFrame(first));
+        if (needFallback && !workerErr?.readFailed && !workerErr?.workerFailed) {
+          const fb = await this._ffmpegThumbNonBlack(asset, t, 240);
+          if (fb) {
+            first?.close?.();
+            return fb;
+          }
+        }
+        if (workerErr && !first) throw workerErr;
         return first;
       })()
         .catch((error) => {

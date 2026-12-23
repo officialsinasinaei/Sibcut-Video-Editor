@@ -5,6 +5,7 @@ import { createActions } from '../src/ui/actions.js';
 import { makeTrack, normalizeProject } from '../src/model/project.js';
 import { findClip } from '../src/model/timeline.js';
 import { fixture, clip } from './helpers.js';
+import { clearDenoisedCache, denoiseCacheKey, setMemoryCachedDenoised } from '../src/media/dpdfnet.js';
 const work = vi.hoisted(() => ({ jobs: [], delay: true }));
 vi.mock('../src/media/audio-analysis.js', async original => ({
   ...await original(),
@@ -18,10 +19,22 @@ vi.mock('../src/media/audio-analysis.js', async original => ({
 const inspectors = [];
 afterEach(() => {
   inspectors.splice(0).forEach(i => i.dispose());
+  clearDenoisedCache();
+  delete window.sibcutDesktop;
   document.querySelector('.toasts')?.replaceChildren(); document.body.replaceChildren();
   work.jobs = []; work.delay = true;
 });
 function setup() {
+  window.sibcutDesktop = {
+    isDesktop: true,
+    denoise: {
+      status: async () => ({ available: true, dir: '/m', model: 'd.onnx', sampleRate: 48000, missing: [] }),
+      getCached: async () => ({ found: false }),
+      process: async (payload) => ({ pcm: new Float32Array(payload.pcm.length), sampleRate: payload.sampleRate, channels: payload.channels, cached: false }),
+      cancel: async () => true,
+      onProgress: () => () => {},
+    },
+  };
   const p = fixture(), a = clip('audio', 0, 1);
   a.beats = [200000, 800000];
   p.tracks.push(makeTrack('audio', { clips: [a] }));
@@ -37,7 +50,7 @@ async function start(x, name) {
 const settle = () => new Promise(r => setTimeout(r, 20));
 const resetCases = [
   ['Normalize loudness', 'Reset Normalize loudness'], ['Measure', 'Reset Normalize loudness'],
-  ['Reduce noise', 'Reset Reduce noise'], ['Learn noise again', 'Reset Reduce noise'], ['Detect beats', 'Clear'],
+  ['Reduce noise', 'Reset Reduce noise'], ['Process again', 'Reset Reduce noise'], ['Detect beats', 'Clear'],
 ];
 it.each(resetCases)('keeps %s cancelled after %s, with a fresh retry and undo', async (name, reset) => {
   const x = setup(), btn = await start(x, name), job = work.jobs[0];
@@ -52,7 +65,7 @@ it.each(resetCases)('keeps %s cancelled after %s, with a fresh retry and undo', 
   const result = structuredClone(x.clip); x.store.undo(); expect(x.clip).not.toEqual(result); x.store.redo();
   expect(findClip(normalizeProject(x.store.projectForSave()), x.id).clip).toEqual(result);
 });
-it.each([['Measure', 'Normalize loudness', 'normalize'], ['Learn noise again', 'Reduce noise', 'denoise']])('keeps the effect off when switched off during %s', async (name, toggle, key) => {
+it.each([['Measure', 'Normalize loudness', 'normalize'], ['Process again', 'Reduce noise', 'denoise']])('keeps the effect off when switched off during %s', async (name, toggle, key) => {
   const x = setup(); x.store.update('Enable', () => { x.clip.audioFx = { [key]: { on: true } }; });
   const btn = await start(x, name); control(x, toggle).click();
   const before = JSON.stringify(x.store.projectForSave()), history = x.store.history.undoStack.length;
@@ -60,7 +73,7 @@ it.each([['Measure', 'Normalize loudness', 'normalize'], ['Learn noise again', '
   expect(JSON.stringify(x.store.projectForSave())).toBe(before); expect(x.clip.audioFx[key].on).toBe(false);
   expect(x.store.history.undoStack).toHaveLength(history); expect(work.jobs[0].signal.aborted).toBe(true); expect(btn.disabled).toBe(false);
 });
-it.each([['Normalize loudness', 'Measure'], ['Reduce noise', 'Learn noise again']])('replaces pending %s with newer %s without hiding its busy state', async (toggle, name) => {
+it.each([['Normalize loudness', 'Measure'], ['Reduce noise', 'Process again']])('replaces pending %s with newer %s without hiding its busy state', async (toggle, name) => {
   const x = setup(), old = await start(x, toggle), fresh = await start(x, name), before = JSON.stringify(x.store.projectForSave());
   work.jobs[0].resolve(); await settle();
   expect(JSON.stringify(x.store.projectForSave())).toBe(before); expect(work.jobs[0].signal.aborted).toBe(true);
@@ -75,13 +88,13 @@ it('suppresses cancelled errors and lets retry start before the cancelled decode
   work.jobs[1].resolve(); await vi.waitFor(() => expect(fresh.disabled).toBe(false)); expect(x.store.history.undoStack).toHaveLength(1);
 });
 it('keeps independent sections running and preserves target changes', async () => {
-  const x = setup(), measure = await start(x, 'Measure'), noise = await start(x, 'Learn noise again');
+  const x = setup(), measure = await start(x, 'Measure'), noise = await start(x, 'Process again');
   const target = control(x, 'Target loudness'); target.value = '-16'; target.dispatchEvent(new Event('change'));
   work.jobs[0].resolve(); work.jobs[1].resolve(); await vi.waitFor(() => expect(measure.disabled || noise.disabled).toBe(false));
   expect(work.jobs.every(j => !j.signal.aborted)).toBe(true); expect(x.clip.audioFx.normalize.target).toBe(-16);
   expect(x.clip.audioFx.normalize.on).toBe(true); expect(x.clip.audioFx.denoise.on).toBe(true); expect(x.store.history.undoStack).toHaveLength(3);
 });
-it.each([['Measure', 'Normalize loudness'], ['Learn noise again', 'Reduce noise']])('ignores %s finishing after the newer switch analysis has saved', async (name, toggle) => {
+it.each([['Measure', 'Normalize loudness'], ['Process again', 'Reduce noise']])('ignores %s finishing after the newer switch analysis has saved', async (name, toggle) => {
   const x = setup(); await start(x, name); const fresh = await start(x, toggle);
   work.jobs[1].resolve(); await vi.waitFor(() => expect(fresh.disabled).toBe(false));
   const before = JSON.stringify(x.store.projectForSave());
@@ -90,8 +103,14 @@ it.each([['Measure', 'Normalize loudness'], ['Learn noise again', 'Reduce noise'
   expect(work.jobs[0].signal.aborted).toBe(true);
   expect(document.querySelector('.toast.error')).toBeNull();
 });
-it.each([['Normalize loudness', 'normalize', { loudness: -20 }], ['Reduce noise', 'denoise', { profile: [-30] }]])('reset cancels a cached %s enable before it commits', async (name, key, cached) => {
-  const x = setup(); x.clip.audioFx = { [key]: { on: false, ...cached } };
+it.each([['Normalize loudness', 'normalize', { loudness: -20 }], ['Reduce noise', 'denoise', { ready: true }]])('reset cancels a cached %s enable before it commits', async (name, key, cached) => {
+  const x = setup();
+  if (key === 'denoise') {
+    const keyVal = denoiseCacheKey(x.store.project.assets.aud);
+    setMemoryCachedDenoised(keyVal, { pcm: new Float32Array(8), sampleRate: 8000, channels: 1 });
+    cached = { ...cached, cacheKey: keyVal };
+  }
+  x.clip.audioFx = { [key]: { on: false, ...cached } };
   const btn = control(x, name); btn.click(); control(x, `Reset ${name}`).click();
   const before = JSON.stringify(x.store.projectForSave()); await settle();
   expect(JSON.stringify(x.store.projectForSave())).toBe(before); expect(x.store.history.undoStack).toHaveLength(1);

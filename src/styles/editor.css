@@ -787,7 +787,14 @@
   }
 }
 
-.player-panel:fullscreen {
+.player-panel:fullscreen,
+.player-panel.is-fullscreen {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
   border-radius: 0;
   background: #000;
   /* On black whatever the theme: the light theme's dark text and blue could not be read here. */
@@ -815,11 +822,36 @@
   color: var(--text);
 }
 
-.player-panel:fullscreen .player-stage {
+.player-panel.is-fullscreen:not(:fullscreen) {
+  position: fixed;
+  inset: 0;
+  /* Above page panels and responsive overlays (900), below menus (1000), tooltips (1100), and toasts (1200). */
+  z-index: 950;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  margin: 0;
+}
+
+.player-panel:fullscreen .player-stage,
+.player-panel.is-fullscreen .player-stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
   background: #000;
 }
 
-.player-panel:fullscreen .panel-head {
+.player-panel:fullscreen .player-bar,
+.player-panel.is-fullscreen .player-bar {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 2;
+  background: rgba(18, 18, 20, 0.94);
+  border-top: 1px solid var(--border);
+}
+
+.player-panel:fullscreen .panel-head,
+.player-panel.is-fullscreen .panel-head {
   display: none;
 }
 

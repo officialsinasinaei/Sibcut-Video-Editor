@@ -142,9 +142,8 @@ describe('mixdown with effects', () => {
     expect(diff / SR).toBeGreaterThan(0.05);
   });
 
-  it('compensates the noise reducer latency (sound stays in place)', async () => {
-    const profile = new Array(32).fill(-200);
-    const c = withFx({ duration: 2 * US }, { denoise: { on: true, amount: 10, profile } });
+  it('compensates the spectral stage latency (sound stays in place)', async () => {
+    const c = withFx({ duration: 2 * US }, { separate: { on: true, mode: 'voice', amount: 10 } });
     const { p, openSource } = project([c], { a: synth(SR, 5, tone(1000)) });
     const { channels } = await renderAudio(p, null, { sampleRate: SR, channels: 1, openSource });
     for (let i = SR / 2; i < SR; i += 37) expect(channels[0][i]).toBeCloseTo(tone(1000)(i), 1);
@@ -197,7 +196,7 @@ describe('model', () => {
       beats: [3, 'x', -1, 1],
       audioFx: {
         normalize: { on: true, target: -400, loudness: 'loud' },
-        denoise: { on: 1, amount: 400, profile: [1, 2] },
+        denoise: { on: 1, amount: 400, cacheKey: 'dpdfnet-v1_x', ready: 1 },
         pan: { on: true, value: -300 },
         channel: { on: true, mode: 'sideways' },
         voice: { id: 'hall', params: { mix: 1000, junk: 4 } },
@@ -206,7 +205,7 @@ describe('model', () => {
     expect(c.keepPitch).toBe(false);
     expect(c.beats).toEqual([1, 3]);
     expect(c.audioFx.normalize).toEqual({ on: true, target: -40, loudness: null });
-    expect(c.audioFx.denoise).toEqual({ on: true, amount: 100, profile: null });
+    expect(c.audioFx.denoise).toEqual({ on: true, amount: 100, cacheKey: 'dpdfnet-v1_x', ready: true });
     expect(c.audioFx.pan.value).toBe(-100);
     expect(c.audioFx.channel.mode).toBe('stereo');
     expect(c.audioFx.voice).toEqual({ id: 'hall', params: { mix: 100, size: 80 } });

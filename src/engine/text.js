@@ -403,6 +403,61 @@ function gradientFor(ctx, L) {
   return g;
 }
 
+// Fast memoized signature for clip.style objects (avoids JSON.stringify every frame).
+// Keyed on object ref in a WeakMap with shallow property diff so in-place mutations invalidate.
+const styleSigCache = new WeakMap();
+export function styleSignature(style) {
+  if (!style || typeof style !== 'object') return String(style);
+  const cached = styleSigCache.get(style);
+  if (cached && !cached.hasObj) {
+    const snap = cached.snap;
+    let same = true;
+    let count = 0;
+    for (const k in style) {
+      if (!Object.prototype.hasOwnProperty.call(style, k)) continue;
+      count++;
+      if (!(k in snap) || !Object.is(snap[k], style[k])) { same = false; break; }
+    }
+    if (same && count === cached.count) return cached.sig;
+  }
+  let sig = '';
+  const snap = Object.create(null);
+  let count = 0;
+  let hasObj = false;
+  for (const k in style) {
+    if (!Object.prototype.hasOwnProperty.call(style, k)) continue;
+    const v = style[k];
+    count++;
+    if (v !== null && typeof v === 'object') {
+      hasObj = true;
+      sig += `${k}:${JSON.stringify(v)};`;
+    } else {
+      snap[k] = v;
+      sig += `${k}:${v};`;
+    }
+  }
+  styleSigCache.set(style, { sig, snap, count, hasObj });
+  return sig;
+}
+
+// Reusable scratch canvas for gradient and split-fill masking.
+let fillScratchCanvas = null;
+function getFillScratch(w, h) {
+  if (!fillScratchCanvas) {
+    fillScratchCanvas = makeCanvas(w, h);
+  } else if (fillScratchCanvas.width !== w || fillScratchCanvas.height !== h) {
+    fillScratchCanvas.width = w;
+    fillScratchCanvas.height = h;
+  }
+  const lc = fillScratchCanvas.getContext('2d');
+  lc.setTransform(1, 0, 0, 1, 0, 0);
+  lc.globalCompositeOperation = 'source-over';
+  lc.globalAlpha = 1;
+  if ('filter' in lc) lc.filter = 'none';
+  lc.clearRect(0, 0, w, h);
+  return { canvas: fillScratchCanvas, ctx: lc };
+}
+
 function drawText(ctx, L) {
   const s = L.style;
   const sc = L.scale;
@@ -458,9 +513,8 @@ function drawText(ctx, L) {
   const fillA = s.fillOpacity ?? 1;
   if (fillA <= 0) return;
   if (s.fillType === 'linear' || s.fillType === 'split') {
-    // Letters in white on their own layer, then the gradient kept only where they are.
-    const layer = makeCanvas(L.w, L.h);
-    const lc = layer.getContext('2d');
+    // Letters in white on a reused scratch layer, then the gradient kept only where they are.
+    const { canvas: layer, ctx: lc } = getFillScratch(L.w, L.h);
     prepare(lc, L);
     lc.fillStyle = '#ffffff';
     eachRun(lc, L, 0, 0, (r, x, y) => {
@@ -470,6 +524,7 @@ function drawText(ctx, L) {
     lc.globalCompositeOperation = 'source-in';
     lc.fillStyle = gradientFor(lc, L);
     lc.fillRect(0, 0, L.w, L.h);
+    lc.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = fillA;
     ctx.drawImage(layer, 0, 0);
     ctx.globalAlpha = 1;
@@ -498,7 +553,7 @@ function drawText(ctx, L) {
  * project pixels at transform scale 1.
  *  extra: { anim: [{ id, phase, p }], color }  per-frame animation state
  */
-export function rasterizeText(clip, reveal, scale, measureOnly = false, extra = {}) {
+export function rasterizeText(clip, reveal, scale, measureOnly = false, extra = {}, reuse = null) {
   const opts = { reveal, anim: extra.anim, color: extra.color };
   let L = layoutText(clip, scale, opts);
   // Too big for one raster (a long line drawn large): draw it smaller rather than cut it off,
@@ -509,8 +564,16 @@ export function rasterizeText(clip, reveal, scale, measureOnly = false, extra = 
     L = layoutText(clip, scale, opts);
   }
   if (measureOnly) return { width: L.w, height: L.h, projW: L.w / scale, projH: L.h / scale };
-  const canvas = makeCanvas(L.w, L.h);
+  const canReuse = Boolean(reuse && reuse.width === L.w && reuse.height === L.h);
+  const canvas = canReuse ? reuse : makeCanvas(L.w, L.h);
   const ctx = canvas.getContext('2d');
+  if (canReuse) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    if ('filter' in ctx) ctx.filter = 'none';
+    ctx.clearRect(0, 0, L.w, L.h);
+  }
   drawText(ctx, L);
   return { canvas, width: L.w, height: L.h, projW: L.w / scale, projH: L.h / scale, totals: L.totals };
 }
@@ -598,7 +661,7 @@ export class TextCache {
     if (clip.type === 'text') {
       this._ensureFont(clip.style, clip.text);
       const reveal = layer.reveal < 1 ? revealedChars(applyCase(clip.text, caseOf(clip.style)), layer.reveal) : -1;
-      base = `${clip.text}|${JSON.stringify(clip.style)}|${reveal}|${bucket}|${this.fontEpoch}|${fontsVersion()}|${layer.textColor || ''}|${clip.marks?.join(',') || ''}`;
+      base = `${clip.text}|${styleSignature(clip.style)}|${reveal}|${bucket}|${this.fontEpoch}|${fontsVersion()}|${layer.textColor || ''}|${clip.marks?.join(',') || ''}`;
       const anim = layer.textAnim?.length ? animKey(layer.textAnim, e?.base === base ? e.totals : null) : '';
       sig = `${base}|${anim}`;
     } else {
@@ -606,7 +669,7 @@ export class TextCache {
     }
     if (!e || e.sig !== sig) {
       const r = clip.type === 'text'
-        ? rasterizeText(clip, layer.reveal, bucket, false, { anim: layer.textAnim, color: layer.textColor })
+        ? rasterizeText(clip, layer.reveal, bucket, false, { anim: layer.textAnim, color: layer.textColor }, e?.canvas || null)
         : rasterizeSticker(clip, bucket, frame / STICKER_ANIM_FPS, frame ? e?.canvas : null);
       e = { sig, base, version: ++this.versions, ...r };
       this.entries.set(clip.id, e);

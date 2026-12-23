@@ -219,9 +219,11 @@ describe('ClipChain', () => {
     expect(c.stages.voice).toBe(hall);
     c.update({ enhance: { amount: 80 }, voice: { id: 'canyon', params: {} } });
     expect(c.stages.voice).not.toBe(hall);
-    c.update({ denoise: { amount: 50, profile: null } });
-    expect(c.latency).toBeGreaterThan(0);
+    c.update({ denoise: { amount: 50, cacheKey: 'k' } });
+    expect(c.latency).toBe(0);
     expect(c.stages.voice).toBeNull();
+    c.update({ separate: { mode: 'voice', amount: 50 } });
+    expect(c.latency).toBeGreaterThan(0);
   });
 });
 

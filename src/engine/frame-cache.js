@@ -16,6 +16,60 @@ import { resolveHostMemoryMB, releaseCanvasSurface, PlayheadIndex } from './play
 export const MAX_VIDEO_CACHE_BYTES = 256 * 1024 * 1024;
 const MAX_META_ENTRIES = 8000;
 
+/** Whether `src` is a WebCodecs VideoFrame (native or duck-typed for tests). */
+export function isVideoFrame(src) {
+  if (!src || typeof src !== 'object') return false;
+  if (typeof VideoFrame === 'function' && src instanceof VideoFrame) return true;
+  return typeof src.close === 'function'
+    && typeof src.codedWidth === 'number'
+    && typeof src.codedHeight === 'number'
+    && typeof src.format === 'string';
+}
+
+/** Display dimensions for VideoFrame, ImageBitmap, HTMLCanvasElement, or OffscreenCanvas. */
+export function frameDims(src) {
+  if (!src) return { w: 0, h: 0 };
+  const w = src.displayWidth || src.codedWidth || src.width || 0;
+  const h = src.displayHeight || src.codedHeight || src.height || 0;
+  return { w, h };
+}
+
+/** Whether a cached VideoFrame, ImageBitmap, or canvas has already been closed/zeroed. */
+export function isClosedFrame(src) {
+  if (!src) return true;
+  if (typeof src.close === 'function' && 'format' in src && src.format === null) return true;
+  const { w, h } = frameDims(src);
+  return !(w > 0 && h > 0);
+}
+
+/**
+ * Estimate backing memory for a decoded frame:
+ *  - VideoFrame YUV/NV12 ≈ codedWidth * codedHeight * 1.5 (RGB/RGBA formats = 4)
+ *  - Canvas / ImageBitmap ≈ w * h * 4
+ */
+export function estimateFrameBytes(src) {
+  if (!src) return 0;
+  if (isVideoFrame(src)) {
+    const cw = src.codedWidth || src.displayWidth || src.width || 0;
+    const ch = src.codedHeight || src.displayHeight || src.height || 0;
+    const fmt = src.format || '';
+    const bpp = (fmt === 'RGBA' || fmt === 'RGBX' || fmt === 'BGRA' || fmt === 'BGRX') ? 4 : 1.5;
+    return Math.max(1, Math.round(cw * ch * bpp));
+  }
+  const { w, h } = frameDims(src);
+  return Math.max(0, w * h * 4);
+}
+
+/** Deterministically close a VideoFrame/ImageBitmap or zero a canvas backing store. */
+export function releaseFrameSurface(src) {
+  if (!src) return;
+  if (typeof src.close === 'function') {
+    try { src.close(); } catch {}
+    if (isVideoFrame(src) || ('format' in src)) return;
+  }
+  releaseCanvasSurface(src);
+}
+
 export function computeVideoBudget({ totalMemMB = 0, freeMemMB = 0 } = {}) {
   const { total: tot, free } = resolveHostMemoryMB({ totalMemMB, freeMemMB }, hostMemoryInfo);
   let mb = 256;
@@ -27,9 +81,10 @@ export function computeVideoBudget({ totalMemMB = 0, freeMemMB = 0 } = {}) {
 let nextFrameVersion = 1;
 
 export class FrameCache {
-  constructor({ maxBytes = MAX_VIDEO_CACHE_BYTES } = {}) {
+  constructor({ maxBytes = MAX_VIDEO_CACHE_BYTES, onRelease = null } = {}) {
     this.fixedBudget = arguments.length > 0 && maxBytes !== MAX_VIDEO_CACHE_BYTES;
     this.maxBytes = Math.min(MAX_VIDEO_CACHE_BYTES, Math.max(1024, maxBytes));
+    this.onRelease = typeof onRelease === 'function' ? onRelease : null;
     this.frameBytes = 0;
     this.frames = new Map(); // `${sourceId}|${frameIdx}` -> { key, sourceId, frameIdx, sec, ts, canvas, byteLength, version }
     this.meta = new Map();   // `${sourceId}|${frameIdx}` -> { key, sourceId, frameIdx, sec, ts, width, height, version }
@@ -104,9 +159,8 @@ export class FrameCache {
       }
       this.deleteKey(key);
     }
-    const w = canvas.width || 0;
-    const h = canvas.height || 0;
-    const byteLength = w * h * 4;
+    const { w, h } = frameDims(canvas);
+    const byteLength = estimateFrameBytes(canvas);
     const version = ++nextFrameVersion;
     const metaEntry = { key, sourceId: sid, frameIdx, sec, ts, width: w, height: h, version };
     this.meta.set(key, metaEntry);
@@ -132,7 +186,11 @@ export class FrameCache {
     if (this.lastCoherentBySource.get(entry.sourceId) === key) {
       this.lastCoherentBySource.delete(entry.sourceId);
     }
-    releaseCanvasSurface(entry.canvas);
+    if (isVideoFrame(entry.canvas) || typeof entry.canvas?.close === 'function') {
+      releaseFrameSurface(entry.canvas);
+    } else if (!this.onRelease?.(entry.canvas, entry)) {
+      releaseCanvasSurface(entry.canvas);
+    }
     entry.canvas = null;
     entry.byteLength = 0;
   }

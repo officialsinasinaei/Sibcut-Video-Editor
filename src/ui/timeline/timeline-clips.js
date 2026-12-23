@@ -72,7 +72,7 @@ export function createClipsRenderer(ctx, env) {
         h('div.clip-trim.l', { 'data-edge': 'start', 'aria-hidden': 'true' }),
         h('div.clip-trim.r', { 'data-edge': 'end', 'aria-hidden': 'true' }),
       );
-      e = { node, name, dur, badges, cv, kf, cuts, cutoutBar, cutoutFill, sig: '', cutSig: '', cutoutSig: '' };
+      e = { node, name, dur, badges, cv, kf, cuts, cutoutBar, cutoutFill, sig: '', cutSig: '', cutoutSig: '', kfSig: '' };
       clipEls.set(clip.id, e);
     }
     return e;
@@ -317,10 +317,37 @@ export function createClipsRenderer(ctx, env) {
         updateCutoutBar(e, clip);
         // Keyframe diamonds for the selected clip.
         if (store.selection.has(clip.id) && clip.keyframes && Object.keys(clip.keyframes).length) {
+          const times = keyTimes(clip.keyframes);
           const local = store.time - clip.start;
           const near = Math.round(US / store.fps / 2);
-          e.kf.replaceChildren(...keyTimes(clip.keyframes).map((t) => h(`span.kf-dot${Math.abs(t - local) <= near ? '.current' : ''}`, { 'data-t': String(t), 'data-ease': T.keyEaseAt(clip, t) || 'linear', title: `Keyframe at ${timecode(clip.start + t, fps)} (${T.keyEaseAt(clip, t) ? easeLabel(T.keyEaseAt(clip, t)) : 'Mixed easing'})`, style: { left: `${(t / US) * pps}px` } })));
-        } else if (e.kf.childNodes.length) e.kf.replaceChildren();
+          let structSig = `${pps}|${clip.start}|${fps}`;
+          const eases = times.map((t) => {
+            const ease = T.keyEaseAt(clip, t) || '';
+            structSig += `|${t}:${ease}`;
+            return ease;
+          });
+          if (e.kfSig !== structSig) {
+            e.kfSig = structSig;
+            e.kf.replaceChildren(...times.map((t, i) => {
+              const ease = eases[i];
+              return h(`span.kf-dot${Math.abs(t - local) <= near ? '.current' : ''}`, {
+                'data-t': String(t),
+                'data-ease': ease || 'linear',
+                title: `Keyframe at ${timecode(clip.start + t, fps)} (${ease ? easeLabel(ease) : 'Mixed easing'})`,
+                style: { left: `${(t / US) * pps}px` },
+              });
+            }));
+          } else {
+            const dots = e.kf.children;
+            for (let i = 0; i < times.length; i++) {
+              const dot = dots[i];
+              if (dot) dot.classList.toggle('current', Math.abs(times[i] - local) <= near);
+            }
+          }
+        } else if (e.kf.childNodes.length || e.kfSig) {
+          e.kfSig = '';
+          e.kf.replaceChildren();
+        }
       }
     });
     for (const [id, e] of clipEls) {

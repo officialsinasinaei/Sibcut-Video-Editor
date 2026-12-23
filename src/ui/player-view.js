@@ -30,6 +30,8 @@ import '../styles/proxy.css';
 const SNAP_PX = 6;
 const RULER = 18;
 const ZOOM_STEPS = [25, 50, 75, 100, 150, 200, 300, 400];
+const FS_TIMEOUT_MS = 600;
+const CUTOUT_THROTTLE_MS = 250;
 
 export function createPlayerView(ctx) {
   const { store, player, actions } = ctx;
@@ -99,10 +101,15 @@ export function createPlayerView(ctx) {
     { label: 'Zoom in', icon: 'zoomIn', shortcut: ctx.commands?.keyFor('playerZoomIn'), onSelect: () => zoomBy(1.25) },
     { label: 'Zoom out', icon: 'zoomOut', shortcut: ctx.commands?.keyFor('playerZoomOut'), onSelect: () => zoomBy(1 / 1.25) },
   ], { side: 'top', align: 'end', label: 'Preview zoom' });
-  const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', 'data-tip': 'Full screen' }, icon('fullscreen', 18));
+
+  const fsBtn = h('button.icon-btn', {
+    type: 'button',
+    'aria-label': 'Full screen',
+    'aria-pressed': 'false',
+    'data-tip': 'Full screen',
+    'data-tip-cmd': 'fullscreen',
+  }, icon('fullscreen', 18));
   fsBtn.addEventListener('click', () => toggleFullscreen());
-  // Not offered where the browser has no full screen for pages (iPhones): the button did nothing there.
-  if (document.fullscreenEnabled === false || typeof Element.prototype.requestFullscreen !== 'function') fsBtn.hidden = true;
 
   const bar = h('div.player-bar',
     h('div.player-bar-left', h('span.timecode', { 'aria-label': 'Current time and duration' }, cur, h('span.tc-sep', ' / '), total)),
@@ -153,7 +160,7 @@ export function createPlayerView(ctx) {
   const syncProxyBtn = () => {
     const proxies = ctx.proxies;
     const p = store.project;
-    const any = Boolean(proxies) && proxyMode(p) !== 'off' && Object.values(p.assets).some((a) => canProxy(a) && proxies.isReady(a));
+    const any = Boolean(proxies) && proxyMode(p) !== 'off' && Object.values(p.assets).some((a) => canProxy(a) && proxies.isReady?.(a));
     proxyBtn.hidden = !any;
     const original = Boolean(player.showOriginal);
     proxyBtn.setAttribute('aria-pressed', String(!original));
@@ -423,18 +430,139 @@ export function createPlayerView(ctx) {
     snapLayer.replaceChildren(...lines.map(({ axis, at }) => h(`div.guide.${axis}`, { style: axis === 'v' ? { left: `${at}px` } : { top: `${at}px` } })));
   }
 
+  let pseudoFs = false;
+  let fsPending = false;
+  let fsTimeout = 0;
+  let fsRelayoutRaf = 0;
+  let fsRelayoutTimer = 0;
+
+  const isNativeFullscreen = () => document.fullscreenElement === el;
+  const isFullscreen = () => isNativeFullscreen() || pseudoFs;
+
+  function clearFsTimeout() {
+    if (fsTimeout) {
+      clearTimeout(fsTimeout);
+      fsTimeout = 0;
+    }
+  }
+
+  function scheduleFsRelayout() {
+    relayout();
+    if (fsRelayoutRaf) cancelAnimationFrame(fsRelayoutRaf);
+    fsRelayoutRaf = requestAnimationFrame(() => {
+      fsRelayoutRaf = 0;
+      relayout();
+    });
+    if (fsRelayoutTimer) clearTimeout(fsRelayoutTimer);
+    fsRelayoutTimer = setTimeout(() => {
+      fsRelayoutTimer = 0;
+      relayout();
+    }, 120);
+  }
+
+  function syncFsUi() {
+    const fs = isFullscreen();
+    el.classList.toggle('is-fullscreen', fs);
+    fsBtn.replaceChildren(icon(fs ? 'exitFullscreen' : 'fullscreen', 18));
+    fsBtn.setAttribute('aria-label', fs ? 'Exit full screen' : 'Full screen');
+    fsBtn.setAttribute('aria-pressed', String(fs));
+    fsBtn.setAttribute('data-tip', fs ? 'Exit full screen' : 'Full screen');
+  }
+
+  function enterPseudoFullscreen() {
+    if (pseudoFs) return;
+    pseudoFs = true;
+    syncFsUi();
+    scheduleFsRelayout();
+  }
+
+  function exitPseudoFullscreen() {
+    if (!pseudoFs) return;
+    pseudoFs = false;
+    syncFsUi();
+    scheduleFsRelayout();
+  }
+
   function toggleFullscreen() {
-    if (document.fullscreenElement) document.exitFullscreen?.();
-    else el.requestFullscreen?.().catch(() => {});
+    if (isNativeFullscreen()) {
+      clearFsTimeout();
+      fsPending = false;
+      pseudoFs = false;
+      document.exitFullscreen?.()?.catch?.(() => {
+        syncFsUi();
+        scheduleFsRelayout();
+      });
+      return;
+    }
+    if (pseudoFs) {
+      clearFsTimeout();
+      fsPending = false;
+      exitPseudoFullscreen();
+      return;
+    }
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.()?.catch?.(() => {});
+    }
+    if (document.fullscreenEnabled === false || typeof el.requestFullscreen !== 'function') {
+      enterPseudoFullscreen();
+      return;
+    }
+    clearFsTimeout();
+    fsPending = true;
+    fsTimeout = setTimeout(() => {
+      fsTimeout = 0;
+      if (!fsPending) return;
+      fsPending = false;
+      if (!isNativeFullscreen()) enterPseudoFullscreen();
+    }, FS_TIMEOUT_MS);
+    try {
+      const req = el.requestFullscreen();
+      if (req && typeof req.then === 'function') {
+        req.then(
+          () => {
+            clearFsTimeout();
+            fsPending = false;
+          },
+          () => {
+            clearFsTimeout();
+            fsPending = false;
+            if (!isNativeFullscreen()) enterPseudoFullscreen();
+          },
+        );
+      } else {
+        clearFsTimeout();
+        fsPending = false;
+      }
+    } catch {
+      clearFsTimeout();
+      fsPending = false;
+      enterPseudoFullscreen();
+    }
   }
 
   const onFs = () => {
-    const fs = document.fullscreenElement === el;
-    fsBtn.replaceChildren(icon(fs ? 'exitFullscreen' : 'fullscreen', 18));
-    fsBtn.setAttribute('aria-label', fs ? 'Exit full screen' : 'Full screen');
-    requestAnimationFrame(relayout);
+    clearFsTimeout();
+    fsPending = false;
+    if (isNativeFullscreen()) pseudoFs = false;
+    syncFsUi();
+    scheduleFsRelayout();
+  };
+  const onFsError = () => {
+    clearFsTimeout();
+    if (fsPending) {
+      fsPending = false;
+      if (!isNativeFullscreen()) enterPseudoFullscreen();
+    }
+  };
+  const onFsKey = (e) => {
+    if (!pseudoFs || e.key !== 'Escape' || e.defaultPrevented) return;
+    if (document.querySelector('dialog[open], .menu')) return;
+    e.preventDefault();
+    exitPseudoFullscreen();
   };
   document.addEventListener('fullscreenchange', onFs);
+  document.addEventListener('fullscreenerror', onFsError);
+  document.addEventListener('keydown', onFsKey);
 
   const ro = new ResizeObserver(() => relayout());
   ro.observe(stage);
@@ -833,14 +961,39 @@ export function createPlayerView(ctx) {
     }
     return null;
   };
-  const syncCutoutPill = () => {
-    const waiting = Boolean(player.waitingForCutout);
+  let cutoutPillVisible = false;
+  let cutoutLastUpdate = 0;
+  let cutoutLastMode = '';
+  let cutoutLastLabel = '';
+  let cutoutLastMeta = '';
+  let cutoutLastPct = -1;
+  let cutoutLastActionsHidden = true;
+
+  const syncCutoutPill = (force = false) => {
+    const waiting = Boolean(player?.waitingForCutout);
+    if (!player?._hasCutout && !waiting) {
+      if (cutoutPillVisible) {
+        cutoutPill.hidden = true;
+        cutoutPillVisible = false;
+        etaState.key = '';
+        etaState.rateEma = 0;
+        etaState.etaSec = 0;
+      }
+      return;
+    }
+    const now = performance.now();
+    if (!force && player?.playing && !waiting && now - cutoutLastUpdate < CUTOUT_THROTTLE_MS) return;
+    cutoutLastUpdate = now;
+
     const active = activeCutoutProgress();
     if (!waiting && !active) {
-      cutoutPill.hidden = true;
-      etaState.key = '';
-      etaState.rateEma = 0;
-      etaState.etaSec = 0;
+      if (cutoutPillVisible) {
+        cutoutPill.hidden = true;
+        cutoutPillVisible = false;
+        etaState.key = '';
+        etaState.rateEma = 0;
+        etaState.etaSec = 0;
+      }
       return;
     }
     const prog = active?.prog || { status: 'pending', done: 0, total: 0, fraction: 0, bakeState: 'baking' };
@@ -848,7 +1001,6 @@ export function createPlayerView(ctx) {
     const done = prog.done || 0;
     const total = prog.total || 0;
     const pct = prog.status === 'ready' ? 100 : Math.max(0, Math.min(100, Math.round((prog.fraction || 0) * 100)));
-    const now = performance.now();
     if (key !== etaState.key || done < etaState.lastDone) {
       etaState.key = key;
       etaState.lastDone = done;
@@ -865,39 +1017,61 @@ export function createPlayerView(ctx) {
         etaState.etaSec = total > done && etaState.rateEma > 0 ? (total - done) / etaState.rateEma : 0;
       }
     }
-    cutoutPill.hidden = false;
-    cutoutPill.dataset.mode = waiting ? 'waiting' : 'baking';
-    cutoutLabel.textContent = waiting ? 'Waiting for Cutout cache…' : 'Caching cutout…';
+    if (!cutoutPillVisible) {
+      cutoutPill.hidden = false;
+      cutoutPillVisible = true;
+    }
+    const mode = waiting ? 'waiting' : 'baking';
+    if (mode !== cutoutLastMode) {
+      cutoutLastMode = mode;
+      cutoutPill.dataset.mode = mode;
+    }
+    const label = waiting ? 'Waiting for Cutout cache…' : 'Caching cutout…';
+    if (label !== cutoutLastLabel) {
+      cutoutLastLabel = label;
+      cutoutLabel.textContent = label;
+    }
     const parts = [`${pct}%`];
     if (total > 0) parts.push(`${done}/${total}`);
     const etaSec = typeof prog.etaSec === 'number' && Number.isFinite(prog.etaSec) && prog.etaSec > 0
       ? prog.etaSec
       : etaState.etaSec;
     if (etaSec > 0 && done > 0 && done < total) parts.push(formatEta(etaSec));
-    cutoutMeta.textContent = parts.join(' · ');
-    cutoutFill.style.width = `${pct}%`;
-    cutoutActions.hidden = !waiting;
+    const meta = parts.join(' · ');
+    if (meta !== cutoutLastMeta) {
+      cutoutLastMeta = meta;
+      cutoutMeta.textContent = meta;
+    }
+    if (pct !== cutoutLastPct) {
+      cutoutLastPct = pct;
+      cutoutFill.style.width = `${pct}%`;
+    }
+    const actionsHidden = !waiting;
+    if (actionsHidden !== cutoutLastActionsHidden) {
+      cutoutLastActionsHidden = actionsHidden;
+      cutoutActions.hidden = actionsHidden;
+    }
   };
   const onPlay = ({ playing }) => {
     playBtn.replaceChildren(icon(playing ? 'pause' : 'play', 20));
     playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
     playBtn.setAttribute('data-tip', playing ? 'Pause' : 'Play');
     drawOverlay();
-    syncCutoutPill();
+    syncCutoutPill(true);
   };
   const onFrame = () => {
     updateTime();
     if (!player.playing) drawOverlay();
   };
   const offs = [
-    player.on('proxy', syncProxyBtn),
-    ...(ctx.proxies ? [ctx.proxies.on('change', syncProxyBtn)] : []),
+    player.on?.('proxy', syncProxyBtn),
+    ...(ctx.proxies ? [ctx.proxies.on?.('change', syncProxyBtn)] : []),
     store.on('change', syncProxyBtn),
-    player.on('play', onPlay),
-    player.on('frame', onFrame),
-    player.on('cutout-wait', syncCutoutPill),
-    onCutoutProgress(syncCutoutPill),
-    store.on('time', syncCutoutPill),
+    player.on?.('play', onPlay),
+    player.on?.('frame', onFrame),
+    player.on?.('cutout-wait', () => syncCutoutPill(true)),
+    onCutoutProgress(() => syncCutoutPill(true)),
+    store.on('time', () => syncCutoutPill(false)),
     store.on('select', drawOverlay),
     maskEdit.on('change', drawOverlay),
     removeEdit.on('change', drawOverlay),
@@ -913,11 +1087,11 @@ export function createPlayerView(ctx) {
         relayout();
       } else drawOverlay();
       renderTimelineName();
-      syncCutoutPill();
+      syncCutoutPill(true);
     }),
-  ];
+  ].filter((f) => typeof f === 'function');
   updateTime();
-  syncCutoutPill();
+  syncCutoutPill(true);
 
   return {
     el,
@@ -935,7 +1109,12 @@ export function createPlayerView(ctx) {
       maskOverlay.dispose();
       removalOverlay.dispose();
       ro.disconnect();
+      clearFsTimeout();
+      if (fsRelayoutRaf) cancelAnimationFrame(fsRelayoutRaf);
+      if (fsRelayoutTimer) clearTimeout(fsRelayoutTimer);
       document.removeEventListener('fullscreenchange', onFs);
+      document.removeEventListener('fullscreenerror', onFsError);
+      document.removeEventListener('keydown', onFsKey);
     },
   };
 }

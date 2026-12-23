@@ -18,13 +18,19 @@ import {
 import { allClipsDeep } from '../model/compound.js';
 import { sourceTimeAt } from '../model/timeline.js';
 import { segmenterState, ready as segmenterReady } from '../media/segmenter.js';
-import { releaseCanvasSurface } from './playhead-cache.js';
+import { releaseFrameSurface, frameDims } from './frame-cache.js';
 
 export const PREFETCH_AHEAD_FRAMES = 24;
 export const BUFFER_LEAD_FRAMES = 3;
 export const BG_RESUME_DEBOUNCE_MS = 250;
 const MAX_CONCURRENT_DISK_PREFETCH = 4;
 const LIVE_STALE_ADVANCE_SEC = 0.25;
+
+/** Wall-time scaled lookahead (~1.25s, clamped to [24, 90] frames). */
+export function prefetchAheadFrames(fps) {
+  const safeFps = Math.max(1, Number(fps) || 30);
+  return Math.max(24, Math.min(90, Math.round(safeFps * 1.25)));
+}
 
 export function sourceFrameIdx(asset, sec, fallbackFps) {
   const fps = Math.max(1, asset?.fps || fallbackFps || 30);
@@ -150,7 +156,7 @@ export function createStreamPool(frames, maxPerAsset = 4) {
   };
 }
 
-const releaseCanvas = releaseCanvasSurface;
+const releaseCanvas = releaseFrameSurface;
 
 export class PlaybackScheduler {
   constructor(host) {
@@ -167,6 +173,42 @@ export class PlaybackScheduler {
     this._producerWake = null;
     this._producerToken = 0;
     this._activePool = null;
+    this._videoLayersMemo = new Map();
+    this._memoProject = null;
+    this._memoSig = null;
+    this._memoDur = -1;
+    this._memoFps = 0;
+  }
+
+  /** Memoized `collectVideoLayers(evaluate(project, tk))` invalidated on project/sig/dur/fps change. */
+  _videoLayersAt(tk) {
+    const h = this.host;
+    const proj = h.store.project;
+    const sig = h._lastStructSig ?? null;
+    const dur = h.store.duration ?? -1;
+    const fps = Math.max(1, h.store.fps || 30);
+    if (
+      this._memoProject !== proj
+      || this._memoSig !== sig
+      || this._memoDur !== dur
+      || this._memoFps !== fps
+    ) {
+      this._videoLayersMemo.clear();
+      this._memoProject = proj;
+      this._memoSig = sig;
+      this._memoDur = dur;
+      this._memoFps = fps;
+    }
+    let items = this._videoLayersMemo.get(tk);
+    if (!items) {
+      items = collectVideoLayers(evaluate(proj, tk));
+      if (this._videoLayersMemo.size >= 240) {
+        const oldest = this._videoLayersMemo.keys().next().value;
+        if (oldest !== undefined) this._videoLayersMemo.delete(oldest);
+      }
+      this._videoLayersMemo.set(tk, items);
+    }
+    return items;
   }
 
   _bakeKeysFor(assetOrId) {
@@ -262,7 +304,7 @@ export class PlaybackScheduler {
     const h = this.host;
     if (h.disposed || !h.compositor) return;
     const fps = Math.max(1, h.store.fps || 30);
-    const layers = collectVideoLayers(evaluate(h.store.project, t));
+    const layers = this._videoLayersAt(t);
     for (const item of layers) {
       if (clipNeedsPersonMatte(item.clip)) continue;
       const asset = h.previewAsset(item.asset);
@@ -433,6 +475,7 @@ export class PlaybackScheduler {
                   await segmenterReady();
                   if (h.disposed || h.playing || job.latest !== null) continue;
                 }
+                const fcDims = frameDims(fcHit.canvas);
                 const pkt = mc.hasAlpha(cur.assetId, cur.mIdx)
                   ? mc.getAlphaPacket(clipId, cur.assetId, cur.mIdx, cur.layer, { sourceCanvas: fcHit.canvas, sec: fcHit.sec, width: cur.asset.width, height: cur.asset.height })
                   : await mc.inferFromCanvas(cur.layer, {
@@ -441,8 +484,8 @@ export class PlaybackScheduler {
                       ownsSourceCanvas: false,
                       sec: cur.sec,
                       frameIdx: cur.mIdx,
-                      width: cur.asset.width || fcHit.canvas.width,
-                      height: cur.asset.height || fcHit.canvas.height,
+                      width: cur.asset.width || fcDims.w,
+                      height: cur.asset.height || fcDims.h,
                       priority: 'urgent',
                       seq: cur.seq,
                     });
@@ -474,18 +517,23 @@ export class PlaybackScheduler {
                   () => !h.disposed && !h.playing && job.latest === null,
                 ).then((r) => (r?.canvas ? { canvas: r.canvas, owned: true } : null));
             if (prevSnap?.canvas && !h.disposed && !h.playing && job.latest === null) {
-              const prevPkt = await mc.inferFromCanvas(cur.layer, {
-                assetId: cur.assetId,
-                sourceCanvas: prevSnap.canvas,
-                ownsSourceCanvas: prevSnap.owned,
-                sec: prevSec,
-                frameIdx: prevMIdx,
-                width: cur.asset.width || prevSnap.canvas.width,
-                height: cur.asset.height || prevSnap.canvas.height,
-                priority: 'urgent',
-                seq: ++this.urgentSeq,
-              });
-              if (prevPkt && !h.disposed && !h.playing) h.invalidate();
+              const prevDims = frameDims(prevSnap.canvas);
+              try {
+                const prevPkt = await mc.inferFromCanvas(cur.layer, {
+                  assetId: cur.assetId,
+                  sourceCanvas: prevSnap.canvas,
+                  ownsSourceCanvas: false,
+                  sec: prevSec,
+                  frameIdx: prevMIdx,
+                  width: cur.asset.width || prevDims.w,
+                  height: cur.asset.height || prevDims.h,
+                  priority: 'urgent',
+                  seq: ++this.urgentSeq,
+                });
+                if (prevPkt && !h.disposed && !h.playing) h.invalidate();
+              } finally {
+                if (prevSnap.owned) releaseCanvas(prevSnap.canvas);
+              }
             } else if (prevSnap?.owned) {
               releaseCanvas(prevSnap.canvas);
             }
@@ -508,7 +556,7 @@ export class PlaybackScheduler {
     for (let k = 0; k < frameSpan; k++) {
       const tk = t + Math.round((k * US) / fps);
       if (k > 0 && tk >= end) break;
-      const items = collectVideoLayers(evaluate(h.store.project, tk));
+      const items = this._videoLayersAt(tk);
       for (const item of items) {
         const asset = h.previewAsset(item.asset);
         if (h.frames.isFailed(asset)) continue;
@@ -536,6 +584,7 @@ export class PlaybackScheduler {
     const prevPool = this._activePool;
     this._activePool = null;
     if (prevPool) void prevPool.closeAll();
+    this._videoLayersMemo.clear();
     const pool = createStreamPool(h.frames);
     this._activePool = pool;
     const failedCutoutUntil = new Map(); // `${assetId}|${mIdx}` -> retry-after epoch ms
@@ -578,10 +627,11 @@ export class PlaybackScheduler {
           }
 
           let picked = null;
-          // Disk-first prefetch across PREFETCH_AHEAD_FRAMES so baked mattes land in RAM
+          // Disk-first prefetch across wall-time scaled lookahead so baked mattes land in RAM
           // with 0 ONNX calls and ~0.0 ms I/O on the render tick.
+          const ahead = prefetchAheadFrames(fps);
           let prevTk = baseT;
-          for (let k = 0; k <= PREFETCH_AHEAD_FRAMES; k++) {
+          for (let k = 0; k <= ahead; k++) {
             let tk = baseT + Math.round((k * US) / fps);
             if (tk >= end) {
               if (!shouldLoop) {
@@ -592,7 +642,7 @@ export class PlaybackScheduler {
               }
             }
             prevTk = tk;
-            const items = collectVideoLayers(evaluate(h.store.project, tk));
+            const items = this._videoLayersAt(tk);
             for (const item of items) {
               const asset = h.previewAsset(item.asset);
               if (h.frames.isFailed(asset)) continue;
@@ -687,14 +737,15 @@ export class PlaybackScheduler {
                   this.urgentInFlight++;
                   let pkt = null;
                   try {
+                    const pDims = frameDims(fcEntry.canvas);
                     pkt = await activeMc.inferFromCanvas(picked.layer, {
                       assetId: picked.assetId,
                       sourceCanvas: fcEntry.canvas,
                       ownsSourceCanvas: false,
                       sec: picked.sec,
                       frameIdx: picked.mIdx,
-                      width: picked.asset.width || fcEntry.canvas.width,
-                      height: picked.asset.height || fcEntry.canvas.height,
+                      width: picked.asset.width || pDims.w,
+                      height: picked.asset.height || pDims.h,
                       priority: 'urgent',
                       seq: ++this.urgentSeq,
                     });
@@ -801,7 +852,7 @@ export class PlaybackScheduler {
       for (let tk = fromT; tk < toT; tk += stepUs) {
         if (shouldStop()) return false;
         if (h.frameCache.frameBytes >= h.frameCache.maxBytes * 0.72) return false;
-        const items = collectVideoLayers(evaluate(h.store.project, tk));
+        const items = this._videoLayersAt(tk);
         for (const item of items) {
           if (shouldStop()) return false;
           if (h.frameCache.frameBytes >= h.frameCache.maxBytes * 0.72) return false;
@@ -932,16 +983,21 @@ export class PlaybackScheduler {
             if (!snap?.canvas) continue;
           }
 
-          await mc.inferFromCanvas(layer, {
-            assetId: asset.id,
-            sourceCanvas: snap.canvas,
-            ownsSourceCanvas: ownedSnap,
-            sec,
-            frameIdx: mIdx,
-            width: asset.width || snap.canvas.width,
-            height: asset.height || snap.canvas.height,
-            priority: 'background',
-          });
+          const bakeDims = frameDims(snap.canvas);
+          try {
+            await mc.inferFromCanvas(layer, {
+              assetId: asset.id,
+              sourceCanvas: snap.canvas,
+              ownsSourceCanvas: false,
+              sec,
+              frameIdx: mIdx,
+              width: asset.width || bakeDims.w,
+              height: asset.height || bakeDims.h,
+              priority: 'background',
+            });
+          } finally {
+            if (ownedSnap) releaseCanvas(snap.canvas);
+          }
           await yieldEventLoop();
         }
         return true;
@@ -1019,6 +1075,7 @@ export class PlaybackScheduler {
     const pool = this._activePool;
     this._activePool = null;
     if (pool) void pool.closeAll();
+    this._videoLayersMemo.clear();
     this.canceledBakeAssets.clear();
     this._activeBakeKey = null;
     this.cancelBackground();

@@ -20,6 +20,7 @@ import { ClipChain } from '../media/audio-fx.js';
 import { WsolaStretcher, readLinear } from '../media/stretch.js';
 import { chainSettings, needsStretch } from '../model/audio.js';
 import { hasCurve, sourceMapper, maxSpeed } from '../model/speed-curve.js';
+import { ensureDenoised, deinterleaveChannels, blendDryWet } from '../media/dpdfnet.js';
 
 /** Gain ramp granularity in output samples (about 5 ms at 48 kHz). */
 export const GAIN_BLOCK = 256;
@@ -442,6 +443,7 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
     .map(({ clip, track }) => { trackOf.set(clip, track); return clip; })
     .sort((a, b) => a.start - b.start);
   const sources = new Map(); // assetId -> Promise<source | null>
+  const denoisedAssets = new Map(); // assetId -> { planar, sampleRate, channels }
   const active = new Map(); // clipId -> { clip, win, iter, done }
   let nextClip = 0;
   const sourceFor = (asset) => {
@@ -456,6 +458,74 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
     }
     return s;
   };
+  const decodeFullAsset = async (asset, { signal: decSignal } = {}) => {
+    const src = await open(asset);
+    if (!src) return null;
+    try {
+      const win = new SourceWindow();
+      for await (const chunk of src.read(0)) {
+        if (decSignal?.aborted) throw abortError();
+        win.put(chunk);
+      }
+      if (!win.started || !win.length) return null;
+      return {
+        sampleRate: win.rate,
+        channels: win.channels.map((ch) => ch.slice(0, win.length)),
+      };
+    } finally {
+      src.close?.();
+    }
+  };
+  const denoisedFor = async (asset) => {
+    if (denoisedAssets.has(asset.id)) return denoisedAssets.get(asset.id);
+    const res = await ensureDenoised(asset, {
+      decode: (opts) => decodeFullAsset(asset, opts),
+      signal,
+    });
+    const entry = {
+      planar: deinterleaveChannels(res.pcm, res.channels),
+      sampleRate: res.sampleRate,
+      channels: res.channels,
+    };
+    denoisedAssets.set(asset.id, entry);
+    return entry;
+  };
+  const blendSource = (src, wet, amount01) => ({
+    sampleRate: src.sampleRate,
+    async *read(startSec) {
+      for await (const chunk of src.read(startSec)) {
+        const drySr = chunk.sampleRate || src.sampleRate;
+        const nFrames = chunk.channels[0]?.length || 0;
+        if (!nFrames || amount01 <= 0) {
+          yield chunk;
+          continue;
+        }
+        const ratio = wet.sampleRate / drySr;
+        const wetStart = Math.round(chunk.timestamp * wet.sampleRate);
+        const outChannels = chunk.channels.map((dryCh, c) => {
+          const wetCh = wet.planar[Math.min(c, wet.planar.length - 1)];
+          let wetSlice;
+          if (Math.abs(ratio - 1) < 1e-6) {
+            const from = Math.max(0, Math.min(wetCh.length, wetStart));
+            const to = Math.max(from, Math.min(wetCh.length, wetStart + nFrames));
+            wetSlice = wetCh.subarray(from, to);
+            if (wetStart < 0 || wetSlice.length < nFrames) {
+              const aligned = dryCh.slice();
+              const dstOff = Math.max(0, -wetStart);
+              const copyLen = Math.min(wetSlice.length, nFrames - dstOff);
+              if (copyLen > 0) aligned.set(wetSlice.subarray(0, copyLen), dstOff);
+              wetSlice = aligned;
+            }
+          } else {
+            wetSlice = resample(wetCh, Math.max(0, wetStart), ratio, nFrames);
+          }
+          return blendDryWet(dryCh, wetSlice, amount01);
+        });
+        yield { ...chunk, channels: outChannels };
+      }
+    },
+    close: () => {},
+  });
   const closeState = async (st) => {
     try {
       await st.iter?.return?.();
@@ -484,13 +554,20 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
       while (nextClip < clips.length && clips[nextClip].start < t1) {
         const clip = clips[nextClip++];
         if (clip.start + clip.duration <= t0) continue;
-        const src = await sourceFor(project.assets[clip.assetId]);
+        const asset = project.assets[clip.assetId];
+        const src = await sourceFor(asset);
         if (!src) {
           onSkip?.(clip, new Error('No decodable audio'));
           continue;
         }
+        let readSrc = src;
+        const dn = clip.audioFx?.denoise;
+        if (dn?.on && dn.amount > 0) {
+          const wet = await denoisedFor(asset);
+          readSrc = blendSource(src, wet, Math.min(1, Math.max(0, dn.amount / 100)));
+        }
         const from = (clip.in + sourceMapper(clip)(Math.max(0, t0 - clip.start))) / US;
-        active.set(clip.id, { clip, win: new SourceWindow(), iter: src.read(Math.max(0, from - 0.05)), done: false });
+        active.set(clip.id, { clip, win: new SourceWindow(), iter: readSrc.read(Math.max(0, from - 0.05)), done: false });
       }
       const out = [];
       for (let c = 0; c < channels; c++) out.push(new Float32Array(frames));

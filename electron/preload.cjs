@@ -106,6 +106,18 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     reset: (sessionId) => ipcRenderer.invoke('sibcut:cutout-reset', sessionId),
     run: (payload) => ipcRenderer.invoke('sibcut:cutout-run', payload),
   }),
+  denoise: Object.freeze({
+    status: () => ipcRenderer.invoke('sibcut:denoise-status'),
+    getCached: (cacheKey) => ipcRenderer.invoke('sibcut:denoise-get-cached', cacheKey),
+    process: (payload) => ipcRenderer.invoke('sibcut:denoise-process', payload),
+    cancel: (jobId) => ipcRenderer.invoke('sibcut:denoise-cancel', jobId),
+    onProgress: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, info) => callback(info);
+      ipcRenderer.on('sibcut:denoise-progress', listener);
+      return () => ipcRenderer.removeListener('sibcut:denoise-progress', listener);
+    },
+  }),
   matteCache: Object.freeze({
     read: (key, frameIdx) => ipcRenderer.invoke('sibcut:matte-cache-read', key, frameIdx),
     write: (key, frameIdx, bytes, width, height) => ipcRenderer.invoke('sibcut:matte-cache-write', key, frameIdx, bytes, width, height),
@@ -117,4 +129,7 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     status: () => ipcRenderer.invoke('sibcut:models-status'),
     read: (name) => ipcRenderer.invoke('sibcut:models-read', name),
   }),
+  diskFree: (dirPath) => ipcRenderer.invoke('sibcut:disk-free', dirPath),
+  ffmpegThumb: (opts) => ipcRenderer.invoke('sibcut:ffmpeg-thumb', opts),
+  cutoutWarmUp: () => ipcRenderer.invoke('sibcut:cutout-warmup'),
 }));

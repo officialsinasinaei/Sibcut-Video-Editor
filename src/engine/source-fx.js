@@ -376,23 +376,46 @@ export function shownWidth(comp, layer, info) {
  * entry itself when nothing applies. Leaves the bound target, blending and
  * the active texture unit as they were.
  */
+function setBlend(comp, on) {
+  if (comp._setBlend) comp._setBlend(on);
+  else {
+    comp._blendEnabled = Boolean(on);
+    const gl = comp.gl;
+    if (on) gl.enable(gl.BLEND);
+    else gl.disable(gl.BLEND);
+  }
+}
+
 export function processSource(comp, layer, info, entry, time = 0) {
   if (!layer.removal && !layer.enhance) return entry;
   const w = entry.w || info.width;
   const h = entry.h || info.height;
   if (!(w > 1 && h > 1)) return entry;
   const gl = comp.gl;
-  const unit = gl.getParameter(gl.ACTIVE_TEXTURE);
+  const trackedUnit = typeof comp._activeUnit === 'number' && comp._activeUnit >= 0 ? comp._activeUnit : null;
+  const rawUnit = trackedUnit === null ? gl.getParameter(gl.ACTIVE_TEXTURE) : null;
+  const restoreTex = (tex) => {
+    if (trackedUnit !== null && comp._bindTex) {
+      comp._bindTex(trackedUnit, tex);
+    } else if (trackedUnit !== null) {
+      if (comp._setActiveUnit) comp._setActiveUnit(trackedUnit);
+      else { comp._activeUnit = trackedUnit; gl.activeTexture(gl.TEXTURE0 + trackedUnit); }
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      if (comp._bound2d) comp._bound2d[trackedUnit] = tex;
+    } else {
+      gl.activeTexture(rawUnit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+    }
+  };
   const id = layer.clip?.id || 'clip';
   const cov = layer.removal ? coverageTexture(comp, layer, w, h) : null;
   const size = layer.enhance ? enhanceSize(w, h, shownWidth(comp, layer, info)) : null;
   if (!cov && !size) {
-    gl.activeTexture(unit);
-    gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+    restoreTex(entry.tex);
     return entry;
   }
   const back = comp._bound || null;
-  const blendOn = gl.isEnabled(gl.BLEND);
+  const blendOn = typeof comp._blendEnabled === 'boolean' ? comp._blendEnabled : gl.isEnabled(gl.BLEND);
   // Video grain changes every frame; a still keeps one pattern.
   const seed = cov && layer.clip?.type !== 'image' ? Math.round(time * 1000) % 1000003 : 0;
   const ver = info.dynamic ? `d${comp.frame}` : String(entry.version);
@@ -402,17 +425,16 @@ export function processSource(comp, layer, info, entry, time = 0) {
   const cache = comp.caches.get('srcFx', () => new Map());
   const hit = cache.get(finalKey);
   if (!hit || hit.target !== out || hit.sig !== sig) {
-    gl.disable(gl.BLEND);
+    setBlend(comp, false);
     let src = entry.tex;
     if (cov) src = drawRemoval(comp, layer, src, cov.tex, w, h, seed).tex;
     if (size) drawEnhance(comp, layer, src, w, h, size);
     comp._into(back);
-    if (blendOn) gl.enable(gl.BLEND);
+    if (blendOn) setBlend(comp, true);
     cache.set(finalKey, { target: out, sig });
     // Forget clips that left (their buffers leave the pool on their own).
     if (cache.size > 32) for (const k of [...cache.keys()].slice(0, cache.size - 32)) cache.delete(k);
   }
-  gl.activeTexture(unit);
-  gl.bindTexture(gl.TEXTURE_2D, out.tex);
+  restoreTex(out.tex);
   return { tex: out.tex, w: out.w, h: out.h, version: sig, ok: true, used: comp.frame };
 }

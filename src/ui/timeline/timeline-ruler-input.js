@@ -203,7 +203,6 @@ export function bindTimelineInput(ctx, env) {
   }, { passive: false });
 
   scroller.addEventListener('scroll', () => {
-    drawRulerNow();
     const drag = getDrag();
     // Scrolling under a drag (edge auto-scroll or the wheel) moves it with the view. A
     // press that hasn't started a drag yet stays put while playback scrolls the view.

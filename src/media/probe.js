@@ -158,12 +158,18 @@ export async function probeSource(source, { name = '', size = 0, kind = guessKin
   try {
     const [video, audio] = await Promise.all([input.getPrimaryVideoTrack(), input.getPrimaryAudioTrack()]);
     if (!video && !audio) throw new Error('no tracks');
-    const duration = await input.computeDuration();
+    const duration = await input.computeDuration().catch(() => 0);
+    const durationUs = Math.round((Number.isFinite(duration) && duration > 0 ? duration : 0) * US);
     let fps = 30;
     let width = 0;
     let height = 0;
     if (video) {
-      [width, height] = await Promise.all([video.getDisplayWidth(), video.getDisplayHeight()]);
+      const [dw, dh] = await Promise.all([
+        Promise.resolve().then(() => video.getDisplayWidth?.()).catch(() => 0),
+        Promise.resolve().then(() => video.getDisplayHeight?.()).catch(() => 0),
+      ]);
+      width = Number(dw) || Number(video.codedWidth) || 0;
+      height = Number(dh) || Number(video.codedHeight) || 0;
       try {
         const stats = await video.computePacketStats(60);
         if (stats?.averagePacketRate) fps = Math.round(stats.averagePacketRate * 100) / 100;
@@ -174,12 +180,51 @@ export async function probeSource(source, { name = '', size = 0, kind = guessKin
     const canVideo = video ? await video.canDecode().catch(() => false) : false;
     const canAudio = audio ? await audio.canDecode().catch(() => false) : false;
     const realKind = video ? 'video' : 'audio';
+    const hasVideo = Boolean(video);
+    const hasAudio = Boolean(audio);
     if ((video && !canVideo) || (!video && !canAudio)) {
-      if (!fallbackFile) throw new Error('This file type is not supported by your browser.');
+      // Preserve container metadata for video tracks with valid dimensions even when
+      // WebCodecs / <video> cannot decode (e.g. ProRes). Audio-only files that neither
+      // decoder can open must still reject.
+      const hasMeta = hasVideo && width > 0 && height > 0;
+      const meta = {
+        kind: realKind,
+        width,
+        height,
+        duration: durationUs,
+        fps,
+        hasAudio,
+        hasVideo,
+        decodable: false,
+        ...(video && audio && !canAudio ? { soundUnsupported: true } : {}),
+      };
+      if (!fallbackFile) {
+        if (!hasMeta) throw new Error('This file type is not supported by your browser.');
+        return meta;
+      }
       input.dispose();
-      return { kind: realKind, ...(await probeWithElement(fallbackFile, realKind)), decodable: false };
+      let elMeta = null;
+      try {
+        elMeta = await probeWithElement(fallbackFile, realKind);
+      } catch (err) {
+        if (!hasMeta) throw err;
+      }
+      if (!elMeta) return meta;
+      // Never let a failing <video>/<audio> element erase valid container metadata
+      // (e.g. ProRes .mov reports videoWidth=0/hasVideo=false in Chromium).
+      return {
+        kind: realKind,
+        width: width || elMeta.width || 0,
+        height: height || elMeta.height || 0,
+        duration: durationUs || elMeta.duration || 0,
+        fps: fps || elMeta.fps || 30,
+        hasAudio: hasAudio || Boolean(elMeta.hasAudio),
+        hasVideo: hasVideo || Boolean(elMeta.hasVideo),
+        decodable: false,
+        ...(video && audio && !canAudio ? { soundUnsupported: true } : {}),
+      };
     }
-    return { kind: realKind, width, height, duration: Math.round(duration * US), fps, hasAudio: Boolean(audio) && canAudio, hasVideo: Boolean(video), decodable: true, ...(video && audio && !canAudio ? { soundUnsupported: true } : {}) };
+    return { kind: realKind, width, height, duration: durationUs, fps, hasAudio: hasAudio && canAudio, hasVideo, decodable: true, ...(video && audio && !canAudio ? { soundUnsupported: true } : {}) };
   } catch (err) {
     if (err?.message === 'This file type is not supported by your browser.') throw err;
     if (!fallbackFile) throw err;

@@ -19,6 +19,7 @@
     "fetch:ffmpeg": "node tools/fetch-ffmpeg.mjs",
     "fetch:cutout-model": "node tools/fetch-cutout-model.mjs",
     "fetch:tinyasr": "node tools/fetch-tinyasr.mjs",
+    "fetch:dpdfnet": "node tools/fetch-dpdfnet.mjs",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -98,6 +99,13 @@
           "en-ru-uk.tzf",
           "tinylid.bin",
           "silero_vad.onnx"
+        ]
+      },
+      {
+        "from": "build/dpdfnet",
+        "to": "models/dpdfnet",
+        "filter": [
+          "dpdfnet2_48khz_hr.onnx"
         ]
       }
     ],

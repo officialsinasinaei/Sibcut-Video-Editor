@@ -9,8 +9,10 @@ const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
 const { registerExportStreamIpc } = require('./export-stream.cjs');
 const { registerUpdaterIpc } = require('./updater.cjs');
 const { registerCutoutIpc } = require('./cutout-ipc.cjs');
+const { registerDenoiseIpc } = require('./denoise-ipc.cjs');
 const { registerMatteCacheIpc } = require('./matte-cache-ipc.cjs');
 const { registerModelsIpc } = require('./models-ipc.cjs');
+const { registerThumbnailIpc } = require('./thumbnail-ipc.cjs');
 const {
   parseLaunchArgs,
   createLaunchCoordinator,
@@ -96,14 +98,80 @@ let storageHandlers = null;
 let mediaHandlers = null;
 const launchCoordinator = createLaunchCoordinator();
 
-function streamLocalFileResponse(filePath, request) {
+const MEDIA_STAT_CACHE_TTL_MS = 5000;
+const MEDIA_STAT_CACHE_MAX_ENTRIES = 256;
+const MEDIA_STREAM_HIGH_WATER_MARK = 256 * 1024;
+const mediaStatCache = new Map();
+
+function invalidateMediaStat(filePath) {
+  mediaStatCache.delete(filePath);
+}
+
+async function getCachedMediaStat(filePath) {
+  const now = Date.now();
+  const cached = mediaStatCache.get(filePath);
+  if (cached && now - cached.ts < MEDIA_STAT_CACHE_TTL_MS) {
+    return cached;
+  }
+  try {
+    const st = await fs.promises.stat(filePath);
+    const entry = {
+      isFile: st.isFile(),
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ts: now,
+    };
+    if (mediaStatCache.has(filePath)) mediaStatCache.delete(filePath);
+    mediaStatCache.set(filePath, entry);
+    while (mediaStatCache.size > MEDIA_STAT_CACHE_MAX_ENTRIES) {
+      const oldest = mediaStatCache.keys().next().value;
+      if (oldest === undefined) break;
+      mediaStatCache.delete(oldest);
+    }
+    return entry;
+  } catch (err) {
+    invalidateMediaStat(filePath);
+    throw err;
+  }
+}
+
+function createManagedReadStream(filePath, options, signal) {
+  const nodeStream = fs.createReadStream(filePath, {
+    ...options,
+    highWaterMark: MEDIA_STREAM_HIGH_WATER_MARK,
+  });
+  const onAbort = () => {
+    if (!nodeStream.destroyed) nodeStream.destroy();
+  };
+  const cleanup = () => {
+    if (signal) signal.removeEventListener('abort', onAbort);
+  };
+  nodeStream.once('error', () => {
+    invalidateMediaStat(filePath);
+    cleanup();
+  });
+  nodeStream.once('close', cleanup);
+  if (signal) {
+    if (signal.aborted) {
+      nodeStream.destroy();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+  return Readable.toWeb(nodeStream);
+}
+
+async function streamLocalFileResponse(filePath, request) {
   let st;
   try {
-    st = fs.statSync(filePath);
+    st = await getCachedMediaStat(filePath);
   } catch {
     return new Response('Not Found', { status: 404 });
   }
-  if (!st.isFile()) return new Response('Not Found', { status: 404 });
+  if (!st.isFile) {
+    invalidateMediaStat(filePath);
+    return new Response('Not Found', { status: 404 });
+  }
   const total = st.size;
   const mime = getMimeTypeForPath(filePath);
   const rangeHeader = request.headers.get('range');
@@ -128,7 +196,7 @@ function streamLocalFileResponse(filePath, request) {
       });
     }
     end = Math.min(end, total - 1);
-    const stream = Readable.toWeb(fs.createReadStream(filePath, { start, end }));
+    const stream = createManagedReadStream(filePath, { start, end }, request.signal);
     return new Response(stream, {
       status: 206,
       headers: {
@@ -139,7 +207,7 @@ function streamLocalFileResponse(filePath, request) {
       },
     });
   }
-  const stream = Readable.toWeb(fs.createReadStream(filePath));
+  const stream = createManagedReadStream(filePath, {}, request.signal);
   return new Response(stream, {
     status: 200,
     headers: {
@@ -202,9 +270,6 @@ function createMainWindow() {
   win.once('ready-to-show', () => {
     if (process.env.SIBCUT_SMOKE_CHECK !== '1') {
       win.show();
-      // Compile DirectML cutout graph in idle background right after first paint so
-      // clicking "Remove background" later has 0ms session compilation delay.
-      if (cutoutController?.warmUp) setTimeout(() => { void cutoutController.warmUp(); }, 150);
     }
   });
 
@@ -373,8 +438,35 @@ function registerIpcHandlers() {
   exportStreamManager = registerExportStreamIpc({ ipcMain, BrowserWindow });
   registerUpdaterIpc({ ipcMain, app, dialog, getMainWindow: () => mainWindow });
   cutoutController = registerCutoutIpc({ ipcMain, app });
+  let cutoutWarmUpPromise = null;
+  ipcMain.handle('sibcut:cutout-warmup', async () => {
+    if (!cutoutWarmUpPromise) {
+      cutoutWarmUpPromise = cutoutController?.warmUp
+        ? Promise.resolve(cutoutController.warmUp()).catch((err) => {
+            cutoutWarmUpPromise = null;
+            console.warn('[main] deferred cutout warmup failed:', err?.message || String(err));
+          })
+        : Promise.resolve();
+    }
+    await cutoutWarmUpPromise;
+  });
+  registerDenoiseIpc({ ipcMain, app });
   registerMatteCacheIpc({ ipcMain, app });
   registerModelsIpc({ ipcMain, app });
+  const getCacheDir = () => storageHandlers?.getPaths?.().cacheDir;
+  const getAllowedRoots = () => {
+    const p = storageHandlers?.getPaths?.();
+    return [p?.cacheDir, p?.libraryDir, app.getPath('userData'), app.getPath('temp')].filter(Boolean);
+  };
+  const isPathAllowed = (filePath) => Boolean(mediaHandlers?.isPathAllowed?.(filePath));
+
+  registerThumbnailIpc({
+    ipcMain,
+    app,
+    getCacheDir,
+    getAllowedRoots,
+    isPathAllowed,
+  });
 
   ipcMain.handle('sibcut:launch-consume-pending', () => {
     const pending = launchCoordinator.consumePending();
@@ -436,7 +528,7 @@ if (!gotLock) {
     });
   });
 
-  const ALLOWED_PERMISSIONS = new Set(['local-fonts', 'media', 'display-capture', 'clipboard-read', 'clipboard-sanitized-write']);
+  const ALLOWED_PERMISSIONS = new Set(['local-fonts', 'media', 'display-capture', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen']);
 
   function isTrustedOrigin(url) {
     if (!url) return false;

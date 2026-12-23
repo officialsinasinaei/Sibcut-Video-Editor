@@ -8,7 +8,7 @@
  *                           trims, splits and speed changes for free
  *   audioFx: {
  *     normalize: { on, target (LUFS), loudness (measured LUFS or null) },
- *     denoise:   { on, amount 0..100, profile: [dB per band] | null },
+ *     denoise:   { on, amount 0..100, cacheKey: string | null, ready: boolean },
  *     enhance:   { on, amount 0..100 },
  *     separate:  { on, mode: 'voice'|'music', amount 0..100 }  keep the voice or the music of a mix
  *     pan:       { on, value -100..100 },
@@ -82,7 +82,7 @@ export function defaultVoiceParams(id) {
 export function defaultAudioFx() {
   return {
     normalize: { on: false, target: DEFAULT_LOUDNESS_TARGET, loudness: null },
-    denoise: { on: false, amount: 60, profile: null },
+    denoise: { on: false, amount: 60, cacheKey: null, ready: false },
     enhance: { on: false, amount: 50 },
     separate: { on: false, mode: 'voice', amount: 80 },
     pan: { on: false, value: 0 },
@@ -111,7 +111,8 @@ export function normalizeAudioFx(raw) {
     denoise: {
       on: Boolean(dn.on),
       amount: clamp(dn.amount, 0, 100, d.denoise.amount),
-      profile: Array.isArray(dn.profile) && dn.profile.length === NOISE_BANDS ? dn.profile.map((x) => clamp(x, -200, 50, -120)) : null,
+      cacheKey: typeof dn.cacheKey === 'string' && dn.cacheKey ? dn.cacheKey.slice(0, 200) : null,
+      ready: Boolean(dn.ready),
     },
     enhance: { on: Boolean(en.on), amount: clamp(en.amount, 0, 100, d.enhance.amount) },
     separate: { on: Boolean(sp.on), mode: sp.mode === 'music' ? 'music' : 'voice', amount: clamp(sp.amount, 0, 100, d.separate.amount) },
@@ -164,12 +165,11 @@ export function chainSettings(clip) {
   const s = {
     channel: fx.channel?.on && fx.channel.mode !== 'stereo' ? fx.channel.mode : null,
     separate: fx.separate?.on && fx.separate.amount > 0 ? { mode: fx.separate.mode, amount: fx.separate.amount } : null,
-    denoise: fx.denoise?.on && fx.denoise.amount > 0 ? { amount: fx.denoise.amount, profile: fx.denoise.profile || null } : null,
     enhance: fx.enhance?.on && fx.enhance.amount > 0 ? { amount: fx.enhance.amount } : null,
     voice: fx.voice ? { id: fx.voice.id, params: { ...fx.voice.params } } : null,
     pan: fx.pan?.on && fx.pan.value !== 0 ? fx.pan.value : null,
   };
-  return s.channel || s.separate || s.denoise || s.enhance || s.voice || s.pan !== null ? s : null;
+  return s.channel || s.separate || s.enhance || s.voice || s.pan !== null ? s : null;
 }
 
 /** Whether export must time-stretch this clip (speed change with pitch kept). */

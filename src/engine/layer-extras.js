@@ -107,12 +107,34 @@ export function gradientDir(angleDeg) {
   return [dx / k, dy / k];
 }
 
+function setBlend(comp, on) {
+  if (comp._setBlend) comp._setBlend(on);
+  else {
+    comp._blendEnabled = Boolean(on);
+    const gl = comp.gl;
+    if (on) gl.enable(gl.BLEND);
+    else gl.disable(gl.BLEND);
+  }
+}
+
+function setBlendFunc(comp, src, dst) {
+  if (comp._setBlendFunc) comp._setBlendFunc(src, dst);
+  else comp.gl.blendFunc(src, dst);
+}
+
+function setActiveUnit(comp, unit) {
+  if (comp._setActiveUnit) comp._setActiveUnit(unit);
+  else {
+    comp._activeUnit = unit;
+    comp.gl.activeTexture(comp.gl.TEXTURE0 + unit);
+  }
+}
+
 /**
  * Set the mask uniforms of the layer program: rasterize (cached) and bind the
  * coverage, or turn masking off.
  */
 export function bindLayerMask(comp, p, layer, box) {
-  const gl = comp.gl;
   comp._seti(p, 'u_maskTex', MASK_UNIT);
   let on = 0;
   const masks = layer.kind === 'media' ? layer.masks : null;
@@ -127,9 +149,9 @@ export function bindLayerMask(comp, p, layer, box) {
     comp._maskRaster ||= new MaskRaster();
     const r = comp._maskRaster.get(layer.clip.id, masks, frame.width, frame.height, Math.max(shownW, shownH));
     if (r) {
-      gl.activeTexture(gl.TEXTURE0 + MASK_UNIT);
-      const e = comp._texture({ key: `mask:${layer.clip.id}`, source: r.canvas, width: r.width, height: r.height, version: r.key });
-      gl.activeTexture(gl.TEXTURE0);
+      setActiveUnit(comp, MASK_UNIT);
+      const e = comp._texture({ key: `mask:${layer.clip.id}`, source: r.canvas, width: r.width, height: r.height, version: r.key, unit: MASK_UNIT });
+      setActiveUnit(comp, 0);
       if (e) on = 1;
     }
   }
@@ -152,20 +174,20 @@ export function drawClipCanvas(comp, layer, cv, time, dst) {
     // A small buffer and a modest radius per pass keep the blur smooth (large taps alias into blocks).
     const small = comp._target('clipBgS', 0.125);
     comp._into(small);
-    gl.disable(gl.BLEND);
+    setBlend(comp, false);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    setBlend(comp, true);
+    setBlendFunc(comp, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     comp._drawLayer(fake, time);
     const blurred = comp._blurInto(small.tex, comp._target('clipBgA', 0.125), comp._target('clipBgB', 0.125), 0.6 + (cv.blur ?? 0.5) * 1.4);
     comp._into(dst);
-    gl.disable(gl.BLEND);
+    setBlend(comp, false);
     comp._copy(blurred.tex);
     return;
   }
   comp._into(dst);
-  gl.disable(gl.BLEND);
+  setBlend(comp, false);
   const p = comp._use(comp._program('clipCanvas', FULL_VS, CANVAS_FS));
   comp._seti(p, 'u_mode', cv.type === 'gradient' ? 1 : 0);
   comp._set(p, 'u_c1', hexToRgb(cv.color));
@@ -182,13 +204,13 @@ export function drawLayerWithExtras(comp, layer, time) {
   const gl = comp.gl;
   const ex = layer.extras;
   const dst = comp._bound || null;
-  const blendWasOn = gl.isEnabled(gl.BLEND);
+  const blendWasOn = typeof comp._blendEnabled === 'boolean' ? comp._blendEnabled : gl.isEnabled(gl.BLEND);
   const restore = () => {
     comp._into(dst);
     if (blendWasOn) {
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    } else gl.disable(gl.BLEND);
+      setBlend(comp, true);
+      setBlendFunc(comp, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    } else setBlend(comp, false);
   };
   const inner = { ...layer, inner: true };
   if (ex.canvas) drawClipCanvas(comp, layer, ex.canvas, time, dst);
@@ -200,20 +222,20 @@ export function drawLayerWithExtras(comp, layer, time) {
   const bufA = comp._target('clipFxA');
   const bufB = comp._target('clipFxB');
   comp._into(bufA);
-  gl.disable(gl.BLEND);
+  setBlend(comp, false);
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);
-  gl.enable(gl.BLEND);
+  setBlend(comp, true);
   let drawn = false;
   if (ex.motion) {
     // Average the samples: each adds 1/n of its premultiplied color.
-    gl.blendFunc(gl.ONE, gl.ONE);
+    setBlendFunc(comp, gl.ONE, gl.ONE);
     const n = ex.motion.length;
     for (const s of ex.motion) {
       drawn = comp._drawLayer({ ...inner, x: s.x, y: s.y, scale: s.scale, rotation: s.rotation, sx: s.sx ?? 1, sy: s.sy ?? 1, skew: s.skew || 0, opacity: layer.opacity / n }, time) || drawn;
     }
   } else {
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    setBlendFunc(comp, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     drawn = comp._drawLayer(inner, time);
   }
   if (!drawn) {
@@ -222,7 +244,7 @@ export function drawLayerWithExtras(comp, layer, time) {
   }
   let cur = bufA;
   const other = () => (cur === bufA ? bufB : bufA);
-  gl.disable(gl.BLEND);
+  setBlend(comp, false);
   if (ex.denoise) {
     const out = other();
     comp._into(out);
@@ -254,8 +276,8 @@ export function drawLayerWithExtras(comp, layer, time) {
     cur = out;
   }
   comp._into(dst);
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  setBlend(comp, true);
+  setBlendFunc(comp, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   comp._copy(cur.tex);
   restore();
   return true;

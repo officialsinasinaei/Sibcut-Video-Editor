@@ -1087,7 +1087,7 @@ export class Enhancer {
 
 /* ---- The chain ---------------------------------------------------------------------- */
 
-const ORDER = ['channel', 'separate', 'denoise', 'enhance', 'voice', 'pan'];
+const ORDER = ['channel', 'separate', 'enhance', 'voice', 'pan'];
 
 function makeStage(name, s, sr) {
   if (s === null || s === undefined) return null;
@@ -1096,8 +1096,6 @@ function makeStage(name, s, sr) {
       return new ChannelMode(s);
     case 'separate':
       return new Separator(sr, s);
-    case 'denoise':
-      return new Denoiser(sr, s);
     case 'enhance':
       return new Enhancer(sr, s);
     case 'voice':
@@ -1134,13 +1132,12 @@ export class ClipChain {
       this.keys[name] = key;
       const st = this.stages[name];
       // Same stage, new amount: retune in place.
-      if (st && v && prev && name === 'denoise' && JSON.stringify(prev.profile) === JSON.stringify(v.profile)) st.set(v.amount);
-      else if (st && v && name === 'enhance') st.set(v.amount);
+      if (st && v && name === 'enhance') st.set(v.amount);
       else if (st && v && prev && name === 'separate' && prev.mode === v.mode) st.set(v.amount);
       else if (st && v !== null && name === 'pan') st.set(v);
       else this.stages[name] = makeStage(name, v, this.sr);
     }
-    this.latency = (this.stages.separate?.latency || 0) + (this.stages.denoise?.latency || 0) + (this.stages.voice?.latency || 0);
+    this.latency = (this.stages.separate?.latency || 0) + (this.stages.voice?.latency || 0);
     return this;
   }
 

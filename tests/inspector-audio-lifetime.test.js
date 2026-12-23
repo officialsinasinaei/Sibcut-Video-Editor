@@ -5,6 +5,7 @@ import { createActions } from '../src/ui/actions.js';
 import { makeTrack, normalizeProject } from '../src/model/project.js';
 import { findClip } from '../src/model/timeline.js';
 import { fixture, clip } from './helpers.js';
+import { clearDenoisedCache } from '../src/media/dpdfnet.js';
 const work = vi.hoisted(() => ({ delayed: true, finish: null, fail: null, signal: null, reads: 0 }));
 vi.mock('../src/media/audio-analysis.js', async original => ({
   ...await original(),
@@ -26,12 +27,24 @@ vi.mock('../src/engine/audio-mix.js', async original => ({
 const inspectors = [];
 afterEach(() => {
   inspectors.splice(0).forEach(i => i.dispose());
+  clearDenoisedCache();
+  delete window.sibcutDesktop;
   document.querySelector('.toasts')?.replaceChildren(); document.body.replaceChildren();
   work.delayed = true; work.finish = work.fail = work.signal = null; work.reads = 0; vi.restoreAllMocks();
 });
-const controls = ['Normalize loudness', 'Measure', 'Reduce noise', 'Learn noise again', 'Detect beats', 'Lower under speech'];
+const controls = ['Normalize loudness', 'Measure', 'Reduce noise', 'Process again', 'Detect beats', 'Lower under speech'];
 const control = (x, name) => x.inspector.el.querySelector(`[role=switch][aria-label="${name}"]`) || [...x.inspector.el.querySelectorAll('button')].find(b => b.textContent.trim() === name);
 function setup() {
+  window.sibcutDesktop = {
+    isDesktop: true,
+    denoise: {
+      status: async () => ({ available: true, dir: '/m', model: 'd.onnx', sampleRate: 48000, missing: [] }),
+      getCached: async () => ({ found: false }),
+      process: async (payload) => ({ pcm: new Float32Array(payload.pcm.length), sampleRate: payload.sampleRate, channels: payload.channels, cached: false }),
+      cancel: async () => true,
+      onProgress: () => () => {},
+    },
+  };
   const p = fixture(), a = clip('audio', 0, 1), b = clip('audio', 2, 1);
   p.tracks.push(makeTrack('audio', { clips: [a, b] }));
   const store = new EditorStore(p), ctx = { store, library: {} };
@@ -68,7 +81,7 @@ it.each(['Normalize loudness', 'Measure'])('suppresses a late %s error after lea
   const x = setup(), btn = await start(x, name); x.inspector.showTab('speed'); work.fail(new Error('Obsolete audio read'));
   await vi.waitFor(() => expect(btn.disabled).toBe(false)); expect(document.body.textContent).not.toContain('Obsolete audio read');
 });
-it.each(['Measure', 'Learn noise again', 'Detect beats', 'Lower under speech'])('allows fresh %s analysis after cancellation, with undo and reopening', async name => {
+it.each(['Measure', 'Process again', 'Detect beats', 'Lower under speech'])('allows fresh %s analysis after cancellation, with undo and reopening', async name => {
   const x = setup(), old = await start(x, name); x.inspector.showTab('speed'); work.finish(); await vi.waitFor(() => expect(old.disabled).toBe(false));
   expect(x.store.history.undoStack).toHaveLength(0);
   x.inspector.showTab('audio'); work.delayed = false; const btn = control(x, name); btn.click();

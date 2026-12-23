@@ -5,6 +5,7 @@ import { createActions } from '../src/ui/actions.js';
 import { makeTrack, normalizeProject } from '../src/model/project.js';
 import { findClip } from '../src/model/timeline.js';
 import { fixture, clip } from './helpers.js';
+import { clearDenoisedCache } from '../src/media/dpdfnet.js';
 const work = vi.hoisted(() => ({ delayed: true, finish: null, fail: null }));
 vi.mock('../src/media/audio-analysis.js', async original => ({
   ...await original(),
@@ -17,12 +18,24 @@ vi.mock('../src/media/audio-analysis.js', async original => ({
 const inspectors = [];
 afterEach(() => {
   inspectors.splice(0).forEach(i => i.dispose());
+  clearDenoisedCache();
+  delete window.sibcutDesktop;
   document.querySelector('.toasts')?.replaceChildren(); document.body.replaceChildren();
   work.delayed = true; work.finish = work.fail = null; vi.restoreAllMocks();
 });
-const controls = ['Normalize loudness', 'Measure', 'Reduce noise', 'Learn noise again', 'Detect beats'];
+const controls = ['Normalize loudness', 'Measure', 'Reduce noise', 'Process again', 'Detect beats'];
 const control = (x, name) => x.inspector.el.querySelector(`[role=switch][aria-label="${name}"]`) || [...x.inspector.el.querySelectorAll('button')].find(b => b.textContent.trim() === name);
 function setup() {
+  window.sibcutDesktop = {
+    isDesktop: true,
+    denoise: {
+      status: async () => ({ available: true, dir: '/m', model: 'd.onnx', sampleRate: 48000, missing: [] }),
+      getCached: async () => ({ found: false }),
+      process: async (payload) => ({ pcm: new Float32Array(payload.pcm.length), sampleRate: payload.sampleRate, channels: payload.channels, cached: false }),
+      cancel: async () => true,
+      onProgress: () => () => {},
+    },
+  };
   const p = fixture(), a = clip('audio', 0, 1);
   p.tracks.push(makeTrack('audio', { clips: [a] }));
   const store = new EditorStore(p), ctx = { store, library: {} };

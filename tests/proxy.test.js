@@ -22,14 +22,14 @@ const flush = async (n = 4) => {
 };
 
 describe('proxy rules', () => {
-  it('reads and stores the project mode, auto by default', () => {
+  it('reads and stores the project mode, off by default', () => {
     const p = createProject();
-    expect(proxyMode(p)).toBe('auto');
-    expect(normalizeProxyMode('auto')).toBeUndefined();
+    expect(proxyMode(p)).toBe('off');
+    expect(normalizeProxyMode('off')).toBeUndefined();
     expect(normalizeProject({ ...p, settings: { ...p.settings, proxy: 'on' } }).settings.proxy).toBe('on');
-    expect(normalizeProject({ ...p, settings: { ...p.settings, proxy: 'off' } }).settings.proxy).toBe('off');
+    expect(normalizeProject({ ...p, settings: { ...p.settings, proxy: 'auto' } }).settings.proxy).toBe('auto');
     expect(normalizeProject({ ...p, settings: { ...p.settings, proxy: 'bogus' } }).settings).not.toHaveProperty('proxy');
-    expect(proxyMode({ settings: { proxy: 'bogus' } })).toBe('auto');
+    expect(proxyMode({ settings: { proxy: 'bogus' } })).toBe('off');
   });
 
   it('only proxies stored videos with a picture', () => {
@@ -40,10 +40,10 @@ describe('proxy rules', () => {
     expect(canProxy(normalizeAsset({ id: 'm', kind: 'audio', hash: 'x' }))).toBe(false);
   });
 
-  it('always wants a proxy for transport streams, which the preview can\'t play directly', () => {
+  it('always wants a proxy for transport streams when on, never in off or auto', () => {
     const mts = vid('t', { ext: 'mts', width: 1920, height: 1080, size: 5e6 });
     expect(heavyReason(mts)).toBe('format');
-    expect(wantsProxy(mts, 'auto')).toBe(true);
+    expect(wantsProxy(mts, 'auto')).toBe(false);
     expect(wantsProxy(vid('t', { ext: 'm2ts', width: 320, height: 240, size: 1e5 }), 'on')).toBe(true);
     expect(wantsProxy(mts, 'off')).toBe(false);
     expect(heavyReason(vid('a', { ext: '3gp', width: 1920, height: 1080, size: 5e6 }))).toBeNull();
@@ -68,11 +68,11 @@ describe('proxy rules', () => {
     expect(proxyWorthwhile(hd)).toBe(true);
     expect(proxyWorthwhile(small)).toBe(false);
     expect(proxyWorthwhile(vid('dense', { width: 1280, height: 720, size: 20e6 }))).toBe(true);
-    expect([big, hd, small].map((a) => wantsProxy(a, 'auto'))).toEqual([true, false, false]);
+    expect([big, hd, small].map((a) => wantsProxy(a, 'auto'))).toEqual([false, false, false]);
     expect([big, hd, small].map((a) => wantsProxy(a, 'on'))).toEqual([true, true, false]);
     expect([big, hd, small].map((a) => wantsProxy(a, 'off'))).toEqual([false, false, false]);
-    // Media that decoded slowly on this device gets one in auto too, but never when off.
-    expect(wantsProxy(hd, 'auto', { slow: true })).toBe(true);
+    // Auto-proxy is disabled even for slow media; explicit 'on' still makes one.
+    expect(wantsProxy(hd, 'auto', { slow: true })).toBe(false);
     expect(wantsProxy(small, 'on', { slow: true })).toBe(true);
     expect(wantsProxy(hd, 'off', { slow: true })).toBe(false);
   });
@@ -279,6 +279,7 @@ function managerSetup({ seed = {}, memory } = {}) {
 
 function projectWith(...assets) {
   const p = createProject();
+  p.settings.proxy = 'on';
   for (const a of assets) p.assets[a.id] = a;
   return p;
 }
@@ -289,15 +290,15 @@ describe('proxy manager', () => {
     await proxies.init();
     const big = vid('big');
     const big2 = vid('big2');
-    const hd = vid('hd', { width: 1920, height: 1080, size: 10e6 });
+    const small = vid('small', { width: 1280, height: 720, size: 5e6 });
     const events = [];
     proxies.on('change', (e) => events.push(e));
-    proxies.sync(projectWith(big, big2, hd));
+    proxies.sync(projectWith(big, big2, small));
     await flush();
     expect(generate).toHaveBeenCalledTimes(1);
     expect(proxies.status(big).state).toBe('generating');
     expect(proxies.status(big2).state).toBe('queued');
-    expect(proxies.status(hd).state).toBe('none');
+    expect(proxies.status(small).state).toBe('none');
     // It encodes from the original file.
     expect(library.mediaBlob).toHaveBeenCalledWith(big);
     generate.jobs[0].onProgress(0.4);
@@ -515,18 +516,24 @@ describe('proxy manager', () => {
     expect(proxies.isReady(a)).toBe(true);
   });
 
-  it('makes a proxy in auto for media the preview found slow', async () => {
+  it('does not auto-make a proxy in auto even for media the preview found slow', async () => {
     const memory = { value: null, get() { return this.value; }, set(v) { this.value = v; } };
     const { proxies, generate } = managerSetup({ memory });
     await proxies.init();
-    const hd = vid('hd', { width: 1920, height: 1080, size: 10e6 });
-    const p = projectWith(hd);
+    const small = vid('small', { width: 1280, height: 720, size: 5e6 });
+    const p = projectWith(small);
+    p.settings.proxy = 'auto';
     proxies.sync(p);
     await flush();
     expect(generate).not.toHaveBeenCalled();
-    expect(proxies.markSlow(hd)).toBe(true);
-    expect(proxies.markSlow(hd)).toBe(false);
-    expect(memory.value.slow).toEqual([hd.hash]);
+    expect(proxies.markSlow(small)).toBe(true);
+    expect(proxies.markSlow(small)).toBe(false);
+    expect(memory.value.slow).toEqual([small.hash]);
+    proxies.sync(p);
+    await flush();
+    expect(generate).not.toHaveBeenCalled();
+    // Explicit 'on' mode does make a proxy for media marked slow.
+    p.settings.proxy = 'on';
     proxies.sync(p);
     await flush();
     expect(generate).toHaveBeenCalledTimes(1);
@@ -553,6 +560,7 @@ describe('proxies stay out of exports', () => {
     const original = new Blob([new Uint8Array([1, 2, 3, 4, 5])], { type: 'video/mp4' });
     const asset = await lib.addMediaBlob({ kind: 'video', name: 'big.mp4', ext: 'mp4', mime: 'video/mp4', duration: s(4), width: 3840, height: 2160, hasAudio: true }, original);
     const project = createProject({ name: 'Heavy' });
+    project.settings.proxy = 'on';
     project.assets[asset.id] = asset;
     mainTrack(project).clips.push(makeClip('video', { assetId: asset.id, start: 0, duration: s(4) }));
     await lib.saveProject(project);

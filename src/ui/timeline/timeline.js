@@ -162,12 +162,33 @@ export function createTimeline(ctx) {
     chipDown: dragCtrl.chipDown,
   });
 
+  let lastPlayheadH = -1;
+  let lastAriaNow = '';
+  let lastAriaText = '';
+  let lastAriaAt = -Infinity;
+  const ARIA_INTERVAL_MS = 250; // ~4 Hz during playback
+
   function placePlayhead() {
     const t = store.time;
     playhead.style.transform = `translateX(${timeToX(t)}px)`;
-    playhead.style.height = `${contentH || 200}px`;
-    ruler.setAttribute('aria-valuenow', String(Math.round(t / US)));
-    ruler.setAttribute('aria-valuetext', timecode(t, store.fps));
+    const h = contentH || 200;
+    if (h !== lastPlayheadH) {
+      lastPlayheadH = h;
+      playhead.style.height = `${h}px`;
+    }
+    const now = performance.now();
+    if (player.playing && now - lastAriaAt < ARIA_INTERVAL_MS) return;
+    const valNow = String(Math.round(t / US));
+    const valText = timecode(t, store.fps);
+    if (valNow !== lastAriaNow) {
+      lastAriaNow = valNow;
+      ruler.setAttribute('aria-valuenow', valNow);
+    }
+    if (valText !== lastAriaText) {
+      lastAriaText = valText;
+      ruler.setAttribute('aria-valuetext', valText);
+    }
+    lastAriaAt = now;
   }
 
   // How far the playhead handle reaches right of the playhead line (measured once per resize).

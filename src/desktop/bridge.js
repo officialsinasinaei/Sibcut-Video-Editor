@@ -57,3 +57,46 @@ export function getDesktopModels() {
 export function getDesktopMatteCache() {
   return getDesktopBridge()?.matteCache ?? null;
 }
+
+export function getDesktopDenoise() {
+  return getDesktopBridge()?.denoise ?? null;
+}
+
+export async function getDesktopDiskFree(dirPath) {
+  const bridge = getDesktopBridge();
+  if (typeof bridge?.diskFree !== 'function') return null;
+  try {
+    const res = await bridge.diskFree(dirPath);
+    if (!res || !Number.isFinite(res.freeBytes) || !Number.isFinite(res.totalBytes)) return null;
+    return { freeBytes: res.freeBytes, totalBytes: res.totalBytes };
+  } catch {
+    return null;
+  }
+}
+
+export async function getDesktopThumbnail({ sourcePath, timeSec = 0, width = 320, height = 180 } = {}) {
+  const bridge = getDesktopBridge();
+  if (typeof bridge?.ffmpegThumb !== 'function' || !sourcePath) return null;
+  try {
+    const res = await bridge.ffmpegThumb({ sourcePath, timeSec, width, height });
+    if (!res) return null;
+    if (res instanceof Uint8Array) return res;
+    if (ArrayBuffer.isView(res)) return new Uint8Array(res.buffer, res.byteOffset, res.byteLength);
+    if (res instanceof ArrayBuffer || Object.prototype.toString.call(res) === '[object ArrayBuffer]') {
+      return new Uint8Array(res);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function requestCutoutWarmUp() {
+  const bridge = getDesktopBridge();
+  if (typeof bridge?.cutoutWarmUp !== 'function') return;
+  try {
+    await bridge.cutoutWarmUp();
+  } catch {
+    // Non-fatal: cutout initializes lazily on first inference.
+  }
+}

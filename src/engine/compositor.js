@@ -156,6 +156,11 @@ export class Compositor {
     this._vpH = -1;
     this._activeUnit = -1;
     this._bound2d = new Array(16).fill(undefined);
+    this._boundLut = null;
+    this._blendEnabled = null;
+    this._blendFunc = null;
+    this._flipY = null;
+    this._unpackAlign = null;
     if (canvas.addEventListener) {
       canvas.addEventListener('webglcontextlost', (e) => {
         e.preventDefault();
@@ -179,7 +184,47 @@ export class Compositor {
     this._vpW = -1;
     this._vpH = -1;
     this._activeUnit = -1;
+    this._boundLut = null;
+    this._blendEnabled = null;
+    this._blendFunc = null;
+    this._flipY = null;
+    this._unpackAlign = null;
     if (this._bound2d) this._bound2d.fill(undefined);
+  }
+
+  _setBlend(enabled) {
+    const on = Boolean(enabled);
+    if (this._blendEnabled === on) return;
+    this._blendEnabled = on;
+    const gl = this.gl;
+    if (on) gl.enable(gl.BLEND);
+    else gl.disable(gl.BLEND);
+  }
+
+  _setBlendFunc(src, dst) {
+    const cur = this._blendFunc;
+    if (cur && cur[0] === src && cur[1] === dst) return;
+    if (cur) { cur[0] = src; cur[1] = dst; }
+    else this._blendFunc = [src, dst];
+    this.gl.blendFunc(src, dst);
+  }
+
+  _setActiveUnit(unit) {
+    if (this._activeUnit === unit) return;
+    this._activeUnit = unit;
+    this.gl.activeTexture(this.gl.TEXTURE0 + unit);
+  }
+
+  _setPixelStore(flipY, unpackAlign) {
+    const gl = this.gl;
+    if (this._flipY !== flipY) {
+      this._flipY = flipY;
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flipY);
+    }
+    if (this._unpackAlign !== unpackAlign) {
+      this._unpackAlign = unpackAlign;
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, unpackAlign);
+    }
   }
 
   _init() {
@@ -195,6 +240,9 @@ export class Compositor {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    this._flipY = true;
+    this._unpackAlign = 4;
     this.curveTextures = new Map(); // curves key -> { tex, used }
     this.lutTextures = new Map(); // lut id -> { tex, version, used }
     // Placeholders so the lookup samplers always have a texture of their type on their unit.
@@ -205,22 +253,20 @@ export class Compositor {
 
   /** Upload with the 2D image unpack flags off (they are invalid for 3D and float arrays). */
   _rawUpload(fn) {
-    const gl = this.gl;
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    this._setPixelStore(false, 1);
     try {
       fn();
     } finally {
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      this._setPixelStore(true, 4);
     }
   }
 
   _floatTexture2D(data, width, tex = null) {
     const gl = this.gl;
     tex ||= gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + CURVES_UNIT);
+    this._setActiveUnit(CURVES_UNIT);
     gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (this._bound2d) this._bound2d[CURVES_UNIT] = tex;
     this._rawUpload(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, 1, 0, gl.RGBA, gl.FLOAT, data));
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -232,8 +278,9 @@ export class Compositor {
   _floatTexture3D(data, size, tex = null) {
     const gl = this.gl;
     tex ||= gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + LUT_UNIT);
+    this._setActiveUnit(LUT_UNIT);
     gl.bindTexture(gl.TEXTURE_3D, tex);
+    this._boundLut = tex;
     this._rawUpload(() => gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA16F, size, size, size, 0, gl.RGBA, gl.FLOAT, data));
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -245,22 +292,28 @@ export class Compositor {
 
   _bindLookups(curves, lut) {
     const gl = this.gl;
-    gl.activeTexture(gl.TEXTURE0 + CURVES_UNIT);
-    gl.bindTexture(gl.TEXTURE_2D, curves);
-    gl.activeTexture(gl.TEXTURE0 + LUT_UNIT);
-    gl.bindTexture(gl.TEXTURE_3D, lut);
-    gl.activeTexture(gl.TEXTURE0);
-    this._activeUnit = 0;
+    this._bindTex(CURVES_UNIT, curves);
+    if (this._boundLut !== lut) {
+      this._setActiveUnit(LUT_UNIT);
+      gl.bindTexture(gl.TEXTURE_3D, lut);
+      this._boundLut = lut;
+    }
+    this._setActiveUnit(0);
   }
 
-  /** Baked curves texture for a packed grade (cached by the curve points). */
+  /** Baked curves texture for a packed grade (cached by the curve points, O(1) LRU eviction). */
   _curvesTexture(ext) {
     let e = this.curveTextures.get(ext.curvesKey);
-    if (!e) {
+    if (e) {
+      // Move to most-recently-used tail in O(1).
+      this.curveTextures.delete(ext.curvesKey);
+      this.curveTextures.set(ext.curvesKey, e);
+    } else {
       if (this.curveTextures.size >= 32) {
-        const oldest = [...this.curveTextures.entries()].sort((a, b) => a[1].used - b[1].used)[0];
-        this.gl.deleteTexture(oldest[1].tex);
-        this.curveTextures.delete(oldest[0]);
+        const oldestKey = this.curveTextures.keys().next().value;
+        const oldest = this.curveTextures.get(oldestKey);
+        this.gl.deleteTexture(oldest.tex);
+        this.curveTextures.delete(oldestKey);
       }
       e = { tex: this._floatTexture2D(bakeCurves(ext.curves), 256), used: 0 };
       this.curveTextures.set(ext.curvesKey, e);
@@ -327,7 +380,10 @@ export class Compositor {
       gl.deleteTexture(t.tex);
     }
     const tex = gl.createTexture();
+    const unit = this._activeUnit >= 0 ? this._activeUnit : 0;
+    this._setActiveUnit(unit);
     gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (this._bound2d) this._bound2d[unit] = tex;
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -337,8 +393,6 @@ export class Compositor {
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
     this._boundFb = fb;
-    if (this._bound2d) this._bound2d.fill(undefined);
-    this._activeUnit = -1;
     t = { fb, tex, w, h };
     this.targets[name] = t;
     return t;
@@ -477,13 +531,9 @@ export class Compositor {
   _bindTex(unit, tex) {
     const bound = this._bound2d;
     if (bound && bound[unit] === tex) return;
-    const gl = this.gl;
-    if (this._activeUnit !== unit) {
-      this._activeUnit = unit;
-      gl.activeTexture(gl.TEXTURE0 + unit);
-    }
+    this._setActiveUnit(unit);
     if (bound) bound[unit] = tex;
-    gl.bindTexture(gl.TEXTURE_2D, tex);
+    this.gl.bindTexture(this.gl.TEXTURE_2D, tex);
   }
 
   _draw() {
@@ -517,14 +567,20 @@ export class Compositor {
       return out;
     }
     const gl = this.gl;
+    // cutout.js binds MATTE_UNIT (7) directly via gl.activeTexture before calling _texture.
+    const rawUnit = typeof info.unit === 'number'
+      ? info.unit
+      : (info.key?.startsWith?.('matte:') ? 7 : null);
+    const unit = rawUnit !== null ? rawUnit : (this._activeUnit >= 0 ? this._activeUnit : 0);
+    if (rawUnit === null) this._setActiveUnit(unit);
     let entry = this.textures.get(info.key);
     // A playing video is uploaded once per rendered frame, however often the frame draws it
     // (each motion blur sample, the blurred backdrop behind it, a transition's two sides).
     const needsUpload = !entry || (info.dynamic ? entry.uploaded !== this.frame : entry.version !== info.version);
     if (!entry) {
       const tex = gl.createTexture();
-      if (this._bound2d) this._bound2d.fill(undefined);
       gl.bindTexture(gl.TEXTURE_2D, tex);
+      if (this._bound2d) this._bound2d[unit] = tex;
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -532,23 +588,25 @@ export class Compositor {
       entry = { tex, version: null, w: 0, h: 0, srcW: 0, srcH: 0, used: 0 };
       this.textures.set(info.key, entry);
     }
-    if (needsUpload || (this._bound2d && this._bound2d[this._activeUnit] !== entry.tex)) {
-      if (this._bound2d) this._bound2d.fill(undefined);
+    if (needsUpload || (this._bound2d && this._bound2d[unit] !== entry.tex)) {
       gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+      if (this._bound2d) this._bound2d[unit] = entry.tex;
     }
     if (needsUpload) {
-      const srcW = info.source?.videoWidth || info.source?.naturalWidth || info.source?.displayWidth || info.source?.width || info.width || 0;
-      const srcH = info.source?.videoHeight || info.source?.naturalHeight || info.source?.displayHeight || info.source?.height || info.height || 0;
+      const src = info.source;
+      // Prefer displayWidth/displayHeight for WebCodecs VideoFrame (zero-copy GPU upload).
+      const srcW = src?.displayWidth || src?.videoWidth || src?.naturalWidth || src?.width || info.width || 0;
+      const srcH = src?.displayHeight || src?.videoHeight || src?.naturalHeight || src?.height || info.height || 0;
       try {
         if (entry.ok && srcW > 0 && entry.srcW === srcW && entry.srcH === srcH && typeof gl.texSubImage2D === 'function') {
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, info.source);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, src);
         } else {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, info.source);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
         }
         entry.version = info.version;
         entry.uploaded = this.frame;
-        entry.w = info.width;
-        entry.h = info.height;
+        entry.w = info.width || srcW;
+        entry.h = info.height || srcH;
         entry.srcW = srcW;
         entry.srcH = srcH;
         entry.ok = true;
@@ -757,9 +815,18 @@ export class Compositor {
       this._set(p, 'u_keySpill', ch.spill || 0);
     }
     bindLayerMask(this, p, layer, box);
+    const touchedMatte = Boolean(layer.kind === 'media' && layer.clip && (
+      layer.cutout || layer.retouch || layer.colorTarget ||
+      layer.faceShape || layer.hairColor || layer.bodyShape || layer.makeup
+    ));
     bindLayerMatte(this, p, layer, info);
-    if (this._bound2d) this._bound2d.fill(undefined);
-    this._activeUnit = -1;
+    if (touchedMatte) {
+      // cutout/face/body helpers bind on units 7+ via raw gl.activeTexture and leave unit 0 active.
+      this._activeUnit = 0;
+      this._flipY = null;
+      this._unpackAlign = null;
+      if (this._bound2d) this._bound2d[0] = undefined;
+    }
     this._bindTex(0, entry.tex);
     this._seti(p, 'u_tex', 0);
     gl.bindVertexArray(this.vao);
@@ -802,13 +869,12 @@ export class Compositor {
   }
 
   _blurInto(srcTex, a, b, radius) {
-    const gl = this.gl;
     const p = this._use(this._program('blur', FULL_VS, BLUR_FS));
     this._seti(p, 'u_tex', 0);
     let from = srcTex;
     for (let i = 0; i < 3; i++) {
       this._into(a);
-      gl.disable(gl.BLEND);
+      this._setBlend(false);
       this._bindTex(0, from);
       this._set(p, 'u_dir', radius / a.w, 0);
       this._fullPass(p);
@@ -849,7 +915,7 @@ export class Compositor {
     this._into(small);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.disable(gl.BLEND);
+    this._setBlend(false);
     const info = this.resolve(first);
     if (!info?.source) return;
     const W = this.projW;
@@ -867,18 +933,18 @@ export class Compositor {
     this._drawLayer(fake, time);
     const blurred = this._blurInto(small.tex, this._target('bgA', 0.25), this._target('bgB', 0.25), (1 + (bg.blur ?? 0.5) * 3) * this.pxScale);
     this._into(acc);
-    gl.disable(gl.BLEND);
+    this._setBlend(false);
     this._copy(blurred.tex);
   }
 
   _drawTransitionSide(target, layer, time) {
     const gl = this.gl;
     this._into(target);
-    gl.disable(gl.BLEND);
+    this._setBlend(false);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this._setBlend(true);
+    this._setBlendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     this._drawVisual(layer, time);
   }
 
@@ -901,19 +967,19 @@ export class Compositor {
         const mode = BLEND_MODE_INDEX[layer.blend] || 0;
         if (mode === 0) {
           this._into(acc);
-          gl.enable(gl.BLEND);
-          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          this._setBlend(true);
+          this._setBlendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
           this._drawVisual(layer, time);
         } else {
           const tmp = this._target('layer');
           this._into(tmp);
-          gl.disable(gl.BLEND);
+          this._setBlend(false);
           gl.clearColor(0, 0, 0, 0);
           gl.clear(gl.COLOR_BUFFER_BIT);
-          gl.enable(gl.BLEND);
-          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          this._setBlend(true);
+          this._setBlendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
           this._drawVisual(layer, time);
-          gl.disable(gl.BLEND);
+          this._setBlend(false);
           this._into(alt);
           const p = this._use(this._program('blend', FULL_VS, BLEND_FS));
           this._bindTex(0, acc.tex);
@@ -930,8 +996,8 @@ export class Compositor {
         this._drawTransitionSide(ta, layer.from, time);
         this._drawTransitionSide(tb, layer.to, time);
         this._into(acc);
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        this._setBlend(true);
+        this._setBlendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         const p = this._use(this._transitionProgram(layer.id));
         this._bindTex(0, ta.tex);
         this._bindTex(1, tb.tex);
@@ -943,7 +1009,7 @@ export class Compositor {
         this._fullPass(p);
       } else if (layer.kind === 'filter' || layer.kind === 'adjust') {
         this._into(alt);
-        gl.disable(gl.BLEND);
+        this._setBlend(false);
         const p = this._use(this._program('grade', FULL_VS, GRADE_FS));
         const g = layer.kind === 'filter'
           ? gradeParamsInto(
@@ -982,7 +1048,7 @@ export class Compositor {
     }
     // Present.
     this._into(null);
-    gl.disable(gl.BLEND);
+    this._setBlend(false);
     this._copy(acc.tex);
     this._gcTextures();
     return true;
