@@ -60,10 +60,27 @@ function resolveAppIcon() {
   return candidates.find((p) => fs.existsSync(p));
 }
 
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 function registerAppProtocol() {
   protocol.handle(APP_SCHEME, (request) => {
-    const url = new URL(request.url);
-    let relPath = decodeURIComponent(url.pathname || '/').replace(/^\/+/, '');
+    let url;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return new Response('Bad Request', { status: 400 });
+    }
+    const decoded = safeDecodeURIComponent(url.pathname || '/');
+    if (decoded === null) {
+      return new Response('Bad Request', { status: 400 });
+    }
+    let relPath = decoded.replace(/^\/+/, '');
     if (!relPath) relPath = 'index.html';
 
     let resolved = path.resolve(DIST_DIR, relPath);
@@ -96,7 +113,75 @@ let exportStreamManager = null;
 let cutoutController = null;
 let storageHandlers = null;
 let mediaHandlers = null;
+const activeFfmpegSessions = new Set();
+const windowCloseStates = new WeakMap();
+let nextCloseReqId = 0;
 const launchCoordinator = createLaunchCoordinator();
+
+function allowLaunchRequestPaths(request) {
+  for (const p of request?.mediaPaths || []) mediaHandlers?.allowPath?.(p);
+  if (request?.projectPath) storageHandlers?.allowProjectPath?.(request.projectPath);
+  for (const item of request?.items || []) {
+    if (item?.kind === 'project' && item.filePath) storageHandlers?.allowProjectPath?.(item.filePath);
+    else if (item?.kind === 'media' && item.filePath) mediaHandlers?.allowPath?.(item.filePath);
+  }
+}
+
+function getCloseState(win) {
+  if (!win) return null;
+  let state = windowCloseStates.get(win);
+  if (!state) {
+    state = {
+      hasGuard: false,
+      allowClose: false,
+      promptActive: false,
+      rendererGone: false,
+      pendingChecks: new Map(),
+      pendingSaves: new Map(),
+    };
+    windowCloseStates.set(win, state);
+  }
+  return state;
+}
+
+function clearPendingReplies(map) {
+  for (const entry of map.values()) {
+    clearTimeout(entry.timer);
+    entry.resolve(null);
+  }
+  map.clear();
+}
+
+function askRenderer(win, channel, pendingMap, timeoutMs) {
+  const state = getCloseState(win);
+  if (!state || !win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed() || state.rendererGone) {
+    return Promise.resolve(null);
+  }
+  const requestId = ++nextCloseReqId;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingMap.delete(requestId);
+      resolve(null);
+    }, timeoutMs);
+    pendingMap.set(requestId, { resolve, timer });
+    try {
+      win.webContents.send(channel, requestId);
+    } catch {
+      clearTimeout(timer);
+      pendingMap.delete(requestId);
+      resolve(null);
+    }
+  });
+}
+
+function resolvePendingReply(map, payload) {
+  const requestId = payload?.requestId;
+  const entry = map.get(requestId);
+  if (!entry) return;
+  map.delete(requestId);
+  clearTimeout(entry.timer);
+  entry.resolve(payload);
+}
 
 const MEDIA_STAT_CACHE_TTL_MS = 5000;
 const MEDIA_STAT_CACHE_MAX_ENTRIES = 256;
@@ -220,7 +305,12 @@ async function streamLocalFileResponse(filePath, request) {
 
 function registerMediaProtocol() {
   protocol.handle(MEDIA_SCHEME, (request) => {
-    const url = new URL(request.url);
+    let url;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return new Response('Bad Request', { status: 400 });
+    }
     if (url.hostname === 'local') {
       const filePath = url.searchParams.get('p');
       if (!filePath || !mediaHandlers?.isPathAllowed?.(filePath)) {
@@ -229,7 +319,11 @@ function registerMediaProtocol() {
       return streamLocalFileResponse(path.resolve(filePath), request);
     }
     if (url.hostname === 'storage') {
-      const parts = decodeURIComponent(url.pathname || '').replace(/^\/+/, '').split('/');
+      const decoded = safeDecodeURIComponent(url.pathname || '');
+      if (decoded === null) {
+        return new Response('Bad Request', { status: 400 });
+      }
+      const parts = decoded.replace(/^\/+/, '').split('/');
       const scope = parts.shift() || 'library';
       const relPath = parts.join('/');
       if (!relPath || !storageHandlers?.resolveScopedFile) {
@@ -334,6 +428,134 @@ function createMainWindow() {
     }
   });
 
+  const closeState = getCloseState(win);
+
+  win.webContents.on('render-process-gone', () => {
+    closeState.rendererGone = true;
+    clearPendingReplies(closeState.pendingChecks);
+    clearPendingReplies(closeState.pendingSaves);
+  });
+
+  win.webContents.on('will-prevent-unload', (event) => {
+    if (closeState.allowClose || closeState.rendererGone) {
+      event.preventDefault();
+      return;
+    }
+    const response = dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      title: 'Unsaved Changes',
+      message: 'You may have unsaved changes.',
+      detail: 'Are you sure you want to leave? Unsaved changes may be lost.',
+      buttons: ['Leave', 'Stay'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (response === 0) {
+      event.preventDefault();
+    }
+  });
+
+  win.on('close', (event) => {
+    if (closeState.allowClose || closeState.rendererGone || process.env.SIBCUT_SMOKE_CHECK === '1') {
+      return;
+    }
+    const mainExportActive = activeFfmpegSessions.size > 0 || Boolean(exportStreamManager?.hasActiveForWindow?.(win));
+    if (!closeState.hasGuard && !mainExportActive) {
+      return;
+    }
+    event.preventDefault();
+    if (closeState.promptActive) return;
+    closeState.promptActive = true;
+
+    (async () => {
+      try {
+        const rendererState = closeState.hasGuard
+          ? await askRenderer(win, 'sibcut:window-close-check', closeState.pendingChecks, 1500)
+          : null;
+        if (win.isDestroyed()) return;
+
+        const hasUnsaved = Boolean(
+          rendererState?.dirty || rendererState?.unsavedMedia > 0 || rendererState?.importing,
+        );
+        const activeWork = rendererState?.activeWork || (mainExportActive ? 'export' : null);
+        if (!hasUnsaved && !activeWork) {
+          closeState.allowClose = true;
+          win.close();
+          return;
+        }
+
+        if (hasUnsaved) {
+          const { response } = await dialog.showMessageBox(win, {
+            type: 'warning',
+            title: 'Unsaved Changes',
+            message: activeWork
+              ? `You have unsaved changes and an active ${activeWork}.`
+              : 'Do you want to save your changes before closing?',
+            detail: activeWork
+              ? `Closing now will stop the active ${activeWork}. Save your project first, close without saving, or cancel.`
+              : "Your changes will be lost if you don't save them.",
+            buttons: ['Save', "Don't Save", 'Cancel'],
+            defaultId: 0,
+            cancelId: 2,
+            noLink: true,
+          });
+          if (win.isDestroyed()) return;
+          if (response === 0) {
+            const saved = await askRenderer(win, 'sibcut:window-save-before-close', closeState.pendingSaves, 30_000);
+            if (win.isDestroyed()) return;
+            if (saved?.ok) {
+              closeState.allowClose = true;
+              win.close();
+              return;
+            }
+            const failRes = await dialog.showMessageBox(win, {
+              type: 'error',
+              title: "Couldn't Save Changes",
+              message: saved?.error || "Your changes couldn't be saved.",
+              detail: 'Close anyway and lose unsaved changes, or cancel to keep working.',
+              buttons: ['Cancel', 'Close Anyway'],
+              defaultId: 0,
+              cancelId: 0,
+              noLink: true,
+            });
+            if (failRes.response === 1 && !win.isDestroyed()) {
+              closeState.allowClose = true;
+              win.close();
+            }
+          } else if (response === 1) {
+            closeState.allowClose = true;
+            win.close();
+          }
+          return;
+        }
+
+        const article = /^[aeiou]/i.test(activeWork) ? 'An' : 'A';
+        const { response } = await dialog.showMessageBox(win, {
+          type: 'warning',
+          title: 'Work in Progress',
+          message: `${article} ${activeWork} is currently in progress.`,
+          detail: 'Closing Sibcut now will stop it.',
+          buttons: ['Cancel', 'Close Anyway'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        });
+        if (response === 1 && !win.isDestroyed()) {
+          closeState.allowClose = true;
+          win.close();
+        }
+      } catch {
+        if (!win.isDestroyed()) {
+          closeState.allowClose = true;
+          win.close();
+        }
+      } finally {
+        closeState.promptActive = false;
+      }
+    })();
+  });
+
   if (DEV_URL) {
     win.loadURL(DEV_URL);
   } else {
@@ -341,8 +563,12 @@ function createMainWindow() {
   }
 
   win.on('closed', () => {
+    clearPendingReplies(closeState.pendingChecks);
+    clearPendingReplies(closeState.pendingSaves);
+    activeFfmpegSessions.clear();
     ffmpegExportManager?.cancelAllForWindow(win).catch(() => {});
     exportStreamManager?.abortAllForWindow(win).catch(() => {});
+    storageHandlers?.abortAllStreams?.().catch(() => {});
     if (mainWindow === win) {
       mainWindow = null;
       launchCoordinator.resetRenderer();
@@ -374,6 +600,22 @@ function registerIpcHandlers() {
 
   ipcMain.handle('sibcut:window-is-maximized', (event) => {
     return Boolean(windowFrom(event)?.isMaximized());
+  });
+
+  ipcMain.handle('sibcut:window-set-close-guard', (event, active) => {
+    const win = windowFrom(event);
+    const state = getCloseState(win);
+    if (state) state.hasGuard = Boolean(active);
+  });
+
+  ipcMain.on('sibcut:window-close-check-reply', (event, payload) => {
+    const state = getCloseState(windowFrom(event));
+    if (state) resolvePendingReply(state.pendingChecks, payload);
+  });
+
+  ipcMain.on('sibcut:window-save-before-close-reply', (event, payload) => {
+    const state = getCloseState(windowFrom(event));
+    if (state) resolvePendingReply(state.pendingSaves, payload);
   });
 
   ipcMain.handle('sibcut:app-info', () => ({
@@ -434,21 +676,35 @@ function registerIpcHandlers() {
   storageHandlers = registerStorageIpc(ipcMain, {
     onProjectRead: (content) => allowProjectMediaPaths(mediaHandlers, content),
   });
-  ffmpegExportManager = registerFfmpegExportIpc({ ipcMain, app, dialog, BrowserWindow });
   exportStreamManager = registerExportStreamIpc({ ipcMain, BrowserWindow });
+  const ffmpegIpc = {
+    handle(channel, listener) {
+      return ipcMain.handle(channel, async (event, ...args) => {
+        try {
+          const res = await listener(event, ...args);
+          if (channel === 'sibcut:ffmpeg-save-dialog' && res && !res.canceled && res.filePath) {
+            exportStreamManager?.allowPath?.(res.filePath);
+          } else if (channel === 'sibcut:ffmpeg-start' && res?.sessionId) {
+            activeFfmpegSessions.add(res.sessionId);
+          }
+          return res;
+        } finally {
+          if ((channel === 'sibcut:ffmpeg-finish' || channel === 'sibcut:ffmpeg-cancel') && args[0]?.sessionId) {
+            activeFfmpegSessions.delete(args[0].sessionId);
+          }
+        }
+      });
+    },
+  };
+  ffmpegExportManager = registerFfmpegExportIpc({ ipcMain: ffmpegIpc, app, dialog, BrowserWindow });
   registerUpdaterIpc({ ipcMain, app, dialog, getMainWindow: () => mainWindow });
   cutoutController = registerCutoutIpc({ ipcMain, app });
-  let cutoutWarmUpPromise = null;
   ipcMain.handle('sibcut:cutout-warmup', async () => {
-    if (!cutoutWarmUpPromise) {
-      cutoutWarmUpPromise = cutoutController?.warmUp
-        ? Promise.resolve(cutoutController.warmUp()).catch((err) => {
-            cutoutWarmUpPromise = null;
-            console.warn('[main] deferred cutout warmup failed:', err?.message || String(err));
-          })
-        : Promise.resolve();
+    if (cutoutController?.warmUp) {
+      await cutoutController.warmUp().catch((err) => {
+        console.warn('[main] deferred cutout warmup failed:', err?.message || String(err));
+      });
     }
-    await cutoutWarmUpPromise;
   });
   registerDenoiseIpc({ ipcMain, app });
   registerMatteCacheIpc({ ipcMain, app });
@@ -470,7 +726,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle('sibcut:launch-consume-pending', () => {
     const pending = launchCoordinator.consumePending();
-    for (const p of pending?.mediaPaths || []) mediaHandlers?.allowPath?.(p);
+    allowLaunchRequestPaths(pending);
     return pending;
   });
 
@@ -521,7 +777,7 @@ if (!gotLock) {
       cwd: workingDirectory || process.cwd(),
     });
     launchCoordinator.dispatchOrQueue(parsed, (request) => {
-      for (const p of request?.mediaPaths || []) mediaHandlers?.allowPath?.(p);
+      allowLaunchRequestPaths(request);
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('sibcut:launch-open', request);
       }

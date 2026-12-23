@@ -70,11 +70,16 @@ export async function saveSibcutProjectFileAs(library, project, bridge = getDesk
   });
   if (!result || result.canceled || !result.filePath) return null;
 
-  project.filePath = result.filePath;
-  project.modified = Date.now();
-  await bridge.projectFiles.writeFile(result.filePath, serializeSibcutProject(project));
-  await library.saveProject(project, { syncFile: false });
-  return result.filePath;
+  const next = {
+    ...project,
+    filePath: result.filePath,
+    modified: Date.now(),
+  };
+  await bridge.projectFiles.writeFile(next.filePath, serializeSibcutProject(next));
+  await library.saveProject(next, { syncFile: false });
+  project.filePath = next.filePath;
+  project.modified = next.modified;
+  return next.filePath;
 }
 
 export function fileBaseName(filePath) {

@@ -452,3 +452,52 @@ it.each([false, true])('saves an import started during page-close uploads (overl
   expect((await library.openProject(p.id)).assets['late-upload-phase']).toBeTruthy();
   expect(library.flushUploads).toHaveBeenCalledTimes(2);
 });
+
+describe('desktop close guard hooks', () => {
+  afterEach(() => {
+    delete window.sibcutDesktop;
+  });
+
+  it('reports dirty/active work to desktop close checks, flushes on save, and cleans up on dispose', async () => {
+    let checkHandler = null;
+    let saveHandler = null;
+    const setCloseGuard = vi.fn();
+    window.sibcutDesktop = {
+      isDesktop: true,
+      window: {
+        setCloseGuard,
+        onCloseCheck: vi.fn((fn) => {
+          checkHandler = fn;
+          return () => { checkHandler = null; };
+        }),
+        onSaveBeforeClose: vi.fn((fn) => {
+          saveHandler = fn;
+          return () => { saveHandler = null; };
+        }),
+      },
+    };
+
+    await open();
+    expect(setCloseGuard).toHaveBeenCalledWith(true);
+    expect(checkHandler()).toEqual({ dirty: false, unsavedMedia: 0, importing: false, activeWork: null });
+
+    rename('Desktop close test');
+    const offBlocker = editor.registerCloseBlocker('export', () => true);
+    expect(checkHandler()).toMatchObject({ dirty: true, activeWork: 'export' });
+    offBlocker();
+    expect(checkHandler()).toMatchObject({ dirty: true, activeWork: null });
+
+    editor.ctx.recording = true;
+    expect(checkHandler()).toMatchObject({ activeWork: 'recording' });
+    editor.ctx.recording = false;
+
+    const saveRes = await saveHandler();
+    expect(saveRes).toEqual({ ok: true });
+    expect(editor.pageLeaving).toBe(true);
+
+    editor.dispose();
+    expect(checkHandler).toBeNull();
+    expect(saveHandler).toBeNull();
+    expect(setCloseGuard).toHaveBeenLastCalledWith(false);
+  });
+});

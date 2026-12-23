@@ -80,6 +80,21 @@ describe('electron/main.cjs fullscreen, async media I/O, and lazy cutout warmup'
     expect(preloadSrc).toContain("diskFree: (dirPath) => ipcRenderer.invoke('sibcut:disk-free', dirPath)");
     expect(preloadSrc).toContain("ffmpegThumb: (opts) => ipcRenderer.invoke('sibcut:ffmpeg-thumb', opts)");
     expect(preloadSrc).toContain("cutoutWarmUp: () => ipcRenderer.invoke('sibcut:cutout-warmup')");
+    expect(preloadSrc).toContain("setCloseGuard: (active) => ipcRenderer.invoke('sibcut:window-set-close-guard'");
+    expect(preloadSrc).toContain("onCloseCheck:");
+    expect(preloadSrc).toContain("onSaveBeforeClose:");
+  });
+
+  it('guards decodeURIComponent, intercepts close with Save/Dont Save/Cancel, aborts storage streams, and forwards allowlists', () => {
+    expect(mainSrc).toContain('function safeDecodeURIComponent');
+    expect(mainSrc).toContain("new Response('Bad Request', { status: 400 })");
+    expect(mainSrc).toContain("win.webContents.on('will-prevent-unload'");
+    expect(mainSrc).toContain("win.on('close'");
+    expect(mainSrc).toContain("buttons: ['Save', \"Don't Save\", 'Cancel']");
+    expect(mainSrc).toContain('storageHandlers?.abortAllStreams?.()');
+    expect(mainSrc).toContain('exportStreamManager?.allowPath?.(res.filePath)');
+    expect(mainSrc).toContain('storageHandlers?.allowProjectPath?.(request.projectPath)');
+    expect(mainSrc).not.toContain('let cutoutWarmUpPromise');
   });
 });
 

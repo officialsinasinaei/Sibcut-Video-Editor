@@ -463,8 +463,20 @@ function registerCutoutIpc({
     };
   });
 
+  let warmUpPromise = null;
+  function triggerWarmUp() {
+    if (!warmUpPromise) {
+      warmUpPromise = enqueue(() => warmUpSession(), { priority: 'background' }).catch((err) => {
+        warmUpPromise = null;
+        logger?.warn?.(`[cutout-ipc] deferred warmup failed: ${err?.message || String(err)}`);
+        throw err;
+      });
+    }
+    return warmUpPromise;
+  }
+
   ipcMain.handle('sibcut:cutout-warm', () => {
-    void enqueue(() => warmUpSession(), { priority: 'background' });
+    void triggerWarmUp().catch(() => {});
     return true;
   });
 
@@ -624,7 +636,7 @@ function registerCutoutIpc({
   });
 
   return {
-    warmUp: () => enqueue(() => warmUpSession(), { priority: 'background' }),
+    warmUp: triggerWarmUp,
     dispose: disposeAll,
     getStateStats: () => ({
       clipStateCount: clipStates.size,

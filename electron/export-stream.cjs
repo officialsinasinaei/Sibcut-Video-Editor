@@ -5,15 +5,33 @@ const { windowFrom, toBuffer, writeAll } = require('./ipc-utils.cjs');
 
 const MAX_CLOSED_PATHS = 32;
 
+function normalizePathKey(filePath, platform = process.platform) {
+  const resolved = path.resolve(filePath);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 /**
  * Creates IPC-compatible handlers for streaming WebCodecs/Mediabunny export
  * chunks directly to the Local Filesystem without buffering in RAM.
  */
 function createExportStreamHandlers(deps = {}) {
   const getWindow = deps.getWindow || ((event) => windowFrom(event, deps.BrowserWindow));
+  const platform = deps.platform || process.platform;
 
   const active = new Map();
   const closedPaths = new Map();
+  const allowedPaths = new Set();
+
+  function allowPath(outputPath) {
+    if (!outputPath || typeof outputPath !== 'string' || !path.isAbsolute(outputPath)) return false;
+    allowedPaths.add(normalizePathKey(outputPath, platform));
+    return true;
+  }
+
+  function isPathAllowed(outputPath) {
+    if (!outputPath || typeof outputPath !== 'string' || !path.isAbsolute(outputPath)) return false;
+    return allowedPaths.has(normalizePathKey(outputPath, platform));
+  }
 
   function rememberClosed(streamId, outputPath) {
     closedPaths.set(streamId, outputPath);
@@ -24,10 +42,16 @@ function createExportStreamHandlers(deps = {}) {
   }
 
   return {
+    allowPath,
+    isPathAllowed,
+
     async open(event, options = {}) {
       const outputPath = options?.outputPath;
       if (!outputPath || typeof outputPath !== 'string' || !path.isAbsolute(outputPath)) {
         throw new Error('Export outputPath must be an absolute path.');
+      }
+      if (!isPathAllowed(outputPath)) {
+        throw new Error('Export outputPath is not allowed.');
       }
       const resolved = path.resolve(outputPath);
       await fs.promises.mkdir(path.dirname(resolved), { recursive: true });
@@ -87,6 +111,14 @@ function createExportStreamHandlers(deps = {}) {
       }
     },
 
+    hasActiveForWindow(win) {
+      if (!win) return false;
+      for (const entry of active.values()) {
+        if (entry.windowId === win.id) return true;
+      }
+      return false;
+    },
+
     async abortAllForWindow(win) {
       if (!win) return;
       const targets = [...active.values()].filter((entry) => entry.windowId === win.id);
@@ -102,6 +134,9 @@ function registerExportStreamIpc({ ipcMain, BrowserWindow }) {
   ipcMain.handle('sibcut:export-stream-close', (event, payload) => handlers.close(event, payload));
   ipcMain.handle('sibcut:export-stream-abort', (event, payload) => handlers.abort(event, payload));
   return {
+    allowPath: (outputPath) => handlers.allowPath(outputPath),
+    isPathAllowed: (outputPath) => handlers.isPathAllowed(outputPath),
+    hasActiveForWindow: (win) => handlers.hasActiveForWindow(win),
     abortAllForWindow: (win) => handlers.abortAllForWindow(win),
   };
 }

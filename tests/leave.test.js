@@ -21,6 +21,13 @@ describe('confirmLeave', () => {
     button('Leave anyway').click();
     expect(await again).toBe(true);
   });
+
+  it('returns true without throwing or opening a dialog when nothing failed to save', async () => {
+    const library = { backend: { kind: 'local', isDesktop: true } };
+    expect(await confirmLeave(library, { edits: false, media: 0 })).toBe(true);
+    expect(await confirmLeave(library)).toBe(true);
+    expect(dialog()).toBeNull();
+  });
 });
 
 describe('finishUploads', () => {

@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { promisify } = require('node:util');
+const { atomicWriteFile } = require('./ipc-utils.cjs');
 
 const deflateAsync = promisify(zlib.deflate);
 const inflateAsync = promisify(zlib.inflate);
@@ -90,6 +91,8 @@ function registerMatteCacheIpc({
   const index = new Map();
   // Lazy per-key frame index (key -> Set<frameIdx>) so repeated hasFrames() calls stay O(n) in-memory.
   const frameSets = new Map();
+  // Serialize concurrent writes to the same frame file so Windows NTFS renames cannot collide with EPERM.
+  const activeWrites = new Map();
   let totalBytes = 0;
   let scanPromise = null;
   let pruneRunning = false;
@@ -230,36 +233,42 @@ function registerMatteCacheIpc({
     const compressed = await deflateAsync(view, { level: 1 });
     const packet = encodeFrame(view, width, height, compressed);
 
-    await fs.promises.mkdir(dir, { recursive: true });
-    let oldSize = 0;
+    const runWrite = async () => {
+      let oldSize = 0;
+      try {
+        const st = await fs.promises.stat(filePath);
+        if (st.isFile()) oldSize = st.size;
+      } catch {
+        // new frame
+      }
+
+      await atomicWriteFile(filePath, packet);
+
+      const delta = packet.byteLength - oldSize;
+      const prev = index.get(key) || { bytes: 0, lastAccess: 0 };
+      prev.bytes = Math.max(0, prev.bytes + delta);
+      prev.lastAccess = Date.now();
+      index.set(key, prev);
+      const knownSet = frameSets.get(key);
+      if (knownSet) knownSet.add(frameIdx);
+      totalBytes = Math.max(0, totalBytes + delta);
+
+      if (totalBytes > maxBytes) schedulePrune();
+
+      return { ok: true, compressedBytes: packet.byteLength, rawBytes: expected };
+    };
+
+    const prevWrite = activeWrites.get(filePath) || Promise.resolve();
+    const nextWrite = prevWrite.then(runWrite, runWrite);
+    const settled = nextWrite.catch(() => {});
+    activeWrites.set(filePath, settled);
     try {
-      const st = await fs.promises.stat(filePath);
-      if (st.isFile()) oldSize = st.size;
-    } catch {
-      // new frame
+      return await nextWrite;
+    } finally {
+      if (activeWrites.get(filePath) === settled) {
+        activeWrites.delete(filePath);
+      }
     }
-
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    await fs.promises.writeFile(tmpPath, packet);
-    try {
-      await fs.promises.rename(tmpPath, filePath);
-    } catch (err) {
-      await fs.promises.unlink(tmpPath).catch(() => {});
-      throw err;
-    }
-
-    const delta = packet.byteLength - oldSize;
-    const prev = index.get(key) || { bytes: 0, lastAccess: 0 };
-    prev.bytes = Math.max(0, prev.bytes + delta);
-    prev.lastAccess = Date.now();
-    index.set(key, prev);
-    const knownSet = frameSets.get(key);
-    if (knownSet) knownSet.add(frameIdx);
-    totalBytes = Math.max(0, totalBytes + delta);
-
-    if (totalBytes > maxBytes) schedulePrune();
-
-    return { ok: true, compressedBytes: packet.byteLength, rawBytes: expected };
   }
 
   async function hasFrames(key) {

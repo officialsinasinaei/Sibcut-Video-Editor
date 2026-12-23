@@ -88,7 +88,10 @@ describe('electron/media-ipc allowlist & FD-LRU cache', () => {
     expect((await handlers.statPaths(null, [mediaFile]))[0].exists).toBe(true);
   });
 
-  it('authorizes dropped native files via allowDropped and rejects directories, missing, or relative paths', async () => {
+  it('authorizes dropped native files via allowDropped asynchronously without statSync and rejects directories, missing, or relative paths', async () => {
+    const mediaIpcSrc = fs.readFileSync(path.resolve('electron/media-ipc.cjs'), 'utf8');
+    expect(mediaIpcSrc).not.toContain('fs.statSync');
+
     const file = path.join(tmpDir, 'dropped.mp4');
     const dir = path.join(tmpDir, 'subdir');
     const missing = path.join(tmpDir, 'ghost.mp4');
@@ -96,31 +99,41 @@ describe('electron/media-ipc allowlist & FD-LRU cache', () => {
     fs.mkdirSync(dir);
 
     const listeners = new Map();
+    const invoked = new Map();
     const ipcMain = {
-      handle: vi.fn(),
+      handle: vi.fn((channel, fn) => invoked.set(channel, fn)),
       on: vi.fn((channel, fn) => listeners.set(channel, fn)),
     };
     handlers = registerMediaIpc(ipcMain, { getWindow: () => ({}) });
 
     expect(listeners.has('sibcut:media-allow-dropped')).toBe(true);
-    const callSync = (p) => {
+    expect(invoked.has('sibcut:media-allow-dropped-async')).toBe(true);
+    const callSync = async (p) => {
       const event = { returnValue: undefined };
       listeners.get('sibcut:media-allow-dropped')(event, p);
+      if (event.returnValue === undefined) {
+        await vi.waitFor(() => expect(event.returnValue).toBeDefined());
+      }
       return event.returnValue;
     };
 
-    expect(callSync(dir)).toBe(false);
+    expect(await callSync(dir)).toBe(false);
     expect(handlers.isPathAllowed(dir)).toBe(false);
-    expect(callSync(missing)).toBe(false);
+    expect(await callSync(missing)).toBe(false);
     expect(handlers.isPathAllowed(missing)).toBe(false);
-    expect(callSync('relative/file.mp4')).toBe(false);
-    expect(callSync(null)).toBe(false);
-    expect(callSync('')).toBe(false);
+    expect(await callSync('relative/file.mp4')).toBe(false);
+    expect(await callSync(null)).toBe(false);
+    expect(await callSync('')).toBe(false);
 
-    expect(callSync(file)).toBe(true);
+    expect(await callSync(file)).toBe(true);
     expect(handlers.isPathAllowed(file)).toBe(true);
     expect((await handlers.statPaths(null, [file]))[0].exists).toBe(true);
     expect((await handlers.readFile(null, file, { start: 0, end: 5 })).byteLength).toBe(5);
+
+    const file2 = path.join(tmpDir, 'dropped-async.mp4');
+    fs.writeFileSync(file2, 'async-bytes');
+    expect(await invoked.get('sibcut:media-allow-dropped-async')(null, file2)).toBe(true);
+    expect(handlers.isPathAllowed(file2)).toBe(true);
   });
 
   it('reuses FileHandles for repeated range reads, evicts LRU beyond capacity, and closes on shutdown', async () => {
@@ -205,6 +218,95 @@ describe('electron/media-ipc allowlist & FD-LRU cache', () => {
     expect(handlers.handleCacheSize()).toBe(1);
     await vi.waitFor(() => expect(closeSpy).toHaveBeenCalledTimes(1), { timeout: 1000 });
     expect(handlers.handleCacheSize()).toBe(0);
+  });
+});
+
+describe('electron/storage-ipc allowlist & stream cleanup', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibcut-storage-sec-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it('rejects unallowed and non-.sibcut paths, normalizes case on win32, and grants paths from library metadata/dialogs', async () => {
+    const libDir = path.join(tmpDir, 'lib');
+    const cacheDir = path.join(tmpDir, 'cache');
+    const projPath = path.join(tmpDir, 'Projects', 'Demo.sibcut');
+    const badExtPath = path.join(tmpDir, 'Projects', 'secret.txt');
+    const savedMetaPath = path.join(tmpDir, 'Projects', 'Recent.sibcut');
+    fs.mkdirSync(path.dirname(projPath), { recursive: true });
+    fs.writeFileSync(savedMetaPath, '{"id":"r1"}');
+
+    const dlg = {
+      showOpenDialog: vi.fn(async () => ({ canceled: false, filePaths: [projPath] })),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: path.join(tmpDir, 'Projects', 'Saved') })),
+    };
+
+    const storage = createStorageHandlers({
+      dialog: dlg,
+      getWindow: () => ({}),
+      paths: { libraryDir: libDir, cacheDir },
+      platform: 'win32',
+    });
+
+    await expect(storage.writeProjectFile(null, projPath, '{}')).rejects.toThrow(/not allowed/i);
+    await expect(storage.readProjectFile(null, projPath)).rejects.toThrow(/not allowed/i);
+    await expect(storage.writeProjectFile(null, badExtPath, 'nope')).rejects.toThrow(/\.sibcut/i);
+    await expect(storage.readProjectFile(null, badExtPath)).rejects.toThrow(/\.sibcut/i);
+
+    // Non-.sibcut paths cannot be granted even via allowProjectPath.
+    expect(storage.allowProjectPath(badExtPath)).toBe(false);
+    expect(storage.isProjectPathAllowed(badExtPath)).toBe(false);
+
+    // saveProjectDialog appends .sibcut and grants the path (case-insensitive on win32).
+    const saved = await storage.saveProjectDialog(null, { suggestedName: 'Saved' });
+    expect(saved.filePath.endsWith('.sibcut')).toBe(true);
+    await storage.writeProjectFile(null, saved.filePath.toUpperCase(), '{"ok":true}');
+    expect(await storage.readProjectFile(null, saved.filePath.toLowerCase())).toBe('{"ok":true}');
+
+    // openProjectDialog grants the selected .sibcut path.
+    fs.writeFileSync(projPath, '{"id":"d1"}');
+    const opened = await storage.openProjectDialog(null);
+    expect(opened.canceled).toBe(false);
+    expect(storage.isProjectPathAllowed(projPath.toUpperCase())).toBe(true);
+
+    // Reading saved library metadata projects/<id>.json grants its filePath.
+    expect(storage.isProjectPathAllowed(savedMetaPath)).toBe(false);
+    await storage.writeText(null, 'library', 'projects/r1.json', JSON.stringify({ id: 'r1', filePath: savedMetaPath }));
+    expect(storage.isProjectPathAllowed(savedMetaPath)).toBe(false); // writeText alone must not grant
+    await storage.readText(null, 'library', 'projects/r1.json');
+    expect(storage.isProjectPathAllowed(savedMetaPath)).toBe(true);
+    expect(await storage.readProjectFile(null, savedMetaPath)).toBe('{"id":"r1"}');
+  });
+
+  it('cleans up .part-* files on closeStream rename failure and on abortAllStreams()', async () => {
+    const libDir = path.join(tmpDir, 'lib');
+    const cacheDir = path.join(tmpDir, 'cache');
+    const storage = createStorageHandlers({ paths: { libraryDir: libDir, cacheDir } });
+
+    const { streamId } = await storage.openStream(null, 'library', 'media/locked.mp4');
+    await storage.writeStream(null, { streamId, data: new Uint8Array([1, 2, 3]), position: 0 });
+    const mediaDir = path.join(libDir, 'media');
+    expect(fs.readdirSync(mediaDir).some((n) => n.startsWith('locked.mp4.part-'))).toBe(true);
+
+    const renameSpy = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(Object.assign(new Error('EBUSY'), { code: 'EBUSY' }));
+    await expect(storage.closeStream(null, { streamId })).rejects.toThrow('EBUSY');
+    renameSpy.mockRestore();
+    expect(fs.readdirSync(mediaDir).some((n) => n.includes('.part-'))).toBe(false);
+
+    const s1 = await storage.openStream(null, 'library', 'media/a.mp4');
+    const s2 = await storage.openStream(null, 'cache', 'proxies/b.mp4');
+    await storage.writeStream(null, { streamId: s1.streamId, data: new Uint8Array([9]), position: 0 });
+    await storage.writeStream(null, { streamId: s2.streamId, data: new Uint8Array([8]), position: 0 });
+    await storage.abortAllStreams();
+
+    expect(fs.readdirSync(mediaDir).some((n) => n.includes('.part-'))).toBe(false);
+    expect(fs.readdirSync(path.join(cacheDir, 'proxies')).some((n) => n.includes('.part-'))).toBe(false);
   });
 });
 

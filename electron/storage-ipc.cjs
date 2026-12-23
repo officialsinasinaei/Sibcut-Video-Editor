@@ -35,12 +35,63 @@ function resolveScopedPath(baseDir, relPath) {
   return resolved;
 }
 
+function normalizePathKey(filePath, platform = process.platform) {
+  const resolved = path.resolve(filePath);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isSibcutProjectPath(filePath) {
+  return path.extname(String(filePath || '')).toLowerCase() === '.sibcut';
+}
+
 function createStorageHandlers(deps = {}) {
   const dlg = deps.dialog || dialog;
   const getWindow = deps.getWindow || ((event) => windowFrom(event, BrowserWindow));
   const onProjectRead = typeof deps.onProjectRead === 'function' ? deps.onProjectRead : null;
+  const platform = deps.platform || process.platform;
   const paths = () => resolveSibcutPaths(deps.paths);
   const streams = new Map();
+  const allowedProjectPaths = new Set();
+
+  const allowProjectPath = (filePath) => {
+    if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) return false;
+    if (!isSibcutProjectPath(filePath)) return false;
+    allowedProjectPaths.add(normalizePathKey(filePath, platform));
+    return true;
+  };
+
+  const isProjectPathAllowed = (filePath) => {
+    if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) return false;
+    if (!isSibcutProjectPath(filePath)) return false;
+    return allowedProjectPaths.has(normalizePathKey(filePath, platform));
+  };
+
+  const allowProjectFilePathFromMetadata = (raw) => {
+    if (!raw) return;
+    let obj = raw;
+    if (typeof raw === 'string') {
+      try {
+        obj = JSON.parse(raw);
+      } catch {
+        return;
+      }
+    }
+    if (obj && typeof obj === 'object' && typeof obj.filePath === 'string') {
+      allowProjectPath(obj.filePath);
+    }
+  };
+
+  const assertAllowedProjectPath = (filePath) => {
+    if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
+      throw new Error('Project file path must be an absolute path.');
+    }
+    if (!isSibcutProjectPath(filePath)) {
+      throw new Error('Project file path must have a .sibcut extension.');
+    }
+    if (!isProjectPathAllowed(filePath)) {
+      throw new Error('Project file path is not allowed.');
+    }
+  };
 
   const scopeRoot = (scope) => {
     const p = paths();
@@ -52,13 +103,16 @@ function createStorageHandlers(deps = {}) {
   return {
     getPaths: () => paths(),
     resolveScopedFile: (scope, relPath) => resolveScopedPath(scopeRoot(scope), relPath),
+    allowProjectPath,
+    isProjectPathAllowed,
 
     async readText(_event, scope, relPath) {
       const target = resolveScopedPath(scopeRoot(scope), relPath);
       try {
         const text = await fs.promises.readFile(target, 'utf8');
-        if (onProjectRead && (!scope || scope === 'library') && /^projects\/[^/]+\.json$/i.test(String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, ''))) {
-          onProjectRead(text);
+        if ((!scope || scope === 'library') && /^projects\/[^/]+\.json$/i.test(String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, ''))) {
+          allowProjectFilePathFromMetadata(text);
+          onProjectRead?.(text);
         }
         return text;
       } catch (err) {
@@ -120,8 +174,16 @@ function createStorageHandlers(deps = {}) {
       const entry = streams.get(streamId);
       if (!entry) return null;
       streams.delete(streamId);
-      await entry.handle.close();
-      await fs.promises.rename(entry.partPath, entry.target);
+      let handleClosed = false;
+      try {
+        await entry.handle.close();
+        handleClosed = true;
+        await fs.promises.rename(entry.partPath, entry.target);
+      } catch (err) {
+        if (!handleClosed) await entry.handle.close().catch(() => {});
+        await fs.promises.rm(entry.partPath, { force: true }).catch(() => {});
+        throw err;
+      }
       const st = await fs.promises.stat(entry.target);
       return { size: st.size };
     },
@@ -133,6 +195,15 @@ function createStorageHandlers(deps = {}) {
       streams.delete(streamId);
       await entry.handle.close().catch(() => {});
       await fs.promises.rm(entry.partPath, { force: true }).catch(() => {});
+    },
+
+    async abortAllStreams() {
+      const entries = [...streams.values()];
+      streams.clear();
+      await Promise.all(entries.map(async (entry) => {
+        await entry.handle.close().catch(() => {});
+        await fs.promises.rm(entry.partPath, { force: true }).catch(() => {});
+      }));
     },
 
     async urlFor(_event, scope, relPath) {
@@ -196,6 +267,7 @@ function createStorageHandlers(deps = {}) {
         return { canceled: true };
       }
       const filePath = res.filePaths[0];
+      allowProjectPath(filePath);
       const content = await fs.promises.readFile(filePath, 'utf8');
       onProjectRead?.(content);
       return { canceled: false, filePath, content };
@@ -216,23 +288,20 @@ function createStorageHandlers(deps = {}) {
       if (!filePath.toLowerCase().endsWith('.sibcut')) {
         filePath = `${filePath}.sibcut`;
       }
+      allowProjectPath(filePath);
       return { canceled: false, filePath };
     },
 
     async writeProjectFile(_event, filePath, content) {
-      if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
-        throw new Error('Project file path must be an absolute path.');
-      }
-      await atomicWriteFile(filePath, String(content ?? ''), 'utf8');
+      assertAllowedProjectPath(filePath);
+      await atomicWriteFile(path.resolve(filePath), String(content ?? ''), 'utf8');
       return { filePath };
     },
 
     async readProjectFile(_event, filePath) {
-      if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
-        throw new Error('Project file path must be an absolute path.');
-      }
+      assertAllowedProjectPath(filePath);
       try {
-        const content = await fs.promises.readFile(filePath, 'utf8');
+        const content = await fs.promises.readFile(path.resolve(filePath), 'utf8');
         onProjectRead?.(content);
         return content;
       } catch (err) {

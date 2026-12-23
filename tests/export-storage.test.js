@@ -162,17 +162,26 @@ describe('Desktop export stream IPC (electron/export-stream.cjs)', () => {
     return dir;
   }
 
-  it('rejects missing or relative outputPath', async () => {
+  it('rejects missing, relative, or unallowed outputPath and normalizes case on win32', async () => {
     const { createExportStreamHandlers } = require('../electron/export-stream.cjs');
-    const handlers = createExportStreamHandlers();
+    const handlers = createExportStreamHandlers({ platform: 'win32' });
     await expect(handlers.open(null, {})).rejects.toThrow(/absolute path/i);
     await expect(handlers.open(null, { outputPath: 'relative/out.mp4' })).rejects.toThrow(/absolute path/i);
+
+    const blocked = path.join(makeTempDir(), 'blocked.mp4');
+    await expect(handlers.open(null, { outputPath: blocked })).rejects.toThrow(/not allowed/i);
+
+    const allowed = path.join(makeTempDir(), 'MixedCase.mp4');
+    expect(handlers.allowPath(allowed)).toBe(true);
+    expect(handlers.isPathAllowed(allowed.toUpperCase())).toBe(true);
+    expect(handlers.isPathAllowed(allowed.toLowerCase())).toBe(true);
   });
 
   it('writes positioned chunks to disk and closes the file handle', async () => {
     const { createExportStreamHandlers } = require('../electron/export-stream.cjs');
     const handlers = createExportStreamHandlers();
     const outPath = path.join(makeTempDir(), 'nested', 'out.mp4');
+    handlers.allowPath(outPath);
     const { streamId } = await handlers.open(null, { outputPath: outPath });
 
     await handlers.write(null, { streamId, data: new Uint8Array([1, 2, 3, 4]), position: 0 });
@@ -189,6 +198,7 @@ describe('Desktop export stream IPC (electron/export-stream.cjs)', () => {
     const { createExportStreamHandlers } = require('../electron/export-stream.cjs');
     const handlers = createExportStreamHandlers();
     const outPath = path.join(makeTempDir(), 'partial.mp4');
+    handlers.allowPath(outPath);
     const { streamId } = await handlers.open(null, { outputPath: outPath });
 
     await handlers.write(null, { streamId, data: new Uint8Array([1, 2, 3, 4]), position: 0 });
@@ -209,11 +219,16 @@ describe('Desktop export stream IPC (electron/export-stream.cjs)', () => {
     const manager = registerExportStreamIpc({ ipcMain, BrowserWindow });
 
     const outPath = path.join(makeTempDir(), 'window-close.webm');
+    await expect(registered.get('sibcut:export-stream-open')({ sender: { id: 99 } }, { outputPath: outPath })).rejects.toThrow(/not allowed/i);
+    manager.allowPath(outPath);
+    expect(manager.hasActiveForWindow(win)).toBe(false);
     const { streamId } = await registered.get('sibcut:export-stream-open')({ sender: { id: 99 } }, { outputPath: outPath });
+    expect(manager.hasActiveForWindow(win)).toBe(true);
     await registered.get('sibcut:export-stream-write')(null, { streamId, data: new Uint8Array([7, 7, 7]), position: 0 });
     expect(fs.existsSync(outPath)).toBe(true);
 
     await manager.abortAllForWindow(win);
+    expect(manager.hasActiveForWindow(win)).toBe(false);
     expect(fs.existsSync(outPath)).toBe(false);
     expect([...registered.keys()]).toEqual([
       'sibcut:export-stream-open',
@@ -247,7 +262,10 @@ describe('Desktop StreamTarget in exporter.js', () => {
     const { createExportStreamHandlers } = require('../electron/export-stream.cjs');
     const handlers = createExportStreamHandlers();
     const exportStream = {
-      open: vi.fn((opts) => handlers.open(null, opts)),
+      open: vi.fn((opts) => {
+        if (opts?.outputPath) handlers.allowPath(opts.outputPath);
+        return handlers.open(null, opts);
+      }),
       write: vi.fn((streamId, data, position) => handlers.write(null, { streamId, data, position })),
       close: vi.fn((streamId) => handlers.close(null, { streamId })),
       abort: vi.fn((streamId) => handlers.abort(null, { streamId })),

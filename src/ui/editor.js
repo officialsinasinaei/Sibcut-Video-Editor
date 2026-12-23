@@ -3,7 +3,7 @@
  * timeline, with resizable splits, global shortcuts and autosave.
  */
 import { h, announce, clamp } from '../lib/dom.js';
-import { appTitle, isDesktop, getDesktopProjectFiles } from '../desktop/bridge.js';
+import { appTitle, isDesktop, getDesktopBridge, getDesktopProjectFiles } from '../desktop/bridge.js';
 import { openSibcutProjectFile, saveSibcutProjectFileAs, fileBaseName } from '../storage/desktop-project.js';
 import { appIcon } from '../lib/icons.js';
 import { shortcutLabel } from '../lib/shortcuts.js';
@@ -226,6 +226,35 @@ export class Editor {
       }
     };
     window.addEventListener('beforeunload', this._onUnload);
+    const desktopWin = getDesktopBridge()?.window;
+    if (desktopWin?.onCloseCheck && desktopWin?.onSaveBeforeClose) {
+      this._desktopWin = desktopWin;
+      this._offCloseCheck = desktopWin.onCloseCheck(() => ({
+        dirty: Boolean(store.dirty),
+        unsavedMedia: Number(library.unsavedMedia) || 0,
+        importing: Boolean(ctx.imports?.size),
+        activeWork: this._detectActiveWork(),
+      }));
+      this._offSaveBeforeClose = desktopWin.onSaveBeforeClose(async () => {
+        try {
+          this.ctx.player?.pause();
+          while (this.ctx.imports?.size) await Promise.allSettled([...this.ctx.imports]);
+          await this.saver.flush();
+          const mediaLeft = await finishUploads(this.library);
+          if (this.store.dirty || this.ctx.imports?.size) {
+            return { ok: false, error: 'Some changes are still unsaved.' };
+          }
+          if (mediaLeft > 0) {
+            return { ok: false, error: `${mediaLeft} media file${mediaLeft === 1 ? '' : 's'} couldn't be saved.` };
+          }
+          this.pageLeaving = true;
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, error: err?.message || "Couldn't save your changes." };
+        }
+      });
+      desktopWin.setCloseGuard?.(true);
+    }
     ctx.playerView.mounted?.();
     ctx.timeline.mounted?.();
     const appName = appTitle();
@@ -619,10 +648,37 @@ export class Editor {
     }
   }
 
+  registerCloseBlocker(label, fn) {
+    if (typeof fn !== 'function') return () => {};
+    const entry = { label: String(label || 'work'), fn };
+    (this._closeBlockers ||= new Set()).add(entry);
+    return () => this._closeBlockers?.delete(entry);
+  }
+
+  _detectActiveWork() {
+    if (this._closeBlockers) {
+      for (const entry of this._closeBlockers) {
+        try {
+          if (entry.fn()) return entry.label;
+        } catch {
+          // Ignore faulty blocker checks so closing never hangs.
+        }
+      }
+    }
+    if (this.ctx.recording) return 'recording';
+    if (document.querySelector('dialog[open] .export-running')) return 'export';
+    if (document.querySelector('dialog[open] .vo-record[aria-pressed="true"]')) return 'recording';
+    return null;
+  }
+
   dispose() {
     // Leaving disposes the editor, and the next screen disposes the view it replaces: once is enough.
     if (this._disposed) return;
     this._disposed = true;
+    this._offCloseCheck?.();
+    this._offSaveBeforeClose?.();
+    this._desktopWin?.setCloseGuard?.(false);
+    this._closeBlockers?.clear();
     this._frameDialogLifetime?.abort();
     this._fitObserver?.disconnect();
     this._offTheme?.();

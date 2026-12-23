@@ -20,6 +20,41 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
       ipcRenderer.on('sibcut:window-maximized', listener);
       return () => ipcRenderer.removeListener('sibcut:window-maximized', listener);
     },
+    setCloseGuard: (active) => ipcRenderer.invoke('sibcut:window-set-close-guard', Boolean(active)),
+    onCloseCheck: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = async (_event, requestId) => {
+        let state = { dirty: false, unsavedMedia: 0, importing: false, activeWork: null };
+        try {
+          const res = await callback();
+          if (res && typeof res === 'object') state = { ...state, ...res };
+        } catch {
+          // Fall back to default state on guard errors so closing never hangs.
+        }
+        ipcRenderer.send('sibcut:window-close-check-reply', { requestId, ...state });
+      };
+      ipcRenderer.on('sibcut:window-close-check', listener);
+      return () => ipcRenderer.removeListener('sibcut:window-close-check', listener);
+    },
+    onSaveBeforeClose: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = async (_event, requestId) => {
+        let result = { ok: false, error: 'Save handler failed.' };
+        try {
+          const res = await callback();
+          if (res && typeof res === 'object') {
+            result = { ok: Boolean(res.ok), ...(res.error ? { error: String(res.error) } : {}) };
+          } else {
+            result = { ok: Boolean(res) };
+          }
+        } catch (err) {
+          result = { ok: false, error: err?.message || String(err) };
+        }
+        ipcRenderer.send('sibcut:window-save-before-close-reply', { requestId, ...result });
+      };
+      ipcRenderer.on('sibcut:window-save-before-close', listener);
+      return () => ipcRenderer.removeListener('sibcut:window-save-before-close', listener);
+    },
   }),
   app: Object.freeze({
     getInfo: () => ipcRenderer.invoke('sibcut:app-info'),
@@ -68,6 +103,15 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
         const filePath = webUtils?.getPathForFile?.(file) || '';
         if (!filePath) return null;
         return ipcRenderer.sendSync('sibcut:media-allow-dropped', filePath) ? filePath : null;
+      } catch {
+        return null;
+      }
+    },
+    getPathForFileAsync: async (file) => {
+      try {
+        const filePath = webUtils?.getPathForFile?.(file) || '';
+        if (!filePath) return null;
+        return (await ipcRenderer.invoke('sibcut:media-allow-dropped-async', filePath)) ? filePath : null;
       } catch {
         return null;
       }

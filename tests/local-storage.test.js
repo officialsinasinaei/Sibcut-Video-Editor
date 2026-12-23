@@ -227,4 +227,37 @@ describe('Local-First Windows StorageBackend & .sibcut flows', () => {
     home.dispose();
     root.remove();
   });
+
+  it('does not mutate project.filePath or project.modified when Save As writeFile or saveProject fails', async () => {
+    const library = new Library(desktopBackend(bridge, 'library'), {
+      coverCache: desktopBackend(bridge, 'cache'),
+    });
+    const project = createProject({ name: 'Rollback Test' });
+    project.filePath = path.join(projectsDir, 'Original.sibcut');
+    project.modified = 12345;
+    handlers.allowProjectPath(project.filePath);
+    await library.saveProject(project);
+
+    const newPath = path.join(projectsDir, 'NewTarget.sibcut');
+    const failingWriteBridge = {
+      projectFiles: {
+        saveDialog: vi.fn(async () => ({ canceled: false, filePath: newPath })),
+        writeFile: vi.fn(async () => { throw new Error('EACCES'); }),
+      },
+    };
+    await expect(saveSibcutProjectFileAs(library, project, failingWriteBridge)).rejects.toThrow('EACCES');
+    expect(project.filePath).toBe(path.join(projectsDir, 'Original.sibcut'));
+    expect(project.modified).toBe(12345);
+
+    const okWriteBridge = {
+      projectFiles: {
+        saveDialog: vi.fn(async () => ({ canceled: false, filePath: newPath })),
+        writeFile: vi.fn(async () => ({ filePath: newPath })),
+      },
+    };
+    vi.spyOn(library, 'saveProject').mockRejectedValueOnce(new Error('INDEX_FAIL'));
+    await expect(saveSibcutProjectFileAs(library, project, okWriteBridge)).rejects.toThrow('INDEX_FAIL');
+    expect(project.filePath).toBe(path.join(projectsDir, 'Original.sibcut'));
+    expect(project.modified).toBe(12345);
+  });
 });

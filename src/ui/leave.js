@@ -9,9 +9,10 @@ import { confirmDialog, toast } from './dialog.js';
  * Ask whether to leave anyway. edits: the latest edits couldn't be saved;
  * media: how many media files aren't stored. Resolves true to leave.
  */
-export function confirmLeave(library, { edits = false, media = 0 }) {
+export function confirmLeave(library, { edits = false, media = 0 } = {}) {
   const where = library.backend.isDesktop ? 'on this device' : 'in local storage';
   const what = [edits ? 'your latest changes' : null, media ? `${media} media file${media === 1 ? '' : 's'}` : null].filter(Boolean).join(' and ');
+  if (!what) return Promise.resolve(true);
   const answer = confirmDialog({
     title: "Couldn't save your changes",
     message: `${what[0].toUpperCase()}${what.slice(1)} couldn't be saved ${where}. If you leave now, ${!edits && media === 1 ? 'it' : 'they'} will be lost. Stay to keep trying.`,

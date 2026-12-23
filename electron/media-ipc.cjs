@@ -249,11 +249,11 @@ function createMediaHandlers(deps = {}) {
     }
   }
 
-  function allowDropped(filePath) {
+  async function allowDropped(filePath) {
     if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) return false;
     const resolved = path.resolve(filePath);
     try {
-      const st = fs.statSync(resolved);
+      const st = await fs.promises.stat(resolved);
       if (!st.isFile()) return false;
       allowedPaths.add(resolved);
       return true;
@@ -357,9 +357,17 @@ function registerMediaIpc(ipcMain, deps = {}) {
   ipcMain.handle('sibcut:media-read', h.readFile);
   ipcMain.handle('sibcut:media-fingerprint', h.fingerprintPath);
   ipcMain.handle('sibcut:media-url', h.urlForPath);
+  ipcMain.handle('sibcut:media-allow-dropped-async', (_event, filePath) => h.allowDropped(filePath));
   if (typeof ipcMain.on === 'function') {
     ipcMain.on('sibcut:media-allow-dropped', (event, filePath) => {
-      event.returnValue = h.allowDropped(filePath);
+      if (!filePath || typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
+        event.returnValue = false;
+        return;
+      }
+      void h.allowDropped(filePath).then(
+        (ok) => { event.returnValue = Boolean(ok); },
+        () => { event.returnValue = false; },
+      );
     });
   }
   return h;

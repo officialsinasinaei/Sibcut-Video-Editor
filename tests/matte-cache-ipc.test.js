@@ -116,4 +116,23 @@ describe('electron/matte-cache-ipc.cjs', () => {
     expect((await ctrl.getStats()).totalBytes).toBe(0);
     expect((await ctrl.getStats()).entryCount).toBe(0);
   });
+
+  it('writes frames atomically via atomicWriteFile without colliding temp files', async () => {
+    const src = fs.readFileSync(path.resolve('electron/matte-cache-ipc.cjs'), 'utf8');
+    expect(src).toContain('atomicWriteFile');
+    expect(src).not.toContain('${filePath}.${process.pid}.${Date.now()}.tmp');
+
+    const ipc = createFakeIpc();
+    const ctrl = registerMatteCacheIpc({ ipcMain: ipc, cacheRoot: tmpDir });
+    const key = 'concurrent__m__p';
+    const writes = Array.from({ length: 8 }, (_, i) => {
+      const m = new Uint8Array(16 * 16).fill(i * 20);
+      return ctrl.writeFrame(key, 0, m, 16, 16);
+    });
+    const results = await Promise.all(writes);
+    expect(results.every((r) => r.ok)).toBe(true);
+    const files = fs.readdirSync(path.join(tmpDir, key));
+    expect(files).toEqual(['0.bin']);
+    expect(await ctrl.readFrame(key, 0)).toBeTruthy();
+  });
 });
