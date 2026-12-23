@@ -670,7 +670,7 @@ describe('Farsi / RTL captions', () => {
       const multi = multiView({ store, actions: ctx.actions });
       document.body.append(multi.el);
       const multiFontBtn = multi.el.querySelector('.font-button');
-      const multiSize = [...multi.el.querySelectorAll('input[type=range]')].find((i) => Number(i.max) === 200);
+      const multiSize = [...multi.el.querySelectorAll('input[type=range]')].find((i) => Number(i.max) === 300);
       expect(multiFontBtn).toBeTruthy();
       expect(multiSize).toBeTruthy();
       multiFontBtn.click();
