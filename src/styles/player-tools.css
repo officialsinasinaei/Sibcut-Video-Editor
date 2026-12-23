@@ -649,3 +649,96 @@
     animation: none;
   }
 }
+
+/* Retouch Before/After compare & split-wipe overlay (view-only). */
+.retouch-compare-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.retouch-compare-overlay[hidden] {
+  display: none;
+}
+
+.retouch-split-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.retouch-split-line:focus-visible .retouch-split-handle {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.retouch-split-handle {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(18, 18, 22, 0.84);
+  color: #fff;
+  border: 1.5px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+}
+
+.retouch-split-line.dragging .retouch-split-handle {
+  background: var(--accent);
+  border-color: #fff;
+}
+
+.retouch-split-tag {
+  position: absolute;
+  top: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.68);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.retouch-split-tag.before {
+  left: 10px;
+}
+
+.retouch-split-tag.after {
+  right: 10px;
+}
+
+.retouch-compare-badge {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.76);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 600;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.retouch-compare-badge[hidden] {
+  display: none;
+}

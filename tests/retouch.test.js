@@ -343,9 +343,9 @@ describe('retouch panel', () => {
     expect(clip().retouch).toMatchObject({ blemishes: 60 });
     expect(faceModelReady).toHaveBeenCalled();
     segment('Makeup');
-    const hex = field('Lip shade').querySelector('.hex-input');
-    hex.value = '#7a2f4a';
-    hex.dispatchEvent(new Event('change', { bubbles: true }));
+    const custom = env.el.querySelector('[aria-label="Lip color custom color"]');
+    custom.value = '#7a2f4a';
+    custom.dispatchEvent(new Event('change', { bubbles: true }));
     expect(clip().retouch).toMatchObject({ blemishes: 60, lips: 50, lipColor: '#7a2f4a' });
     segment('Face');
     env.el.querySelector('[aria-label="Reset Skin"]').click();
@@ -356,12 +356,12 @@ describe('retouch panel', () => {
   it('reshapes faces, picks which faces, and resets', () => {
     drag('Slimmer face', -40);
     expect(clip().faceShape).toEqual({ slim: -40, eyes: 0, nose: 0, smile: 0, chin: 0, faces: 'all' });
-    [...env.el.querySelectorAll('[role=radio]')].find((b) => b.textContent === 'Largest face').click();
+    [...field('Which faces').querySelectorAll('[role=radio]')].find((b) => b.textContent === 'Largest face').click();
     expect(clip().faceShape.faces).toBe('largest');
     drag('Eye size', 25);
     expect(clip().faceShape).toMatchObject({ slim: -40, eyes: 25, faces: 'largest' });
     env.el.querySelector('[aria-label="Reset Face shape"]').click();
-    expect(clip().faceShape).toBeUndefined();
+    expect(clip().faceShape).toEqual({ slim: 0, eyes: 0, nose: 0, smile: 0, chin: 0, faces: 'largest' });
     env.store.undo();
     expect(clip().faceShape.eyes).toBe(25);
   });
@@ -379,7 +379,7 @@ describe('retouch panel', () => {
     expect(clip().bodyShape).toMatchObject({ waist: 30, shoulders: -20, legs: 45, people: 'largest' });
     expect(tabs()[1].querySelector('.retouch-seg-dot').hidden).toBe(false);
     env.el.querySelector('[aria-label="Reset Body shape"]').click();
-    expect(clip().bodyShape).toBeUndefined();
+    expect(clip().bodyShape).toEqual({ slim: 0, waist: 0, legs: 0, head: 0, shoulders: 0, arms: 0, people: 'largest' });
     env.store.undo();
     expect(clip().bodyShape.legs).toBe(45);
   });
@@ -429,7 +429,7 @@ describe('retouch panel', () => {
     expect(document.activeElement).toBe(sw.at(-1));
     expect(clip().retouch.lipColor).toBe(LIP_SWATCHES.at(-1).color);
     segment('Hair');
-    const hair = [...env.el.querySelectorAll('.hair-swatches [role=radio]')];
+    const hair = [...env.el.querySelectorAll('.retouch-swatch-group [role=radio]')];
     expect(hair.filter((b) => b.tabIndex === 0)).toEqual([hair[0]]);
     hair[0].focus();
     hair[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));

@@ -11,31 +11,87 @@ import { faceModelReady, faceModelState, faceModelError } from '../../media/face
 import { hairModelReady, hairModelState, hairModelError } from '../../media/hair-segmenter.js';
 import { poseModelReady, poseModelState, poseModelError } from '../../media/pose-landmarks.js';
 
-const MODELS = [
-  [segmenterState, segmenterError, ready],
-  [faceModelState, faceModelError, faceModelReady],
-  [hairModelState, hairModelError, hairModelReady],
-  [poseModelState, poseModelError, poseModelReady],
-];
+const MODELS = {
+  segmenter: [segmenterState, segmenterError, ready],
+  face: [faceModelState, faceModelError, faceModelReady],
+  hair: [hairModelState, hairModelError, hairModelReady],
+  pose: [poseModelState, poseModelError, poseModelReady],
+};
 
-/** Load again every people model whose load failed. */
-export function retryPeopleModels() {
-  for (const [state, , load] of MODELS) if (state() === 'failed') load({ retry: true });
+/** Rewrite generic cutout error copy when displayed inside Skin Retouch. */
+export function retouchModelMessage(modelKey, rawMessage) {
+  const msg = String(rawMessage || '');
+  if (!msg) return '';
+  if (modelKey === 'segmenter') {
+    return msg
+      .replace(/^Cutout requires\b/i, 'Skin retouch requires')
+      .replace(/^Cutout could not start\b/i, 'Skin retouch could not start');
+  }
+  return msg;
 }
 
-/** { el, text, set(message) }: Try again shows while the message is a model's load error. */
-export function modelStatusLine() {
+/** Load again failed people models (scoped to `keys` when provided, else all failed models). */
+export function retryPeopleModels(keys = null) {
+  const list = Array.isArray(keys) && keys.length ? keys.filter((k) => k in MODELS) : Object.keys(MODELS);
+  for (const key of list) {
+    const [state, , load] = MODELS[key];
+    if (state() === 'failed') load({ retry: true });
+  }
+}
+
+/**
+ * { el, text, set(messageOrEntries) }:
+ * Accepts either a plain status string (legacy) or an array of
+ * `{ model, state, error, loading }` entries so multiple models can report
+ * loading and error states simultaneously without masking each other.
+ */
+export function modelStatusLine({ models = null, rewrite = null } = {}) {
+  const spinner = h('span.model-status-spinner', { 'aria-hidden': 'true', hidden: true });
   const text = h('p.asset-hint.cutout-status', { role: 'status' });
   const again = h('button.btn.small', { type: 'button', hidden: true }, icon('reset', 14), 'Try again');
-  again.addEventListener('click', () => retryPeopleModels());
-  const el = h('div.model-status', text, again);
+  let failedKeys = [];
+  again.addEventListener('click', () => retryPeopleModels(failedKeys.length ? failedKeys : models));
+  const el = h('div.model-status', h('div.model-status-row', spinner, text), again);
+
+  const fmt = (key, msg) => (rewrite ? rewrite(key, msg) : msg);
+
   return {
     el,
     text,
-    set(message) {
-      text.textContent = message || '';
+    set(input) {
+      if (Array.isArray(input)) {
+        const errors = [];
+        const loading = [];
+        failedKeys = [];
+        for (const item of input) {
+          if (!item) continue;
+          if (item.state === 'failed') {
+            failedKeys.push(item.model);
+            const msg = fmt(item.model, item.error || 'Model could not load.');
+            if (msg && !errors.includes(msg)) errors.push(msg);
+          } else if (item.state === 'loading' && item.loading) {
+            if (!loading.includes(item.loading)) loading.push(item.loading);
+          }
+        }
+        const parts = [...errors, ...loading];
+        const msg = parts.join(' ');
+        text.textContent = msg;
+        text.hidden = !msg;
+        spinner.hidden = loading.length === 0;
+        again.hidden = failedKeys.length === 0;
+        el.classList.toggle('is-error', errors.length > 0);
+        el.hidden = !msg;
+        return;
+      }
+      const message = String(input || '');
+      failedKeys = Object.entries(MODELS)
+        .filter(([k, [state, error]]) => (!models || models.includes(k)) && state() === 'failed' && (error() === message || fmt(k, error()) === message))
+        .map(([k]) => k);
+      text.textContent = message;
       text.hidden = !message;
-      again.hidden = !message || !MODELS.some(([state, error]) => state() === 'failed' && error() === message);
+      spinner.hidden = true;
+      again.hidden = !message || failedKeys.length === 0;
+      el.classList.toggle('is-error', failedKeys.length > 0);
       el.hidden = !message;
     },
   };

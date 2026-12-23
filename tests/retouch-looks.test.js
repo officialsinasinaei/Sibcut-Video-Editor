@@ -39,18 +39,35 @@ describe('applying looks', () => {
     expect(clip.makeup.eyeshadow).toBe(40);
   });
 
-  it('keeps which faces and people the clip works on, and its hair color', () => {
-    const clip = { faceShape: { slim: 40, eyes: 0, nose: 0, smile: 0, chin: 0, faces: 'largest' }, bodyShape: { slim: 0, waist: 0, legs: 0, head: 0, shoulders: 0, arms: 0, people: 'largest' }, hairColor: { color: '#112233', strength: 60 } };
+  it('keeps which faces and people the clip works on, and replaces hair color consistently', () => {
+    const clip = {
+      faceShape: { slim: 40, eyes: 0, nose: 0, smile: 0, chin: 0, faces: 'largest' },
+      bodyShape: { slim: 0, waist: 0, legs: 0, head: 0, shoulders: 0, arms: 0, people: 'largest' },
+      hairColor: { color: '#112233', strength: 60, faces: 'largest' },
+    };
     applyLook(clip, look('athletic'));
     expect(clip.bodyShape.people).toBe('largest');
     expect(clip.faceShape).toEqual({ slim: 0, eyes: 0, nose: 0, smile: 0, chin: 0, faces: 'largest' });
-    expect(clip.hairColor).toEqual({ color: '#112233', strength: 60 });
+    expect(clip.hairColor).toEqual({ color: '#8a3b1f', strength: 0, faces: 'largest' });
+    expect(lookMatches(clip, look('athletic'))).toBe(true);
     applyLook(clip, null);
     expect(clip.retouch).toBeUndefined();
     expect(clip.makeup).toBeUndefined();
     expect(clip.bodyShape.people).toBe('largest');
-    expect(clip.hairColor.strength).toBe(60);
+    expect(clip.hairColor.strength).toBe(0);
+    expect(clip.hairColor.faces).toBe('largest');
     expect(hasRetouch(clip)).toBe(false);
+  });
+
+  it('treats hair-only clips as having retouch and never matching None', () => {
+    const clip = { hairColor: { color: '#6a4aa8', strength: 70 } };
+    expect(hasRetouch(clip)).toBe(true);
+    expect(lookMatches(clip, null)).toBe(false);
+    const hairOnlyLook = normalizeLook({ id: 'hair1', name: 'Violet', values: lookFromClip(clip) });
+    expect(lookMatches(clip, hairOnlyLook)).toBe(true);
+    applyLook(clip, look('natural'));
+    expect(clip.hairColor).toBeUndefined();
+    expect(lookMatches(clip, look('natural'))).toBe(true);
   });
 
   it('knows which look a clip shows', () => {
@@ -102,7 +119,8 @@ describe('your looks', () => {
     const b = saveLook('', clip);
     expect(b.name).toBe('My look');
     expect(userLooks().map((l) => l.name)).toEqual(['My look', 'Morning']);
-    renameLook(a.id, 'Daylight');
+    expect(renameLook(a.id, 'Daylight')).toBe(true);
+    expect(renameLook(a.id, '   ')).toBe(false);
     expect(userLooks().find((l) => l.id === a.id).name).toBe('Daylight');
     removeLook(b.id);
     expect(userLooks().map((l) => l.id)).toEqual([a.id]);

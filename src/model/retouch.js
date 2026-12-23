@@ -4,16 +4,25 @@
  * clip.retouch (Skin), each 0..100. Applied in the layer shader to skin
  * tones on people (the person matte from engine/cutout.js keeps it off
  * skin-colored backgrounds such as sand or wood):
- *  - smooth:   edge-preserving smoothing of skin texture
- *  - even:     evens out blotchy color across the skin
- *  - brighten: lifts the light on skin
- *  - sharpen:  crisper detail everywhere except skin (eyes, hair, brows)
+ *  - smooth:       edge-preserving smoothing of skin texture
+ *  - even:         evens out blotchy color across the skin
+ *  - brighten:     lifts the light on skin
+ *  - sharpen:      crisper detail everywhere except skin (eyes, hair, brows)
+ *  - porePreserve: keeps fine skin texture while smoothing (optional)
  * and fixes placed by the face landmarks (engine/face-render.js), stored only
  * when set:
- *  - blemishes:   fills small dark or red spots on the face
- *  - darkCircles: lifts the shadow under the eyes
- *  - teeth:       whitens teeth (less yellow, a little brighter)
- *  - lips:        tints the lips toward lipColor
+ *  - blemishes:    fills small dark or red spots on the face
+ *  - darkCircles:  lifts the shadow under the eyes
+ *  - teeth:        whitens teeth (less yellow, a little brighter)
+ *  - lips:         tints the lips toward lipColor
+ *  - eyeWhiten:    brightens eye whites gently
+ *  - eyeSparkle:   adds subtle eye catchlight/contrast
+ * plus global controls (stored only when non-default):
+ *  - master:       0..100 overall intensity multiplier (default 100)
+ *  - bypass:       { all?, skin?, faceShape?, bodyShape?, makeup?, hair? }
+ *  - target:       'all' | 'largest' (default fallback for face tools)
+ *  - skinTarget:   'all' | 'largest' (skin fixes target override)
+ *  - makeupTarget: 'all' | 'largest' (makeup & lip target override)
  *
  * clip.faceShape (Face): slim, eyes, nose, smile, chin, each -100..100, a
  * gentle warp around the face landmarks; faces: 'all' or 'largest'.
@@ -28,13 +37,17 @@
  * with the skin fixes in clip.retouch (lips, lipColor), where projects have
  * always kept it; the panel shows it with the makeup.
  *
- * clip.hairColor (Hair): { color, strength 0..100 }, recolors hair found by
- * the hair matte around each face while keeping its light and dark strands.
+ * clip.hairColor (Hair): { color, strength 0..100, shine?, rootFeather?,
+ * faces? }, recolors hair found by the hair matte around each face while
+ * keeping its light and dark strands.
  *
  * Looks (model/retouch-looks.js) set several of these at once.
  */
 export const RETOUCH_KEYS = ['smooth', 'even', 'brighten', 'sharpen'];
 export const SKIN_FIX_KEYS = ['blemishes', 'darkCircles', 'teeth', 'lips'];
+export const EYE_FIX_KEYS = Object.freeze(['eyeWhiten', 'eyeSparkle']);
+export const BYPASS_KEYS = Object.freeze(['all', 'skin', 'faceShape', 'bodyShape', 'makeup', 'hair']);
+export const RETOUCH_TARGET_KEYS = Object.freeze(['target', 'skinTarget', 'makeupTarget']);
 export const RETOUCH_DEFAULT = Object.freeze({ smooth: 40, even: 20, brighten: 10, sharpen: 0 });
 export const LIP_COLOR_DEFAULT = '#b8434e';
 
@@ -108,12 +121,54 @@ const num = (v, d) => (Number.isFinite(+v) && v !== null && v !== '' ? +v : d);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const hex = (v) => (/^#[0-9a-f]{6}$/i.test(String(v)) ? String(v).toLowerCase() : null);
 
+/** Clean bypass flags, returning an object with only true flags or undefined. */
+export function normalizeBypass(b) {
+  if (!b || typeof b !== 'object') return undefined;
+  const out = {};
+  let any = false;
+  for (const k of BYPASS_KEYS) {
+    if (b[k] === true) {
+      out[k] = true;
+      any = true;
+    }
+  }
+  return any ? out : undefined;
+}
+
+/** Whether retouch (or one of its sections) is bypassed on a clip's retouch object. */
+export function isRetouchBypassed(r, part = null) {
+  if (!r?.bypass || typeof r.bypass !== 'object') return false;
+  if (r.bypass.all === true) return true;
+  return Boolean(part && r.bypass[part] === true);
+}
+
+/** Master retouch intensity as a 0..1 multiplier (defaults to 1 when unset). */
+export function retouchMaster(r) {
+  if (r?.master === undefined || r?.master === null || r?.master === '') return 1;
+  return clamp(num(r.master, 100), 0, 100) / 100;
+}
+
 export function normalizeRetouch(r) {
   const out = {};
   for (const k of RETOUCH_KEYS) out[k] = clamp(num(r?.[k], 0), 0, 100);
   for (const k of SKIN_FIX_KEYS) {
     const v = clamp(num(r?.[k], 0), 0, 100);
     if (v > 0) out[k] = v;
+  }
+  const pore = clamp(num(r?.porePreserve, 0), 0, 100);
+  if (pore > 0) out.porePreserve = pore;
+  for (const k of EYE_FIX_KEYS) {
+    const v = clamp(num(r?.[k], 0), 0, 100);
+    if (v > 0) out[k] = v;
+  }
+  if (r?.master !== undefined && r?.master !== null && r?.master !== '') {
+    const m = clamp(num(r.master, 100), 0, 100);
+    if (m !== 100) out.master = m;
+  }
+  const bypass = normalizeBypass(r?.bypass);
+  if (bypass) out.bypass = bypass;
+  for (const k of RETOUCH_TARGET_KEYS) {
+    if (r?.[k] === 'largest') out[k] = 'largest';
   }
   const lip = hex(r?.lipColor);
   if (lip || out.lips) out.lipColor = lip || LIP_COLOR_DEFAULT;
@@ -132,6 +187,27 @@ export function skinFixAmounts(r) {
   if (!r) return null;
   const v = SKIN_FIX_KEYS.map((k) => clamp((r[k] || 0) / 100, 0, 1));
   return v.some((x) => x > 0) ? v : null;
+}
+
+/** Shader amounts (0..1) of eye whitening and eye sparkle, or null when both are off. */
+export function eyeFixAmounts(r) {
+  if (!r) return null;
+  const v = EYE_FIX_KEYS.map((k) => clamp((r[k] || 0) / 100, 0, 1));
+  return v.some((x) => x > 0) ? v : null;
+}
+
+/** Whether any face-placed skin/eye fix (excluding lip color) is active. */
+export function skinFixNoLipsOn(r) {
+  if (!r) return false;
+  return ['blemishes', 'darkCircles', 'teeth', ...EYE_FIX_KEYS].some((k) => (r[k] || 0) > 0);
+}
+
+/** Resolved 'all' | 'largest' target for a face-based retouch tool. */
+export function retouchTargetFor(r, section = 'target') {
+  if (section === 'skinTarget' && r?.skinTarget === 'largest') return 'largest';
+  if (section === 'makeupTarget' && r?.makeupTarget === 'largest') return 'largest';
+  if (r?.target === 'largest') return 'largest';
+  return 'all';
 }
 
 export function normalizeFaceShape(f) {
@@ -198,7 +274,16 @@ export function makeupAmounts(m) {
 }
 
 export function normalizeHairColor(hc) {
-  return { color: hex(hc?.color) || HAIR_COLOR_DEFAULT.color, strength: clamp(num(hc?.strength, 0), 0, 100) };
+  const out = {
+    color: hex(hc?.color) || HAIR_COLOR_DEFAULT.color,
+    strength: clamp(num(hc?.strength, 0), 0, 100),
+  };
+  const shine = clamp(num(hc?.shine, 0), 0, 100);
+  if (shine > 0) out.shine = shine;
+  const rootFeather = clamp(num(hc?.rootFeather, 0), 0, 100);
+  if (rootFeather > 0) out.rootFeather = rootFeather;
+  if (hc?.faces === 'largest') out.faces = 'largest';
+  return out;
 }
 
 export const hairColorOn = (hc) => Boolean(hc && hc.strength > 0 && hex(hc.color));
@@ -208,7 +293,7 @@ export function faceModelsFor(clip) {
   if (!clip || clip.disabled) return { face: false, hair: false, pose: false };
   const hair = hairColorOn(clip.hairColor);
   return {
-    face: Boolean(hair || skinFixAmounts(clip.retouch) || faceShapeAmounts(clip.faceShape) || makeupAmounts(clip.makeup)),
+    face: Boolean(hair || skinFixAmounts(clip.retouch) || eyeFixAmounts(clip.retouch) || faceShapeAmounts(clip.faceShape) || makeupAmounts(clip.makeup)),
     hair,
     pose: Boolean(bodyShapeAmounts(clip.bodyShape)),
   };

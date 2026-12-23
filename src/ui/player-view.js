@@ -100,6 +100,21 @@ export function createPlayerView(ctx) {
   );
   // Guides sit above the transform overlay so they can be grabbed.
   const guidesHost = h('div.player-guides-host', guidesLayer);
+  // Retouch Before/After compare & split-wipe overlay (view-only, never persisted).
+  const splitLabelBefore = h('span.retouch-split-tag.before', 'Before');
+  const splitLabelAfter = h('span.retouch-split-tag.after', 'After');
+  const splitHandle = h('div.retouch-split-handle', { 'aria-hidden': 'true' }, icon('moveH', 14));
+  const splitLine = h('div.retouch-split-line', {
+    role: 'slider',
+    tabindex: '0',
+    'aria-label': 'Before and after split position',
+    'aria-valuemin': '0',
+    'aria-valuemax': '100',
+    'aria-valuenow': '50',
+  }, splitHandle);
+  const compareOverlay = h('div.retouch-compare-overlay', { hidden: true }, splitLabelBefore, splitLabelAfter, splitLine);
+  const compareBadge = h('div.retouch-compare-badge', { hidden: true, role: 'status', 'aria-live': 'polite' }, 'Before (original)');
+  guidesHost.append(compareOverlay);
   const stage = h('div.player-stage', {
     tabindex: '0',
     role: 'group',
@@ -108,7 +123,7 @@ export function createPlayerView(ctx) {
     // No data-own-arrows: arrows nudge a selected clip (the keydown handler below
     // stops them), and otherwise step frames as anywhere else.
     'data-space-plays': '',
-  }, frame, decor, overlay, guidesHost, rulerTop, rulerLeft, rulerCorner, zoomBadge, bufferingPill, cutoutPill, contextLostBanner);
+  }, frame, decor, overlay, guidesHost, rulerTop, rulerLeft, rulerCorner, zoomBadge, compareBadge, bufferingPill, cutoutPill, contextLostBanner);
   const unsupported = player.supported ? null : h('div.player-unsupported', icon('alert', 24), h('p', 'Preview needs WebGL2, which this browser does not provide.'));
   if (unsupported) stage.append(unsupported);
 
@@ -662,6 +677,129 @@ export function createPlayerView(ctx) {
     e.preventDefault();
     exitPseudoFullscreen();
   };
+  // --- Retouch Before/After compare & split wipe (view-only) -------------
+  let retouchCompareState = null; // { bypass: boolean, split: number | null } | null
+  let compareHeldBefore = null;
+  let compareHoldingKey = false;
+  const compareListeners = new Set();
+
+  const normalizeCompare = (next) => {
+    if (!next || typeof next !== 'object') return null;
+    const bypass = Boolean(next.bypass);
+    const hasSplit = typeof next.split === 'number' && Number.isFinite(next.split);
+    const split = hasSplit ? clamp(next.split, 0.02, 0.98) : null;
+    if (!bypass && split === null) return null;
+    return { bypass, split };
+  };
+
+  const renderRetouchCompare = () => {
+    const st = retouchCompareState;
+    const showSplit = Boolean(st && st.split !== null && !st.bypass);
+    compareOverlay.hidden = !showSplit;
+    compareBadge.hidden = !(st && st.bypass);
+    if (showSplit) {
+      const pct = st.split * 100;
+      splitLine.style.left = `${pct}%`;
+      splitLine.setAttribute('aria-valuenow', String(Math.round(pct)));
+    }
+  };
+
+  const setRetouchCompare = (next) => {
+    retouchCompareState = normalizeCompare(next);
+    if (player && typeof player === 'object') {
+      player.retouchCompare = retouchCompareState ? { ...retouchCompareState } : null;
+      player.invalidate?.();
+    }
+    renderRetouchCompare();
+    compareListeners.forEach((fn) => fn(retouchCompareState ? { ...retouchCompareState } : null));
+  };
+
+  const getRetouchCompare = () => (retouchCompareState ? { ...retouchCompareState } : null);
+  const onRetouchCompare = (fn) => {
+    compareListeners.add(fn);
+    return () => compareListeners.delete(fn);
+  };
+  if (player && typeof player === 'object') {
+    player.setRetouchCompare = setRetouchCompare;
+    player.getRetouchCompare = getRetouchCompare;
+    player.onRetouchCompare = onRetouchCompare;
+    player.retouchCompare = null;
+  }
+
+  splitLine.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    e.stopPropagation();
+    splitLine.setPointerCapture?.(e.pointerId);
+    splitLine.classList.add('dragging');
+    const updateFromClientX = (clientX) => {
+      const r = compareOverlay.getBoundingClientRect();
+      if (!r.width) return;
+      setRetouchCompare({ bypass: false, split: (clientX - r.left) / r.width });
+    };
+    updateFromClientX(e.clientX);
+    const move = (ev) => updateFromClientX(ev.clientX);
+    const up = () => {
+      splitLine.classList.remove('dragging');
+      splitLine.removeEventListener('pointermove', move);
+      splitLine.removeEventListener('pointerup', up);
+      splitLine.removeEventListener('pointercancel', up);
+      splitLine.removeEventListener('lostpointercapture', up);
+    };
+    splitLine.addEventListener('pointermove', move);
+    splitLine.addEventListener('pointerup', up);
+    splitLine.addEventListener('pointercancel', up);
+    splitLine.addEventListener('lostpointercapture', up);
+  });
+
+  splitLine.addEventListener('keydown', (e) => {
+    if (!retouchCompareState || retouchCompareState.split === null) return;
+    const step = e.shiftKey ? 0.1 : 0.02;
+    let delta = 0;
+    if (e.key === 'ArrowLeft') delta = -step;
+    else if (e.key === 'ArrowRight') delta = step;
+    else if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      setRetouchCompare({ bypass: false, split: 0.02 });
+      return;
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      setRetouchCompare({ bypass: false, split: 0.98 });
+      return;
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+    setRetouchCompare({ bypass: false, split: retouchCompareState.split + delta });
+  });
+
+  const isTypingTarget = (t) => Boolean(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/i.test(t.tagName)));
+  const onCompareKeyDown = (e) => {
+    if (e.key !== '\\' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+    if (isTypingTarget(e.target)) return;
+    if (document.querySelector('dialog[open]')) return;
+    e.preventDefault();
+    if (!compareHoldingKey) {
+      compareHoldingKey = true;
+      compareHeldBefore = getRetouchCompare();
+      setRetouchCompare({ bypass: true, split: null });
+    }
+  };
+  const endCompareHold = () => {
+    if (!compareHoldingKey) return;
+    compareHoldingKey = false;
+    const prev = compareHeldBefore;
+    compareHeldBefore = null;
+    setRetouchCompare(prev);
+  };
+  const onCompareKeyUp = (e) => {
+    if (e.key === '\\') endCompareHold();
+  };
+  document.addEventListener('keydown', onCompareKeyDown);
+  document.addEventListener('keyup', onCompareKeyUp);
+  window.addEventListener('blur', endCompareHold);
+
   document.addEventListener('fullscreenchange', onFs);
   document.addEventListener('fullscreenerror', onFsError);
   document.addEventListener('keydown', onFsKey);
@@ -1260,6 +1398,8 @@ export function createPlayerView(ctx) {
     zoomOut: () => zoomBy(1 / 1.25),
     toggleRulers: () => setOpt('rulers', !opts.rulers),
     toggleGuides: () => setOpt('guides', !opts.guides),
+    setRetouchCompare,
+    getRetouchCompare,
     setRatio,
     toggleFullscreen,
     mounted: () => requestAnimationFrame(relayout),
@@ -1278,6 +1418,16 @@ export function createPlayerView(ctx) {
       document.removeEventListener('fullscreenchange', onFs);
       document.removeEventListener('fullscreenerror', onFsError);
       document.removeEventListener('keydown', onFsKey);
+      document.removeEventListener('keydown', onCompareKeyDown);
+      document.removeEventListener('keyup', onCompareKeyUp);
+      window.removeEventListener('blur', endCompareHold);
+      compareListeners.clear();
+      if (player && typeof player === 'object') {
+        player.retouchCompare = null;
+        if (player.setRetouchCompare === setRetouchCompare) delete player.setRetouchCompare;
+        if (player.getRetouchCompare === getRetouchCompare) delete player.getRetouchCompare;
+        if (player.onRetouchCompare === onRetouchCompare) delete player.onRetouchCompare;
+      }
     },
   };
 }
