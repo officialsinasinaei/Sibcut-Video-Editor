@@ -17,17 +17,26 @@ export const POSE_POINTS = 33;
 
 const model = lazyModel(async () => {
   const { PoseLandmarker } = await import('@mediapipe/tasks-vision');
-  return PoseLandmarker.createFromOptions(
-    { wasmLoaderPath: loaderUrl, wasmBinaryPath: wasmUrl },
-    {
+  const fileset = { wasmLoaderPath: loaderUrl, wasmBinaryPath: wasmUrl };
+  const opts = {
+    runningMode: 'IMAGE',
+    numPoses: MAX_POSES,
+    minPoseDetectionConfidence: 0.5,
+    minPosePresenceConfidence: 0.5,
+    outputSegmentationMasks: false,
+  };
+  try {
+    return await PoseLandmarker.createFromOptions(fileset, {
+      ...opts,
+      baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' },
+    });
+  } catch (err) {
+    console.warn('PoseLandmarker GPU delegate unavailable, falling back to CPU:', err?.message || err);
+    return await PoseLandmarker.createFromOptions(fileset, {
+      ...opts,
       baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
-      runningMode: 'IMAGE',
-      numPoses: MAX_POSES,
-      minPoseDetectionConfidence: 0.5,
-      minPosePresenceConfidence: 0.5,
-      outputSegmentationMasks: false,
-    },
-  );
+    });
+  }
 }, 'Body detection could not start in this browser.');
 
 export const poseModelReady = (opts) => model.ready(opts);

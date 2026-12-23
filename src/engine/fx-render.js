@@ -39,6 +39,7 @@ const _innerLayer = {
   adjust: null, filter: null, grade: null, chroma: null,
   masks: null, maskSpace: null, maskUse: null,
   cutout: null, retouch: null, colorTarget: null, removal: null, enhance: null,
+  faceShape: null, hairColor: null, bodyShape: null, makeup: null,
   extras: null, effects: null, fxTime: 0, fxDur: 0, inner: false,
   text: null, sticker: null, avatar: null,
   sourceTime: 0, held: false, playbackRate: 1, local: 0, duration: 0,
@@ -99,6 +100,10 @@ function fillInnerLayer(layer, extras) {
   _innerLayer.colorTarget = layer.colorTarget ?? null;
   _innerLayer.removal = layer.removal ?? null;
   _innerLayer.enhance = layer.enhance ?? null;
+  _innerLayer.faceShape = layer.faceShape ?? null;
+  _innerLayer.hairColor = layer.hairColor ?? null;
+  _innerLayer.bodyShape = layer.bodyShape ?? null;
+  _innerLayer.makeup = layer.makeup ?? null;
   _innerLayer.extras = extras;
   _innerLayer.effects = layer.effects ?? null;
   _innerLayer.fxTime = layer.fxTime ?? 0;

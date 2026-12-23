@@ -13,6 +13,7 @@ import { BODY_EFFECTS, BODY_CATEGORY, isBodyEffect, clipUsesBodyEffect } from '.
 import { EFFECTS, EFFECT_CATEGORIES } from '../src/model/catalog.js';
 import { effectDefaults } from '../src/model/effect-params.js';
 import { effectShader } from '../src/engine/shaders.js';
+import { BODY_EFFECT_SHADERS } from '../src/engine/body-effects.js';
 import { effectPass } from '../src/engine/fx-render.js';
 import { usesCutout } from '../src/engine/cutout.js';
 import { createProject, makeClip } from '../src/model/project.js';
@@ -32,6 +33,19 @@ describe('body effects', () => {
       expect(effectShader(e.id)).toMatch(/person(At|Edge|EdgeIn|Grow|Soft|Glow)\(/);
     }
     expect(isBodyEffect('blur')).toBe(false);
+  });
+
+  it('uses deterministic soft taps, edge-snapped mosaic/neon, and premultiplied clones', () => {
+    for (const id of ['body-aura', 'body-neon', 'body-spotlight', 'body-shadow']) {
+      expect(BODY_EFFECT_SHADERS[id]).not.toMatch(/\bign\s*\(/);
+    }
+    expect(BODY_EFFECT_SHADERS['body-neon']).toMatch(/personEdge\(/);
+    const mosaic = BODY_EFFECT_SHADERS['body-mosaic'];
+    expect(mosaic).toMatch(/personEdge\(/);
+    expect(mosaic).not.toMatch(/personGrow\(/);
+    const clones = BODY_EFFECT_SHADERS['body-clones'];
+    expect(clones).toMatch(/sc\.a/);
+    expect(clones).not.toMatch(/outc\s*\*\s*\(1\.0\s*-\s*pm\)/);
   });
 
   it('do nothing without a person matte (effect tracks)', () => {

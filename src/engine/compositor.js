@@ -15,6 +15,9 @@ import { bindLayerMask, drawLayerWithExtras } from './layer-extras.js';
 import { bindLayerMatte } from './cutout.js';
 import { effectPass, drawLayerWithEffects, freeClipFx, sweepClipFx, warmEffectProgram } from './fx-render.js';
 import { withFilterLook } from '../model/filter-looks.js';
+import {
+  retouchAmounts, skinFixAmounts, faceShapeAmounts, hairColorOn, bodyShapeAmounts, makeupAmounts,
+} from '../model/retouch.js';
 import { betweenTexture } from './slow-motion.js';
 import { processSource } from './source-fx.js';
 
@@ -152,7 +155,12 @@ export class Compositor {
     this._shadowTint = [0, 0, 0];
     this._highlightTint = [1, 1, 1];
     this._gradeOut = gradeParams(null, null);
-    this._bgFake = { kind: 'media', x: 0, y: 0, rotation: 0, opacity: 1, blur: 0, scale: 1, sx: 1, sy: 1, skew: 0, masks: null, extras: null, enhance: null, crop: ZERO_CROP };
+    this._bgFake = {
+      kind: 'media', x: 0, y: 0, rotation: 0, opacity: 1, blur: 0, scale: 1, sx: 1, sy: 1, skew: 0,
+      masks: null, extras: null, enhance: null, crop: ZERO_CROP,
+      cutout: null, retouch: null, colorTarget: null,
+      faceShape: null, hairColor: null, bodyShape: null, makeup: null, effects: null,
+    };
     this._activeProg = null;
     this._boundFb = undefined;
     this._vpW = -1;
@@ -828,10 +836,27 @@ export class Compositor {
       this._set(p, 'u_keyStrength', ch.strength);
       this._set(p, 'u_keySpill', ch.spill || 0);
     }
+    const cmp = this.retouchCompare;
+    let cmpMode = 0;
+    let cmpSplit = 0.5;
+    if (cmp) {
+      if (cmp.bypass) cmpMode = 1;
+      else if (typeof cmp.split === 'number' && Number.isFinite(cmp.split)) {
+        cmpMode = 2;
+        cmpSplit = Math.min(1, Math.max(0, cmp.split));
+      }
+    }
+    if (p.u.has('u_retouchCompare')) this._seti(p, 'u_retouchCompare', cmpMode);
+    if (p.u.has('u_retouchSplit')) this._set(p, 'u_retouchSplit', cmpSplit);
     bindLayerMask(this, p, layer, box);
+    const hasActiveRetouch = Boolean(layer.retouch && (retouchAmounts(layer.retouch) || skinFixAmounts(layer.retouch)));
+    const hasActiveFace = Boolean(layer.faceShape && faceShapeAmounts(layer.faceShape));
+    const hasActiveHair = Boolean(layer.hairColor && hairColorOn(layer.hairColor));
+    const hasActiveBody = Boolean(layer.bodyShape && bodyShapeAmounts(layer.bodyShape));
+    const hasActiveMakeup = Boolean(layer.makeup && makeupAmounts(layer.makeup));
     const touchedMatte = Boolean(layer.kind === 'media' && layer.clip && (
-      layer.cutout || layer.retouch || layer.colorTarget ||
-      layer.faceShape || layer.hairColor || layer.bodyShape || layer.makeup
+      layer.cutout || hasActiveRetouch || layer.colorTarget ||
+      hasActiveFace || hasActiveHair || hasActiveBody || hasActiveMakeup
     ));
     bindLayerMatte(this, p, layer, info);
     if (touchedMatte) {
@@ -938,12 +963,20 @@ export class Compositor {
     const cover = Math.max(W / dimensions.width, H / dimensions.height);
     // No enhance either: sharpening a picture that is then blurred shows nothing, and at this
     // size it kept evicting the clip's own enhanced frame, which was then redone every frame.
-    const fake = this._bgFake || (this._bgFake = { kind: 'media', x: 0, y: 0, rotation: 0, opacity: 1, blur: 0, scale: 1, sx: 1, sy: 1, skew: 0, masks: null, extras: null, enhance: null, crop: ZERO_CROP });
+    const fake = this._bgFake || (this._bgFake = {
+      kind: 'media', x: 0, y: 0, rotation: 0, opacity: 1, blur: 0, scale: 1, sx: 1, sy: 1, skew: 0,
+      masks: null, extras: null, enhance: null, crop: ZERO_CROP,
+      cutout: null, retouch: null, colorTarget: null,
+      faceShape: null, hairColor: null, bodyShape: null, makeup: null, effects: null,
+    });
     Object.assign(fake, first);
     const fit = Math.min(W / dimensions.width, H / dimensions.height);
     fake.x = 0; fake.y = 0; fake.rotation = 0; fake.opacity = 1; fake.blur = 0;
     fake.scale = cover / fit; fake.sx = 1; fake.sy = 1; fake.skew = 0;
     fake.masks = null; fake.extras = null; fake.enhance = null; fake.crop = ZERO_CROP;
+    fake.cutout = null; fake.retouch = null; fake.colorTarget = null;
+    fake.faceShape = null; fake.hairColor = null; fake.bodyShape = null; fake.makeup = null;
+    fake.effects = null;
     this._drawLayer(fake, time);
     const blurred = this._blurInto(small.tex, this._target('bgA', 0.25), this._target('bgB', 0.25), (1 + (bg.blur ?? 0.5) * 3) * this.pxScale);
     this._into(acc);

@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Compositor, CacheRegistry } from '../src/engine/compositor.js';
 import { drawLayerWithExtras, bindLayerMask, MASK_UNIT } from '../src/engine/layer-extras.js';
+import { drawLayerWithEffects } from '../src/engine/fx-render.js';
+import { PoseCache, isPoseShotCut, bindBodyLayer, getBodyDetection, onBodyDetection } from '../src/engine/body-render.js';
 import { processSource } from '../src/engine/source-fx.js';
 import { styleSignature, rasterizeText, TextCache } from '../src/engine/text.js';
 import { MediaService, isBlackFrame } from '../src/media/media-service.js';
@@ -494,5 +496,156 @@ describe('MediaService FFmpeg thumbnail fallback', () => {
     expect(isBlackFrame({})).toBe(true);
     pixel = [80, 90, 100, 255];
     expect(isBlackFrame({})).toBe(false);
+  });
+});
+
+describe('Retouch compositor integration & PoseCache regressions', () => {
+  it('preserves faceShape, hairColor, bodyShape, and makeup inside fx-render inner layer', () => {
+    const { gl } = createTrackedGl();
+    const seenLayers = [];
+    const src = { width: 640, height: 360 };
+    const comp = createComp(gl, () => ({ key: 'v:1', source: src, width: 640, height: 360, version: 1 }));
+    comp._drawLayer = (l) => {
+      seenLayers.push({
+        faceShape: l.faceShape,
+        hairColor: l.hairColor,
+        bodyShape: l.bodyShape,
+        makeup: l.makeup,
+      });
+      return true;
+    };
+    const baseLayer = {
+      kind: 'media',
+      clip: { id: 'c1', type: 'video' },
+      x: 0, y: 0, scale: 1, sx: 1, sy: 1, skew: 0, rotation: 0, opacity: 1, blur: 0,
+      width: 640, height: 360,
+      effects: [{ id: 'blur', params: { strength: 0 } }],
+    };
+    const faceShape = { slim: 20, faces: 'all' };
+    const hairColor = { color: '#ff0000', strength: 40 };
+    const bodyShape = { slim: 30, people: 'all' };
+    const makeup = { blush: 25, blushColor: '#da6b78' };
+    drawLayerWithEffects(comp, { ...baseLayer, faceShape, hairColor, bodyShape, makeup }, 0);
+    // Subsequent layer without retouch fields must NOT inherit stale values from _innerLayer.
+    drawLayerWithEffects(comp, { ...baseLayer }, 0);
+    expect(seenLayers[0]).toEqual({ faceShape, hairColor, bodyShape, makeup });
+    expect(seenLayers[1]).toEqual({ faceShape: null, hairColor: null, bodyShape: null, makeup: null });
+  });
+
+  it('clears cutout, retouch, face/hair/body/makeup, colorTarget, and effects in blurred _background', () => {
+    const { gl } = createTrackedGl();
+    let bgLayer = null;
+    const src = { width: 640, height: 360 };
+    const comp = createComp(gl, () => ({ key: 'v:1', source: src, width: 640, height: 360, version: 1 }));
+    comp._drawLayer = (l) => { bgLayer = { ...l }; return true; };
+    comp._blurInto = (_tex, a) => a;
+    comp._copy = () => {};
+    comp._background([{
+      kind: 'media',
+      clip: { id: 'c1', type: 'video' },
+      width: 640, height: 360,
+      cutout: { smooth: 50 },
+      retouch: { smooth: 40 },
+      colorTarget: 'person',
+      faceShape: { slim: 20 },
+      hairColor: { color: '#8a3b1f', strength: 50 },
+      bodyShape: { slim: 30 },
+      makeup: { blush: 30 },
+      effects: [{ id: 'blur', params: { strength: 50 } }],
+    }], { background: { type: 'blur', blur: 0.5 } }, 0);
+    expect(bgLayer).not.toBeNull();
+    for (const k of ['cutout', 'retouch', 'colorTarget', 'faceShape', 'hairColor', 'bodyShape', 'makeup', 'effects']) {
+      expect(bgLayer[k]).toBeNull();
+    }
+  });
+
+  it('skips GL state invalidation for zeroed retouch objects and binds retouch compare uniforms', () => {
+    const { gl } = createTrackedGl();
+    const src = { width: 640, height: 360 };
+    const comp = createComp(gl, () => ({ key: 'v:1', source: src, width: 640, height: 360, version: 1 }));
+    const uniformInts = {};
+    const uniformFloats = {};
+    const uMap = new Map([['u_retouchCompare', { id: 1 }], ['u_retouchSplit', { id: 2 }]]);
+    comp._program = () => ({ prog: { id: 1 }, u: uMap, vals: new Map(), ivals: new Map() });
+    comp._seti = (_p, name, v) => { uniformInts[name] = v; };
+    comp._set = (_p, name, v) => { uniformFloats[name] = v; };
+    comp._layerBox = () => ({ cx: 640, cy: 360, w: 640, h: 360, skew: 0 });
+    comp._matrix = () => new Float32Array(9);
+    comp.retouchCompare = { bypass: false, split: 0.35 };
+    comp._bound2d[0] = { id: 999 };
+    comp._flipY = true;
+    comp._drawLayer({
+      kind: 'media',
+      clip: { id: 'c1', type: 'video' },
+      width: 640, height: 360, x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, blur: 0,
+      bodyShape: { slim: 0, waist: 0, legs: 0, head: 0, shoulders: 0, arms: 0, people: 'all' },
+      faceShape: { slim: 0, eyes: 0, nose: 0, smile: 0, chin: 0, faces: 'all' },
+      retouch: { smooth: 0, even: 0, brighten: 0, sharpen: 0 },
+      hairColor: { color: '#8a3b1f', strength: 0 },
+      makeup: {},
+    }, 0);
+    // Empty zeroed retouch objects must not force _flipY/_bound2d[0] invalidation.
+    expect(comp._flipY).toBe(true);
+    expect(uniformInts.u_retouchCompare).toBe(2);
+    expect(uniformFloats.u_retouchSplit).toBeCloseTo(0.35, 5);
+
+    comp.retouchCompare = { bypass: true, split: 0.35 };
+    comp._drawLayer({
+      kind: 'media',
+      clip: { id: 'c1', type: 'video' },
+      width: 640, height: 360, x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, blur: 0,
+    }, 0);
+    expect(uniformInts.u_retouchCompare).toBe(1);
+  });
+
+  it('bypasses body warp when retouch.bypass or compare.bypass is set without creating MatteCache', () => {
+    const { gl } = createTrackedGl();
+    const comp = createComp(gl);
+    const sets = {};
+    const p = { prog: {}, u: new Map(), ivals: new Map(), vals: new Map() };
+    comp._seti = (_p, k, v) => { sets[k] = v; };
+    const layer = {
+      kind: 'media',
+      clip: { id: 'bypass-clip', type: 'video' },
+      width: 640, height: 360,
+      bodyShape: { slim: 50, people: 'all' },
+      retouch: { master: 100, bypass: { bodyShape: true } },
+    };
+    const info = { key: 'v:1', source: { width: 640, height: 360 }, width: 640, height: 360, version: 1 };
+    bindBodyLayer(comp, p, layer, info);
+    expect(sets.u_bodyOn).toBe(0);
+    expect(comp.caches.peek('matte')).toBeUndefined();
+
+    // master=0 also skips body warp completely.
+    bindBodyLayer(comp, p, { ...layer, retouch: { master: 0 } }, info);
+    expect(sets.u_bodyOn).toBe(0);
+
+    // compare.bypass=true skips body warp even with master=100.
+    comp.retouchCompare = { bypass: true, split: null };
+    bindBodyLayer(comp, p, { ...layer, retouch: { master: 100 } }, info);
+    expect(sets.u_bodyOn).toBe(0);
+  });
+
+  it('detects pose shot cuts and sweeps stale/excess PoseCache entries with detection API', () => {
+    const a = new Uint8Array(8 * 8 * 3).fill(10);
+    const b = new Uint8Array(8 * 8 * 3).fill(20);
+    const c = new Uint8Array(8 * 8 * 3).fill(220);
+    expect(isPoseShotCut(a, b)).toBe(false);
+    expect(isPoseShotCut(a, c)).toBe(true);
+
+    const cache = new PoseCache();
+    const unsub = onBodyDetection(() => {});
+    expect(typeof unsub).toBe('function');
+    expect(getBodyDetection('missing-clip')).toBeNull();
+
+    const now = Date.now();
+    for (let i = 0; i < 70; i++) {
+      cache.entries.set(`clip-${i}`, { lastUsed: now - (i === 0 ? 120_000 : 0) });
+    }
+    cache.sweep(60_000);
+    expect(cache.entries.has('clip-0')).toBe(false);
+    expect(cache.entries.size).toBeLessThanOrEqual(64);
+    cache.dispose();
+    unsub();
   });
 });

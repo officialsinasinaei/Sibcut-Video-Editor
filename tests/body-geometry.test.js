@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  POSE, POSE_HOLD, BODY_LIMITS, bodyFrame, trackPoses, bodyPlan, legStretch, legSource, bodyOffset, bodyGrid, sampleGrid,
+  POSE, POSE_HOLD, BODY_LIMITS, bodyFrame, trackPoses, bodyPlan, legStretch, legSource, bodyOffset, bodyGrid, sampleGrid, buildBodyMask,
 } from '../src/engine/body-geometry.js';
 
 const W = 1000;
@@ -279,5 +279,124 @@ describe('offset grid', () => {
     // Corners and the top edge do not move.
     expect(sampleGrid(grid, W, H, 0, 0)).toEqual([0, 0]);
     expect(sampleGrid(grid, W, H, W, 0)).toEqual([0, 0]);
+  });
+});
+
+describe('matte protection, smooth geometry, and One-Euro tracking', () => {
+  it('locks background pixels strictly outside the dilated person matte', () => {
+    const mw = 100;
+    const mh = 160;
+    const data = new Uint8Array(mw * mh);
+    // Person occupies x in [420..580], y in [400..1350] (stored bottom-up like cutout.js).
+    for (let y = 0; y < mh; y++) {
+      const sy = (mh - 1 - y) * 10;
+      for (let x = 0; x < mw; x++) {
+        const sx = x * 10;
+        if (sx >= 420 && sx <= 580 && sy >= 400 && sy <= 1350) data[y * mw + x] = 255;
+      }
+    }
+    const matte = { data, w: mw, h: mh, bottomUp: true };
+    const mask = buildBodyMask(matte);
+    expect(mask).not.toBeNull();
+    const p = bodyPlan([syntheticPose()], { ...NONE, slim: 1, waist: 1, legs: 1 }, 'all', W, H, { ...matte, mask });
+    // Inside person torso: warp stays active.
+    expect(off(p, 560, 800)[0]).toBeGreaterThan(2);
+    // Outside person + fabric margin, even inside the unmasked slim radius (680 < 500 + 1.25*200 = 750):
+    // background wall stays completely rigid!
+    expect(off(p, 690, 800)).toEqual([0, 0]);
+    expect(off(p, 690, 1050)).toEqual([0, 0]);
+  });
+
+  it('masks leg stretch per person horizontally instead of stretching full-width background rows', () => {
+    const p = plan({ legs: 1 }, [syntheticPose(500)]);
+    // On the person's leg column: stretched downward.
+    expect(off(p, 500, 1100)[1]).not.toBe(0);
+    // Far left/right background columns: untouched!
+    expect(off(p, 50, 1100)).toEqual([0, 0]);
+    expect(off(p, 950, 1100)).toEqual([0, 0]);
+    // Multi-person people='all' stretches both people independently.
+    const two = bodyPlan([syntheticPose(250, 0.7), syntheticPose(750, 0.7)], { ...NONE, legs: 1 }, 'all', W, H);
+    expect(off(two, 250, 800)[1]).not.toBe(0);
+    expect(off(two, 750, 800)[1]).not.toBe(0);
+    expect(off(two, 500, 800)).toEqual([0, 0]);
+  });
+
+  it('does not clamp torso past pelvis when sitting/leaning and blends SEEN smoothly', () => {
+    const sitting = syntheticPose(500);
+    // Short projected torso (100px < 0.9 * 200 = 180px).
+    sitting.pts[POSE.hipA * 2 + 1] = 520;
+    sitting.pts[POSE.hipB * 2 + 1] = 520;
+    const f = bodyFrame(sitting);
+    expect(f.torso).toBeCloseTo(100, 4);
+
+    // Smooth head center blend across SEEN [0.35..0.65] when an ear drops out.
+    const pHi = syntheticPose();
+    const pMid = syntheticPose();
+    const pLo = syntheticPose();
+    pHi.pts[POSE.earA * 2] = 570; pMid.pts[POSE.earA * 2] = 570; pLo.pts[POSE.earA * 2] = 570;
+    pHi.pts[POSE.earB * 2] = 470; pMid.pts[POSE.earB * 2] = 470; pLo.pts[POSE.earB * 2] = 470;
+    pHi.vis[POSE.earA] = 0.7;
+    pMid.vis[POSE.earA] = 0.5;
+    pLo.vis[POSE.earA] = 0.3;
+    expect(bodyFrame(pHi).head.c[0]).toBeCloseTo(520, 4);
+    expect(bodyFrame(pLo).head.c[0]).toBeCloseTo(500, 4);
+    expect(bodyFrame(pMid).head.c[0]).toBeGreaterThan(500);
+    expect(bodyFrame(pMid).head.c[0]).toBeLessThan(520);
+
+    // Side-profile shoulder crossing has zero jump (smoothly passes through 0).
+    const crossA = syntheticPose();
+    const crossB = syntheticPose();
+    crossA.pts[POSE.shoulderA * 2] = 502;
+    crossA.pts[POSE.shoulderB * 2] = 498;
+    crossB.pts[POSE.shoulderA * 2] = 498;
+    crossB.pts[POSE.shoulderB * 2] = 502;
+    const da = off(plan({ shoulders: 1 }, [crossA]), 500, 440)[0];
+    const db = off(plan({ shoulders: 1 }, [crossB]), 500, 440)[0];
+    expect(Math.abs(da - db)).toBeLessThan(2);
+  });
+
+  it('prevents foldovers with overlapping people and clamps destination inside [0, W] x [0, H]', () => {
+    const overlap = [syntheticPose(480), syntheticPose(520)];
+    const p = bodyPlan(overlap, { slim: 1, waist: 1, arms: 1, head: 1, shoulders: 1, legs: 1 }, 'all', W, H);
+    const g = bodyGrid(p);
+    for (let j = 0; j < g.rows; j++) {
+      const y = (j * H) / (g.rows - 1);
+      let prevSx = -Infinity;
+      for (let i = 0; i < g.cols; i++) {
+        const x = (i * W) / (g.cols - 1);
+        const sx = x + g.data[(j * g.cols + i) * 2];
+        const sy = y + g.data[(j * g.cols + i) * 2 + 1];
+        expect(sx).toBeGreaterThanOrEqual(0);
+        expect(sx).toBeLessThanOrEqual(W);
+        expect(sy).toBeGreaterThanOrEqual(0);
+        expect(sy).toBeLessThanOrEqual(H);
+        expect(sx).toBeGreaterThan(prevSx);
+        prevSx = sx;
+      }
+    }
+  });
+
+  it('applies per-landmark One-Euro filtering and does not hold future poses on backward scrub', () => {
+    let tracks = trackPoses(null, [syntheticPose()], 0, 0);
+    // Move only wristA quickly while nose has +-3px jitter.
+    let wristDelta = 0;
+    let noseSpread = 0;
+    const noseXs = [];
+    for (let f = 1; f <= 6; f++) {
+      const p = syntheticPose();
+      p.pts[POSE.wristA * 2] += 120;
+      p.pts[POSE.nose * 2] += (f % 2 === 0 ? 3 : -3);
+      tracks = trackPoses(tracks, [p], f / 30, 1 / 30);
+      wristDelta = tracks[0].pose.pts[POSE.wristA * 2] - 640;
+      noseXs.push(tracks[0].pose.pts[POSE.nose * 2] - 500);
+    }
+    noseSpread = Math.max(...noseXs) - Math.min(...noseXs);
+    // Fast-moving wrist catches up strongly while jittery nose stays tightly damped.
+    expect(wristDelta).toBeGreaterThan(90);
+    expect(noseSpread).toBeLessThan(2.5);
+
+    // Backward scrub (sec < t.seen) drops missing pose instead of holding a future ghost.
+    const future = trackPoses(null, [syntheticPose()], 2.0, 0);
+    expect(trackPoses(future, [], 1.95, -0.05)).toHaveLength(0);
   });
 });

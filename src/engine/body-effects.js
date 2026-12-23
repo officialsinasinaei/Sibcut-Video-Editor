@@ -35,16 +35,18 @@ float personGrow(vec2 uv, float r) {
 `;
 
 const BODY_SOFT = `
-// Soft average of the matte over a disc of radius r (12-tap IGN-rotated Vogel disc).
+// Soft average of the matte over a disc of radius r (deterministic 12-tap Gaussian Vogel disc).
 float personSoft(vec2 uv, float r) {
-  float s = 0.0;
-  float j = ign(gl_FragCoord.xy) * TAU;
+  float s = personAt(uv) * 1.25;
+  float wsum = 1.25;
   for (int i = 0; i < 12; i++) {
-    float a = float(i) * 2.39996323 + j;
+    float a = float(i) * 2.39996323;
     float d = sqrt((float(i) + 0.5) / 12.0);
-    s += personAt(uv + hOff(a, r * d));
+    float w = exp(-d * d * 1.4);
+    s += personAt(uv + hOff(a, r * d)) * w;
+    wsum += w;
   }
-  return s / 12.0;
+  return s / wsum;
 }
 `;
 
@@ -100,13 +102,14 @@ export const BODY_EFFECT_SHADERS = {
   void main() {
     vec4 c = src(v_uv);
     float r = 0.002 + u_size * 0.012;
-    float edge = clamp(personGrow(v_uv, r) - personAt(v_uv) + (personAt(v_uv) - personSoft(v_uv, r)) * 2.0, 0.0, 1.0);
-    float halo = clamp(personGrow(v_uv, r * 4.0) - personAt(v_uv), 0.0, 1.0) * 0.35;
+    float m = personEdge(v_uv);
+    float edge = clamp(personGrow(v_uv, r) - m + (m - personSoft(v_uv, r)) * 2.0, 0.0, 1.0);
+    float halo = clamp(personGrow(v_uv, r * 4.0) - m, 0.0, 1.0) * 0.35;
     vec3 col = hue2rgb(fract(v_uv.y * 0.6 + u_time * u_speed * 0.4));
     vec3 base = c.rgb * (1.0 - u_dim * 0.85);
     float a = (edge + halo) * u_strength;
     outColor = vec4(base + col * a, max(c.a, a));
-  }`, BODY_GROW, BODY_SOFT),
+  }`, BODY_GROW, BODY_SOFT, BODY_EDGE),
   'body-bg-blur': body(`void main() {
     vec4 c = src(v_uv);
     float m = personEdge(v_uv);
@@ -148,8 +151,8 @@ export const BODY_EFFECT_SHADERS = {
       float fade = u_strength * (1.0 - float(k) * 0.24);
       for (int side = -1; side <= 1; side += 2) {
         vec2 q = v_uv + vec2(float(side) * d / aspect(), 0.0);
-        float pm = personAt(q) * fade;
-        outc = outc * (1.0 - pm) + src(q) * pm;
+        vec4 sc = src(q) * (personAt(q) * fade);
+        outc = sc + outc * (1.0 - sc.a);
       }
     }
     outColor = mix(outc, c, personEdge(v_uv));
@@ -164,10 +167,10 @@ export const BODY_EFFECT_SHADERS = {
   'body-mosaic': body(`uniform float u_size;
   void main() {
     vec4 c = src(v_uv);
-    float m = personGrow(v_uv, 0.01);
+    float m = personEdge(v_uv);
     float cells = mix(60.0, 8.0, u_size);
     vec2 n = vec2(cells * aspect(), cells);
     vec4 p = src((floor(v_uv * n) + 0.5) / n);
     outColor = mix(c, p, m * u_strength);
-  }`, BODY_GROW),
+  }`, BODY_EDGE),
 };
