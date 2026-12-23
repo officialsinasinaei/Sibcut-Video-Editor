@@ -110,4 +110,12 @@ describe('LAYER_FS retouch 100x uniforms & guards', () => {
     expect(c).not.toMatch(/texture\(u_hairTex,\s*hp\)\.r\s*<\s*0\.02/);
     expect(c).not.toMatch(/smoothstep\(0\.35,\s*0\.85,/);
   });
+
+  it('declares ROI-mapped semantic parse coordinates and suppresses faint hair haze', () => {
+    expect(c).toMatch(/\buniform\s+vec4\s+u_parseRect\b/);
+    expect(c).toMatch(/bool\s+inParseRect\s*\(\s*vec2\s+puv\s*\)/);
+    expect(c).toMatch(/u_parseRect\.xy/);
+    expect(c).toMatch(/u_parseRect\.zw\s*\*\s*pStep/);
+    expect(c).toMatch(/if\s*\(\s*hRaw\s*<\s*0\.35\s*\)\s*return\s+c;/);
+  });
 });

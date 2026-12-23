@@ -13,6 +13,10 @@ import { makeCanvas } from '../lib/canvas.js';
 
 export const FACE_PARSE_SIZE = 512;
 
+const DETECT_SIDE = 640;
+const MIN_ROI_SIDE = 128;
+const ROI_PAD = 2.1;
+const MAX_DETECT_FACES = 3;
 const MAX_ENTRIES = 16;
 const THUMB_SIDE = 8;
 const SHOT_CUT_DIFF = 0.14;
@@ -25,6 +29,12 @@ let _backend = null;
 let _readyPromise = null;
 const _stateListeners = new Set();
 const _frameListeners = new Set();
+const _detectedBoxes = new Map(); // clipId -> [{ box: [x,y,w,h], score, kps }]
+
+/** Latest YuNet normalized face boxes (0..1) cached for a clip, or []. */
+export function getDetectedFaceBoxes(clipId) {
+  return clipId ? (_detectedBoxes.get(clipId) || []) : [];
+}
 
 function getApi() {
   if (typeof window === 'undefined') return null;
@@ -136,16 +146,40 @@ function frameInfoOf(layer, info) {
   };
 }
 
-function drawUprightSquare(ctx, src, size) {
+function clamp(v, lo, hi) {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+function drawUprightRect(ctx, src, w, h, crop = null, srcH = 0) {
   ctx.save();
-  ctx.clearRect(0, 0, size, size);
+  ctx.clearRect(0, 0, w, h);
   const flipped = typeof ImageBitmap !== 'undefined' && src instanceof ImageBitmap;
   if (flipped) {
-    ctx.translate(0, size);
+    ctx.translate(0, h);
     ctx.scale(1, -1);
   }
   try {
-    ctx.drawImage(src, 0, 0, size, size);
+    if (crop) {
+      const actualW = src?.displayWidth || src?.codedWidth || src?.width || src?.naturalWidth || src?.videoWidth || 0;
+      const actualH = src?.displayHeight || src?.codedHeight || src?.height || src?.naturalHeight || src?.videoHeight || srcH || 0;
+      const scaleX = actualW && srcH && actualH !== srcH ? actualW / ((srcH * actualW) / actualH) : 1;
+      const scaleY = actualH && srcH ? actualH / srcH : 1;
+      let sx = crop[0] * scaleX;
+      let sy = crop[1] * scaleY;
+      let sw = crop[2] * scaleX;
+      let sh = crop[3] * scaleY;
+      if (actualW > 0) {
+        sx = clamp(sx, 0, Math.max(0, actualW - 1));
+        sw = clamp(sw, 1, Math.max(1, actualW - sx));
+      }
+      if (actualH > 0) {
+        sy = clamp(sy, 0, Math.max(0, actualH - 1));
+        sh = clamp(sh, 1, Math.max(1, actualH - sy));
+      }
+      ctx.drawImage(src, sx, flipped ? Math.max(0, actualH - sy - sh) : sy, sw, sh, 0, 0, w, h);
+    } else {
+      ctx.drawImage(src, 0, 0, w, h);
+    }
     return true;
   } catch {
     return false;
@@ -154,11 +188,61 @@ function drawUprightSquare(ctx, src, size) {
   }
 }
 
-function grabThumb(ctx, canvas, srcCanvas) {
+function normalizeDetectedFaces(rawFaces) {
+  if (!Array.isArray(rawFaces) || !rawFaces.length) return [];
+  const valid = [];
+  for (const f of rawFaces) {
+    const b = f?.box;
+    if (!Array.isArray(b) || b.length !== 4) continue;
+    const x = +b[0];
+    const y = +b[1];
+    const w = +b[2];
+    const h = +b[3];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) continue;
+    if (w <= 0 || h <= 0) continue;
+    valid.push({
+      box: [x, y, w, h],
+      score: Number.isFinite(+f.score) ? +f.score : 0,
+      kps: Array.isArray(f.kps) ? f.kps : undefined,
+    });
+  }
+  valid.sort((a, b) => (b.box[2] * b.box[3]) - (a.box[2] * a.box[3]));
+  return valid.slice(0, MAX_DETECT_FACES);
+}
+
+/** Square source-pixel ROI [rx, ry, side, side] around a normalized YuNet box [bx, by, bw, bh]. */
+export function computeSquareRoi(box, W, H, pad = ROI_PAD) {
+  const minDim = Math.max(1, Math.min(W, H));
+  const minSide = Math.min(MIN_ROI_SIDE, minDim);
+  const rawSide = Math.round(Math.max(box[2] * W, box[3] * H) * pad);
+  const side = clamp(rawSide, minSide, minDim);
+  const cx = (box[0] + box[2] * 0.5) * W;
+  const cy = (box[1] + box[3] * 0.48) * H;
+  const rx = Math.round(clamp(cx - side * 0.5, 0, Math.max(0, W - side)));
+  const ry = Math.round(clamp(cy - side * 0.5, 0, Math.max(0, H - side)));
+  return [rx, ry, side, side];
+}
+
+function roiToParseRect(roi, W, H) {
+  if (!Array.isArray(roi) || roi.length !== 4) return null;
+  const [x0, y0, x1, y1] = roi.map(Number);
+  if (![x0, y0, x1, y1].every(Number.isFinite) || x1 <= x0 || y1 <= y0) return null;
+  return [x0 * W, y0 * H, (x1 - x0) * W, (y1 - y0) * H];
+}
+
+function rectsClose(a, b, tol = 2) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== 4 || b.length !== 4) return false;
+  return Math.abs(a[0] - b[0]) <= tol
+    && Math.abs(a[1] - b[1]) <= tol
+    && Math.abs(a[2] - b[2]) <= tol
+    && Math.abs(a[3] - b[3]) <= tol;
+}
+
+function grabThumb(ctx, canvas, srcCanvas, srcW = FACE_PARSE_SIZE, srcH = FACE_PARSE_SIZE) {
   if (!ctx || !canvas || !srcCanvas) return null;
   try {
     ctx.clearRect(0, 0, THUMB_SIDE, THUMB_SIDE);
-    ctx.drawImage(srcCanvas, 0, 0, FACE_PARSE_SIZE, FACE_PARSE_SIZE, 0, 0, THUMB_SIDE, THUMB_SIDE);
+    ctx.drawImage(srcCanvas, 0, 0, srcW, srcH, 0, 0, THUMB_SIDE, THUMB_SIDE);
     const data = ctx.getImageData(0, 0, THUMB_SIDE, THUMB_SIDE).data;
     const buf = new Uint8Array(THUMB_SIDE * THUMB_SIDE);
     for (let i = 0, n = THUMB_SIDE * THUMB_SIDE; i < n; i++) {
@@ -218,6 +302,8 @@ export class FaceParseCache {
     this.entries = new Map();
     this.input = null;
     this.ctx = null;
+    this.detectInput = null;
+    this.detectCtx = null;
     this.thumbCanvas = null;
     this.thumbCtx = null;
     this._tick = 0;
@@ -228,7 +314,8 @@ export class FaceParseCache {
 
   get(layer, info) {
     if (this._disposed || !layer?.clip || !info?.source) return null;
-    if (!faceParseAvailable()) return null;
+    const api = getApi();
+    if (!api || !faceParseAvailable()) return null;
 
     const state = faceParseState();
     if (state === 'idle') {
@@ -261,10 +348,26 @@ export class FaceParseCache {
     // Only extract RGBA once ready; while loading, wait for state->ready event.
     if (faceParseState() !== 'ready') return null;
 
-    const rgba = this._extractRgba(info.source);
-    if (!rgba) return null;
+    const hasDetect = typeof api.detect === 'function';
+    let detRgba = null;
+    let dw = 0;
+    let dh = 0;
+    let rgba = null;
+    let thumb = null;
 
-    const thumb = this._extractThumb();
+    if (hasDetect) {
+      const k = Math.min(1, DETECT_SIDE / Math.max(W, H));
+      dw = Math.max(16, Math.round(W * k));
+      dh = Math.max(16, Math.round(H * k));
+      detRgba = this._extractDetectRgba(info.source, dw, dh);
+      if (!detRgba) return null;
+      thumb = this._extractThumb(this.detectInput, dw, dh);
+    } else {
+      rgba = this._extractRgba(info.source);
+      if (!rgba) return null;
+      thumb = this._extractThumb(this.input, FACE_PARSE_SIZE, FACE_PARSE_SIZE);
+    }
+
     const cut = e?.thumb && thumb ? isShotCut(e.thumb, thumb) : false;
 
     if (!e) {
@@ -284,6 +387,8 @@ export class FaceParseCache {
         hairCoverage: 0,
         hairLuma: null,
         faceBox: null,
+        parseRect: null,
+        detectedBoxes: [],
         backend: null,
         thumb: null,
         lastCut: false,
@@ -291,6 +396,11 @@ export class FaceParseCache {
         used: 0,
       };
       this.entries.set(clipId, e);
+    }
+
+    if (cut) {
+      _detectedBoxes.delete(clipId);
+      e.detectedBoxes = [];
     }
 
     e.pendingKey = key;
@@ -306,6 +416,11 @@ export class FaceParseCache {
       sec,
       W,
       H,
+      source: info.source,
+      hasDetect,
+      detRgba,
+      dw,
+      dh,
       rgba,
       width: FACE_PARSE_SIZE,
       height: FACE_PARSE_SIZE,
@@ -323,13 +438,32 @@ export class FaceParseCache {
     return clipId ? (this.entries.get(clipId) || null) : null;
   }
 
-  _extractRgba(src) {
+  _extractDetectRgba(src, dw, dh) {
+    if (!this.detectInput) {
+      this.detectInput = makeCanvas(dw, dh);
+      this.detectCtx = this.detectInput.getContext('2d', { willReadFrequently: true });
+    } else if (this.detectInput.width !== dw || this.detectInput.height !== dh) {
+      this.detectInput.width = dw;
+      this.detectInput.height = dh;
+    }
+    if (!this.detectCtx) return null;
+    if (!drawUprightRect(this.detectCtx, src, dw, dh)) return null;
+    try {
+      const img = this.detectCtx.getImageData(0, 0, dw, dh);
+      if (!img?.data || img.data.length !== dw * dh * 4) return null;
+      return new Uint8Array(img.data);
+    } catch {
+      return null;
+    }
+  }
+
+  _extractRoiRgba(src, rect, srcH) {
     if (!this.input) {
       this.input = makeCanvas(FACE_PARSE_SIZE, FACE_PARSE_SIZE);
       this.ctx = this.input.getContext('2d', { willReadFrequently: true });
     }
     if (!this.ctx) return null;
-    if (!drawUprightSquare(this.ctx, src, FACE_PARSE_SIZE)) return null;
+    if (!drawUprightRect(this.ctx, src, FACE_PARSE_SIZE, FACE_PARSE_SIZE, rect, srcH)) return null;
     try {
       const img = this.ctx.getImageData(0, 0, FACE_PARSE_SIZE, FACE_PARSE_SIZE);
       if (!img?.data || img.data.length !== FACE_PARSE_SIZE * FACE_PARSE_SIZE * 4) return null;
@@ -339,13 +473,136 @@ export class FaceParseCache {
     }
   }
 
-  _extractThumb() {
-    if (!this.input) return null;
+  _extractRgba(src) {
+    return this._extractRoiRgba(src, null, 0);
+  }
+
+  _extractThumb(srcCanvas, srcW, srcH) {
+    if (!srcCanvas) return null;
     if (!this.thumbCanvas) {
       this.thumbCanvas = makeCanvas(THUMB_SIDE, THUMB_SIDE);
       this.thumbCtx = this.thumbCanvas.getContext('2d', { willReadFrequently: true });
     }
-    return grabThumb(this.thumbCtx, this.thumbCanvas, this.input);
+    return grabThumb(this.thumbCtx, this.thumbCanvas, srcCanvas, srcW, srcH);
+  }
+
+  async _runRequest(api, req) {
+    let detectedBoxes = [];
+    let parseRectOut = null;
+    let runPayload;
+
+    if (req.hasDetect) {
+      const detRes = await api.detect({
+        rgba: req.detRgba,
+        width: req.dw,
+        height: req.dh,
+      });
+      if (this._disposed) return;
+      const entry = this.entries.get(req.clipId);
+      if (!entry || entry.pendingKey !== req.frameKey) return;
+
+      detectedBoxes = normalizeDetectedFaces(detRes?.faces);
+      entry.detectedBoxes = detectedBoxes;
+      _detectedBoxes.set(req.clipId, detectedBoxes);
+
+      if (detectedBoxes.length > 0) {
+        const roiRect = computeSquareRoi(detectedBoxes[0].box, req.W, req.H);
+        const roiRgba = this._extractRoiRgba(req.source, roiRect, req.H);
+        if (roiRgba) {
+          parseRectOut = roiRect;
+          runPayload = {
+            rgba: roiRgba,
+            width: FACE_PARSE_SIZE,
+            height: FACE_PARSE_SIZE,
+            size: FACE_PARSE_SIZE,
+            roi: [0, 0, 1, 1],
+          };
+        }
+      }
+      if (!runPayload) {
+        // No YuNet box (e.g. extreme profile / back of head) or ROI extraction failed: send aspect-preserved frame.
+        runPayload = {
+          rgba: req.detRgba,
+          width: req.dw,
+          height: req.dh,
+          size: req.size,
+        };
+      }
+    } else {
+      runPayload = {
+        rgba: req.rgba,
+        width: req.width,
+        height: req.height,
+        size: req.size,
+      };
+    }
+
+    const res = await api.run(runPayload);
+    if (this._disposed) return;
+    const entry = this.entries.get(req.clipId);
+    if (!entry || entry.pendingKey !== req.frameKey) return;
+
+    const masksIn = toUint8(res?.masks);
+    const featIn = toUint8(res?.features);
+    const expectedLen = (res?.width || 0) * (res?.height || 0) * 4;
+    if (!masksIn || !featIn || expectedLen <= 0 || masksIn.length < expectedLen || featIn.length < expectedLen) {
+      entry.pendingKey = null;
+      entry.failedKey = req.frameKey;
+      return;
+    }
+
+    const nextParseRect = parseRectOut || roiToParseRect(res.roi, req.W, req.H) || [0, 0, req.W, req.H];
+    const masksSlice = masksIn.length === expectedLen ? masksIn : masksIn.subarray(0, expectedLen);
+    const featSlice = featIn.length === expectedLen ? featIn : featIn.subarray(0, expectedLen);
+    const sameDims = entry.width === res.width && entry.height === res.height && entry.W === req.W && entry.H === req.H;
+    const sameRect = rectsClose(entry.parseRect, nextParseRect);
+    const cutNow = req.cut || (entry.thumb && req.thumb ? isShotCut(entry.thumb, req.thumb) : false);
+    const near = Boolean(
+      entry.masks
+      && entry.features
+      && !cutNow
+      && sameDims
+      && sameRect
+      && req.sec >= entry.sec
+      && (req.sec - entry.sec) <= MAX_FRAME_STEP,
+    );
+
+    const nextMasks = smoothRgba(masksSlice, near ? entry.masks : null);
+    const nextFeat = smoothRgba(featSlice, near ? entry.features : null);
+    const nextLuma = res.hairLuma == null
+      ? (near ? entry.hairLuma : null)
+      : (near && entry.hairLuma != null ? entry.hairLuma * (1 - EMA_ALPHA) + res.hairLuma * EMA_ALPHA : res.hairLuma);
+
+    entry.frameKey = req.frameKey;
+    entry.pendingKey = null;
+    entry.failedKey = null;
+    entry.sec = req.sec;
+    entry.W = req.W;
+    entry.H = req.H;
+    entry.width = res.width;
+    entry.height = res.height;
+    entry.masks = nextMasks;
+    entry.features = nextFeat;
+    entry.hasFace = Boolean(res.hasFace);
+    entry.faceCoverage = Number.isFinite(+res.faceCoverage) ? +res.faceCoverage : 0;
+    entry.hairCoverage = Number.isFinite(+res.hairCoverage) ? +res.hairCoverage : 0;
+    entry.hairLuma = Number.isFinite(+nextLuma) ? +nextLuma : null;
+    entry.faceBox = Array.isArray(res.faceBox) && res.faceBox.length === 4 ? res.faceBox : null;
+    entry.parseRect = nextParseRect;
+    entry.detectedBoxes = req.hasDetect ? detectedBoxes : (Array.isArray(res.detectedBoxes) ? normalizeDetectedFaces(res.detectedBoxes) : []);
+    if (entry.detectedBoxes.length) {
+      _detectedBoxes.set(req.clipId, entry.detectedBoxes);
+    } else if (req.hasDetect) {
+      _detectedBoxes.delete(req.clipId);
+    }
+    entry.backend = res.backend || _backend;
+    entry.thumb = req.thumb;
+    entry.lastCut = false;
+    entry.version++;
+    entry.used = ++this._tick;
+
+    sweepLRU(this.entries, MAX_ENTRIES);
+    emitFrameReady();
   }
 
   _pump() {
@@ -360,62 +617,7 @@ export class FaceParseCache {
     this._inFlight = true;
 
     Promise.resolve()
-      .then(() => api.run({
-        rgba: req.rgba,
-        width: req.width,
-        height: req.height,
-        size: req.size,
-      }))
-      .then((res) => {
-        if (this._disposed) return;
-        const entry = this.entries.get(req.clipId);
-        if (!entry || entry.pendingKey !== req.frameKey) return;
-
-        const masksIn = toUint8(res?.masks);
-        const featIn = toUint8(res?.features);
-        const expectedLen = (res?.width || 0) * (res?.height || 0) * 4;
-        if (!masksIn || !featIn || expectedLen <= 0 || masksIn.length < expectedLen || featIn.length < expectedLen) {
-          entry.pendingKey = null;
-          entry.failedKey = req.frameKey;
-          return;
-        }
-
-        const masksSlice = masksIn.length === expectedLen ? masksIn : masksIn.subarray(0, expectedLen);
-        const featSlice = featIn.length === expectedLen ? featIn : featIn.subarray(0, expectedLen);
-        const sameDims = entry.width === res.width && entry.height === res.height && entry.W === req.W && entry.H === req.H;
-        const cutNow = req.cut || (entry.thumb && req.thumb ? isShotCut(entry.thumb, req.thumb) : false);
-        const near = Boolean(entry.masks && entry.features && !cutNow && sameDims && req.sec >= entry.sec && (req.sec - entry.sec) <= MAX_FRAME_STEP);
-
-        const nextMasks = smoothRgba(masksSlice, near ? entry.masks : null);
-        const nextFeat = smoothRgba(featSlice, near ? entry.features : null);
-        const nextLuma = res.hairLuma == null
-          ? (near ? entry.hairLuma : null)
-          : (near && entry.hairLuma != null ? entry.hairLuma * (1 - EMA_ALPHA) + res.hairLuma * EMA_ALPHA : res.hairLuma);
-
-        entry.frameKey = req.frameKey;
-        entry.pendingKey = null;
-        entry.failedKey = null;
-        entry.sec = req.sec;
-        entry.W = req.W;
-        entry.H = req.H;
-        entry.width = res.width;
-        entry.height = res.height;
-        entry.masks = nextMasks;
-        entry.features = nextFeat;
-        entry.hasFace = Boolean(res.hasFace);
-        entry.faceCoverage = Number.isFinite(+res.faceCoverage) ? +res.faceCoverage : 0;
-        entry.hairCoverage = Number.isFinite(+res.hairCoverage) ? +res.hairCoverage : 0;
-        entry.hairLuma = Number.isFinite(+nextLuma) ? +nextLuma : null;
-        entry.faceBox = Array.isArray(res.faceBox) && res.faceBox.length === 4 ? res.faceBox : null;
-        entry.backend = res.backend || _backend;
-        entry.thumb = req.thumb;
-        entry.lastCut = false;
-        entry.version++;
-        entry.used = ++this._tick;
-
-        sweepLRU(this.entries, MAX_ENTRIES);
-        emitFrameReady();
-      })
+      .then(() => this._runRequest(api, req))
       .catch((err) => {
         if (this._disposed) return;
         const entry = this.entries.get(req.clipId);
@@ -445,6 +647,7 @@ export class FaceParseCache {
   dispose() {
     this._disposed = true;
     this._pending = null;
+    for (const id of this.entries.keys()) _detectedBoxes.delete(id);
     this.entries.clear();
   }
 }

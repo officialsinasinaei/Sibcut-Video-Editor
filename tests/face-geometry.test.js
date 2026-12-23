@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   LM, faceWidth, faceFrame, eyeOpenness, matchFaces, smoothLandmarks, trackFaces, FACE_HOLD, faceHandles, warpPlan, warpOffset,
   packHandles, fillPolygon, blurMask, faceMasks, adaptiveMaskSide, spotStrength, spotRadius, hairRegion,
@@ -533,5 +533,59 @@ describe('retouch 100x regressions', () => {
     rawTexture(comp, 9, 'hair:clip1', 1, 2, 2, 8, 8, 9, new Uint8Array(16), 7);
     expect(comp._bound2d[9]).toBe(fakeTex);
     expect(comp._activeUnit).toBe(0);
+  });
+
+  it('crops MediaPipe FaceLandmarker using YuNet boxes and retries after a 0-face unhinted pass', async () => {
+    vi.resetModules();
+    const fakeCropPts = new Float32Array(478 * 2);
+    for (let i = 0; i < 478; i++) {
+      fakeCropPts[i * 2] = 0.5;
+      fakeCropPts[i * 2 + 1] = 0.5;
+    }
+    const detectFacesRich = vi.fn()
+      .mockReturnValueOnce([]) // full-frame unhinted pass misses tiny vertical face
+      .mockReturnValueOnce([{ pts: fakeCropPts, meta: null }]); // cropped YuNet pass finds it!
+    vi.doMock('../src/media/face-landmarks.js', () => ({
+      MAX_FACES: 3,
+      faceModelState: () => 'ready',
+      faceModelReady: () => Promise.resolve(true),
+      onFaceModelChange: () => () => {},
+      detectFacesRich,
+    }));
+    vi.doMock('../src/lib/canvas.js', () => ({
+      makeCanvas: (w, h) => {
+        const ctx = {
+          save() {}, restore() {}, clearRect() {}, translate() {}, scale() {},
+          drawImage: vi.fn(),
+          getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4) }),
+        };
+        return { width: w, height: h, getContext: () => ctx };
+      },
+    }));
+
+    const { FaceCache: MockedFaceCache } = await import('../src/engine/face-render.js');
+    const cache = new MockedFaceCache();
+    const layer = { clip: { id: 'crop-1' }, sourceTime: 0, width: 1080, height: 1920 };
+    const info = { key: 'v:1', source: { width: 1080, height: 1920 }, width: 1080, height: 1920, mediaTime: 0, dynamic: true };
+
+    const miss = cache.get(layer, info, null);
+    expect(miss.faces).toHaveLength(0);
+
+    // YuNet delivers normalized face box -> FaceCache retries with square 1.8x crop and maps back to source pixels!
+    const boxes = [{ box: [0.4, 0.3, 0.2, 0.14], score: 0.93 }];
+    const hit = cache.get(layer, info, boxes);
+    expect(hit.faces).toHaveLength(1);
+    expect(detectFacesRich).toHaveBeenCalledTimes(2);
+    // Center of box [0.4..0.6, 0.3..0.44] in 1080x1920 is (540, 710.4)
+    expect(hit.faces[0][0]).toBeCloseTo(540, 0);
+    expect(hit.faces[0][1]).toBeCloseTo(710, 0);
+    // Subsequent call with same frameKey hits cache without re-running detectFacesRich
+    const cached = cache.get(layer, info, boxes);
+    expect(cached.faces).toHaveLength(1);
+    expect(detectFacesRich).toHaveBeenCalledTimes(2);
+
+    cache.dispose();
+    vi.doUnmock('../src/media/face-landmarks.js');
+    vi.doUnmock('../src/lib/canvas.js');
   });
 });

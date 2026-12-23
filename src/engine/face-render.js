@@ -13,6 +13,7 @@ import { detectFacesRich, faceModelReady, faceModelState, onFaceModelChange, MAX
 import { HAIR_SIZE, segmentHair, hairModelReady, hairModelState, onHairModelChange } from '../media/hair-segmenter.js';
 import {
   faceParseState, faceParseAvailable, faceParseReady, onFaceParseChange, onFaceParseFrameReady, createFaceParseCache,
+  getDetectedFaceBoxes,
 } from '../media/face-parser.js';
 import { trackFaces, warpPlan, packHandles, faceMasks, faceWidth, spotRadius, hairRegion } from './face-geometry.js';
 import { stabilizeBytes } from '../model/cutout.js';
@@ -32,6 +33,10 @@ export const FACE_FEAT_UNIT = 15;
 
 /** Longest side of the picture the face model is given. */
 const DETECT_SIDE = 640;
+/** Square side range for cropped MediaPipe FaceLandmarker runs guided by YuNet boxes. */
+const CROP_DETECT_MIN = 256;
+const CROP_DETECT_MAX = 512;
+const CROP_DETECT_PAD = 1.8;
 /** Tiny canvas side used for zero-stall hair mean luminance & shot-cut thumb. */
 const LUMA_SIDE = 64;
 const THUMB_SIDE = 8;
@@ -278,28 +283,31 @@ export class FaceCache {
     this.entries = new Map();
     this.input = null;
     this.ctx = null;
+    this.cropInput = null;
+    this.cropCtx = null;
     this.thumbCanvas = null;
     this.thumbCtx = null;
     this._tick = 0;
   }
 
   /** Faces (source pixels) on the frame of a layer, or null while the model loads. */
-  get(layer, info) {
+  get(layer, info, detectedBoxes = null) {
     if (faceModelState() !== 'ready') {
       faceModelReady();
       return null;
     }
     const { sec, key } = frameOf(layer, info);
+    const hasHints = Array.isArray(detectedBoxes) && detectedBoxes.length > 0;
     let e = this.entries.get(layer.clip.id);
-    if (e && e.frameKey === key) {
+    if (e && e.frameKey === key && !(e.faces.length === 0 && hasHints && !e.usedHints)) {
       e.used = ++this._tick;
       return e;
     }
     const W = info.width || layer.width || 1;
     const H = info.height || layer.height || 1;
-    const detected = this._detect(info.source, W, H);
+    const detected = this._detect(info.source, W, H, hasHints ? detectedBoxes : null);
     if (!detected) return null;
-    const { rich, thumb } = detected;
+    const { rich, thumb, usedHints } = detected;
     const cut = e ? isShotCut(e.thumb, thumb) : false;
     // Strictly forward continuity only (never hold future faces on backward scrub or blend across shot cuts).
     const near = e && !cut && e.W === W && e.H === H && sec >= e.sec && (sec - e.sec) <= 0.25;
@@ -308,7 +316,7 @@ export class FaceCache {
     const foundMeta = rich.map((r) => r.meta);
     const tracks = trackFaces(near ? e.tracks : null, foundPts, sec, dt, foundMeta);
     if (!e) {
-      e = { version: 0, masks: null, masksFor: '', makeup: null, makeupFor: '', plan: null, planFor: '', planVersion: 0, thumb: null, used: 0 };
+      e = { version: 0, masks: null, masksFor: '', makeup: null, makeupFor: '', plan: null, planFor: '', planVersion: 0, thumb: null, used: 0, usedHints: false };
       this.entries.set(layer.clip.id, e);
     }
     Object.assign(e, {
@@ -320,6 +328,7 @@ export class FaceCache {
       faces: tracks.map((t) => t.pts),
       metas: tracks.map((t) => t.meta || null),
       thumb,
+      usedHints: Boolean(usedHints),
       used: ++this._tick,
     });
     e.version++;
@@ -327,7 +336,103 @@ export class FaceCache {
     return e;
   }
 
-  _detect(src, W, H) {
+  _detectCropped(src, W, H, boxes) {
+    const out = [];
+    const seen = [];
+    const minDim = Math.max(1, Math.min(W, H));
+    const minSide = Math.min(128, minDim);
+    const sorted = boxes
+      .filter((b) => Array.isArray(b?.box) && b.box.length === 4 && b.box[2] > 0 && b.box[3] > 0)
+      .slice()
+      .sort((a, b) => (b.box[2] * b.box[3]) - (a.box[2] * a.box[3]))
+      .slice(0, MAX_FACES);
+
+    for (const item of sorted) {
+      const [bx, by, bw, bh] = item.box;
+      const side = Math.min(minDim, Math.max(minSide, Math.round(Math.max(bw * W, bh * H) * CROP_DETECT_PAD)));
+      const cx = (bx + bw * 0.5) * W;
+      const cy = (by + bh * 0.5) * H;
+      const rx = Math.round(Math.max(0, Math.min(W - side, cx - side * 0.5)));
+      const ry = Math.round(Math.max(0, Math.min(H - side, cy - side * 0.5)));
+      const cs = Math.min(CROP_DETECT_MAX, Math.max(CROP_DETECT_MIN, side));
+      if (!this.cropInput) {
+        this.cropInput = makeCanvas(cs, cs);
+        this.cropCtx = this.cropInput.getContext('2d', { willReadFrequently: true });
+      } else if (this.cropInput.width !== cs || this.cropInput.height !== cs) {
+        this.cropInput.width = cs;
+        this.cropInput.height = cs;
+      }
+      if (!this.cropCtx || !drawUpright(this.cropCtx, src, cs, cs, [rx, ry, side, side], H)) continue;
+      let rich;
+      try {
+        rich = detectFacesRich(this.cropInput);
+      } catch (err) {
+        console.error(err);
+        continue;
+      }
+      if (!rich || !rich.length) continue;
+      // Pick the landmark set closest to the crop center (avoids grabbing a bystander in the margin).
+      let best = rich[0];
+      let bestD2 = Infinity;
+      for (const r of rich) {
+        const mx = r.pts[2] - 0.5;
+        const my = r.pts[3] - 0.5;
+        const d2 = mx * mx + my * my;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          best = r;
+        }
+      }
+      const f = best.pts;
+      let sx = 0;
+      let sy = 0;
+      const n = f.length / 2;
+      for (let i = 0; i < f.length; i += 2) {
+        f[i] = rx + f[i] * side;
+        f[i + 1] = ry + f[i + 1] * side;
+        sx += f[i];
+        sy += f[i + 1];
+      }
+      const fcx = sx / Math.max(1, n);
+      const fcy = sy / Math.max(1, n);
+      if (seen.some((p) => Math.hypot(p[0] - fcx, p[1] - fcy) < side * 0.35)) continue;
+      seen.push([fcx, fcy]);
+      out.push(best);
+    }
+    return out;
+  }
+
+  _detect(src, W, H, detectedBoxes = null) {
+    let thumb = null;
+    try {
+      if (!this.thumbCanvas) {
+        this.thumbCanvas = makeCanvas(THUMB_SIDE, THUMB_SIDE);
+        this.thumbCtx = this.thumbCanvas.getContext('2d', { willReadFrequently: true });
+      }
+    } catch {
+      this.thumbCanvas = null;
+      this.thumbCtx = null;
+    }
+
+    if (detectedBoxes && detectedBoxes.length > 0) {
+      const croppedRich = this._detectCropped(src, W, H, detectedBoxes);
+      if (croppedRich.length > 0) {
+        try {
+          if (this.thumbCtx && drawUpright(this.thumbCtx, src, THUMB_SIDE, THUMB_SIDE)) {
+            const data = this.thumbCtx.getImageData(0, 0, THUMB_SIDE, THUMB_SIDE).data;
+            thumb = new Uint8Array(THUMB_SIDE * THUMB_SIDE);
+            for (let i = 0, n = THUMB_SIDE * THUMB_SIDE; i < n; i++) {
+              const o = i * 4;
+              thumb[i] = Math.round(0.2126 * data[o] + 0.7152 * data[o + 1] + 0.0722 * data[o + 2]);
+            }
+          }
+        } catch {
+          thumb = null;
+        }
+        return { rich: croppedRich, thumb, usedHints: true };
+      }
+    }
+
     const k = Math.min(1, DETECT_SIDE / Math.max(W, H));
     const w = Math.max(16, Math.round(W * k));
     const h = Math.max(16, Math.round(H * k));
@@ -352,17 +457,12 @@ export class FaceCache {
         f[i + 1] *= H;
       }
     }
-    let thumb = null;
     try {
-      if (!this.thumbCanvas) {
-        this.thumbCanvas = makeCanvas(THUMB_SIDE, THUMB_SIDE);
-        this.thumbCtx = this.thumbCanvas.getContext('2d', { willReadFrequently: true });
-      }
       thumb = grabThumb(this.thumbCtx, this.thumbCanvas, null, this.ctx, w, h);
     } catch {
       thumb = null;
     }
-    return { rich, thumb };
+    return { rich, thumb, usedHints: Boolean(detectedBoxes?.length) };
   }
 
   /** Region masks of the skin fixes for an entry (cached per frame + target). */
@@ -631,9 +731,11 @@ export function bindFaceLayer(comp, p, layer, info) {
         rawTexture(comp, FACE_FEAT_UNIT, `faceFeat:${id}`, pe.version, pe.width, pe.height, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pe.features, gl.LINEAR);
         parseOn = 1;
         parseHasFace = Boolean(pe.hasFace || pe.faceCoverage >= 0.004);
+        const parseRect = Array.isArray(pe.parseRect) && pe.parseRect.length === 4 ? pe.parseRect : [0, 0, srcW, srcH];
         comp._set(p, 'u_srcSize', srcW, srcH);
+        comp._set(p, 'u_parseRect', parseRect);
         const boxW = pe.faceBox ? Math.max(0.05, pe.faceBox[2] - pe.faceBox[0]) : 0.35;
-        const parseSpotR = Math.max(3, Math.min(28, boxW * srcW * 0.02));
+        const parseSpotR = Math.max(3, Math.min(28, boxW * parseRect[2] * 0.02));
         comp._set(p, 'u_spotR', parseSpotR);
 
         if (fixes) {
@@ -683,12 +785,13 @@ export function bindFaceLayer(comp, p, layer, info) {
 
     if (needLandmarks) {
       const cache = comp.caches.get('face', () => new FaceCache());
-      const e = cache.get(layer, info);
+      const hintBoxes = pe?.detectedBoxes?.length ? pe.detectedBoxes : (pe && parseAvail ? null : getDetectedFaceBoxes(id));
+      const e = cache.get(layer, info, hintBoxes && hintBoxes.length ? hintBoxes : null);
       // Only overwrite reportedFaces with 0 when detection actually ran!
       if (e) {
         reportedFaces = e.faces.length;
       } else {
-        shouldReport = Boolean(parseAvail || prevDet || faceModelState() === 'loading' || faceModelState() === 'failed');
+        shouldReport = Boolean(pe || parseAvail || prevDet || faceModelState() === 'loading' || faceModelState() === 'failed');
       }
       if (e && e.faces.length > 0) {
         comp._set(p, 'u_srcSize', e.W, e.H);

@@ -341,5 +341,158 @@ describe('semantic retouch desktop decoupling & shader integration', () => {
     expect(LAYER_FS).toMatch(/smoothstep\(0\.18,\s*0\.65,\s*pm\.g\)/); // lips
     expect(LAYER_FS).toMatch(/smoothstep\(0\.15,\s*0\.62,\s*pf\.r\)/); // brows
     expect(LAYER_FS).toMatch(/parseHairAt\(/); // hair
+    expect(LAYER_FS).toMatch(/\buniform\s+vec4\s+u_parseRect\b/);
+    expect(LAYER_FS).toMatch(/inParseRect\(/);
+  });
+
+  it('runs two-stage YuNet detect -> square 512x512 ROI parse and exposes parseRect + detectedBoxes', async () => {
+    const drawCalls = [];
+    vi.doMock('../src/lib/canvas.js', () => ({
+      makeCanvas: (w, h) => {
+        const c = makeMockCanvas(w, h);
+        c.__ctx.drawImage = vi.fn((...args) => drawCalls.push({ w: c.width, h: c.height, args }));
+        return c;
+      },
+    }));
+    const detect = vi.fn().mockResolvedValue({
+      faces: [
+        { box: [0.4, 0.3, 0.2, 0.14], score: 0.93, kps: [] },
+        { box: [0.1, 0.1, 0.05, 0.04], score: 0.72, kps: [] },
+      ],
+      elapsedMs: 5.6,
+    });
+    const run = vi.fn().mockResolvedValue(makeParseResult(8, { hasFace: true }));
+    stubDesktopFaceParse({ info: vi.fn().mockResolvedValue({ available: true, backend: 'cpu' }), detect, run });
+
+    const fp = await import('../src/media/face-parser.js');
+    await fp.faceParseReady();
+    // Square ROI on a 1080x1920 vertical frame: max(216, 268.8)*2.1 = 564
+    const roi = fp.computeSquareRoi([0.4, 0.3, 0.2, 0.14], 1080, 1920);
+    expect(roi[2]).toBe(roi[3]);
+    expect(roi[2]).toBe(564);
+    expect(roi[0]).toBeGreaterThanOrEqual(0);
+    expect(roi[1]).toBeGreaterThanOrEqual(0);
+    expect(roi[0] + roi[2]).toBeLessThanOrEqual(1080);
+    expect(roi[1] + roi[3]).toBeLessThanOrEqual(1920);
+
+    const cache = fp.createFaceParseCache();
+    const layer = { clip: { id: 'vert-1' }, sourceTime: 0, width: 1080, height: 1920 };
+    const src = { width: 1080, height: 1920 };
+    cache.get(layer, { key: 'v1', source: src, width: 1080, height: 1920, mediaTime: 0, dynamic: true });
+    await flush(16);
+
+    // Aspect-preserved detect input: 360x640 (no squish!)
+    expect(detect).toHaveBeenCalledTimes(1);
+    expect(detect.mock.calls[0][0].width).toBe(360);
+    expect(detect.mock.calls[0][0].height).toBe(640);
+
+    // Cropped 512x512 ROI sent to BiSeNet with roi: [0,0,1,1]
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0][0]).toMatchObject({ width: 512, height: 512, size: 512, roi: [0, 0, 1, 1] });
+    const entry = cache.peek('vert-1');
+    expect(entry.parseRect).toEqual(roi);
+    expect(entry.detectedBoxes).toHaveLength(2);
+    expect(entry.detectedBoxes[0].score).toBeCloseTo(0.93, 2);
+    expect(fp.getDetectedFaceBoxes('vert-1')).toHaveLength(2);
+
+    // Verify drawImage cropped using source-pixel ROI rect
+    const roiDraw = drawCalls.find((d) => d.w === 512 && d.h === 512 && d.args.length === 9);
+    expect(roiDraw).toBeTruthy();
+    expect(roiDraw.args.slice(1, 5)).toEqual(roi);
+
+    cache.dispose();
+    expect(fp.getDetectedFaceBoxes('vert-1')).toEqual([]);
+  });
+
+  it('binds u_parseRect, u_srcSize, and ROI-scaled u_spotR when BiSeNet is active', async () => {
+    vi.doMock('../src/lib/canvas.js', () => ({ makeCanvas: (w, h) => makeMockCanvas(w, h) }));
+    const detect = vi.fn().mockResolvedValue({
+      faces: [{ box: [0.4, 0.3, 0.2, 0.14], score: 0.94, kps: [] }],
+      elapsedMs: 5,
+    });
+    const run = vi.fn().mockResolvedValue({
+      ...makeParseResult(4, { hasFace: true }),
+      faceBox: [0.25, 0.2, 0.75, 0.8],
+    });
+    stubDesktopFaceParse({ info: vi.fn().mockResolvedValue({ available: true, backend: 'cpu' }), detect, run });
+
+    const fp = await import('../src/media/face-parser.js');
+    await fp.faceParseReady();
+    const fr = await import('../src/engine/face-render.js');
+    const { CacheRegistry } = await import('../src/engine/compositor.js');
+
+    const uniforms = {};
+    const comp = {
+      frame: 1,
+      textures: new Map(),
+      caches: new CacheRegistry(),
+      _bound2d: new Array(16).fill(undefined),
+      _activeUnit: 0,
+      _rawUpload(fn) { fn(); },
+      _seti(_, k, v) { uniforms[k] = v; },
+      _set(_, k, ...vals) { uniforms[k] = vals.length === 1 ? vals[0] : vals; },
+      gl: {
+        TEXTURE0: 0, TEXTURE_2D: 1, TEXTURE_MIN_FILTER: 2, TEXTURE_MAG_FILTER: 3,
+        TEXTURE_WRAP_S: 4, TEXTURE_WRAP_T: 5, CLAMP_TO_EDGE: 6, LINEAR: 7,
+        RGBA: 8, UNSIGNED_BYTE: 9, R8: 10, RED: 11,
+        activeTexture() {}, createTexture: () => ({ id: Math.random() }),
+        bindTexture() {}, texParameteri() {}, texImage2D() {}, texSubImage2D() {},
+        uniform4fv() {},
+      },
+    };
+    const p = { u: new Map() };
+    const layer = {
+      kind: 'media',
+      clip: { id: 'roi-bind' },
+      sourceTime: 0,
+      width: 1080,
+      height: 1920,
+      retouch: { smooth: 40, brighten: 50 },
+    };
+    const info = { key: 'v:1', source: { width: 1080, height: 1920 }, width: 1080, height: 1920, mediaTime: 0, dynamic: true };
+
+    fr.bindFaceLayer(comp, p, layer, info);
+    await flush(16);
+    fr.bindFaceLayer(comp, p, layer, info);
+
+    expect(uniforms.u_parseOn).toBe(1);
+    expect(uniforms.u_srcSize).toEqual([1080, 1920]);
+    expect(uniforms.u_parseRect).toEqual(fp.computeSquareRoi([0.4, 0.3, 0.2, 0.14], 1080, 1920));
+    expect(uniforms.u_spotR).toBeCloseTo(0.5 * 564 * 0.02, 2);
+
+    comp.caches.dispose();
+  });
+
+  it('resets EMA when parseRect shifts and falls back to res.roi when detect returns 0 faces', async () => {
+    vi.doMock('../src/lib/canvas.js', () => ({ makeCanvas: (w, h) => makeMockCanvas(w, h) }));
+    const detect = vi.fn()
+      .mockResolvedValueOnce({ faces: [{ box: [0.1, 0.1, 0.2, 0.2], score: 0.9 }], elapsedMs: 4 })
+      .mockResolvedValueOnce({ faces: [], elapsedMs: 4 });
+    const run = vi.fn()
+      .mockResolvedValueOnce(makeParseResult(4, { skin: 100 }))
+      .mockResolvedValueOnce({ ...makeParseResult(4, { skin: 220 }), roi: [0.2, 0.25, 0.7, 0.75] });
+    stubDesktopFaceParse({ info: vi.fn().mockResolvedValue({ available: true, backend: 'cpu' }), detect, run });
+
+    const fp = await import('../src/media/face-parser.js');
+    await fp.faceParseReady();
+    const cache = fp.createFaceParseCache();
+    const layer = { clip: { id: 'shift-1' }, sourceTime: 0, width: 1000, height: 1000 };
+    const src = { width: 1000, height: 1000 };
+
+    cache.get(layer, { key: 'v1', source: src, width: 1000, height: 1000, mediaTime: 0.0, dynamic: true });
+    await flush(16);
+    expect(cache.peek('shift-1').masks[0]).toBe(100);
+
+    cache.get({ ...layer, sourceTime: 33333 }, { key: 'v1', source: src, width: 1000, height: 1000, mediaTime: 0.0333, dynamic: true });
+    await flush(16);
+    // Different parseRect -> no EMA ghosting (exact 220, not blended with 100)
+    expect(cache.peek('shift-1').masks[0]).toBe(220);
+    const pr = cache.peek('shift-1').parseRect;
+    expect(pr[0]).toBeCloseTo(200, 5);
+    expect(pr[1]).toBeCloseTo(250, 5);
+    expect(pr[2]).toBeCloseTo(500, 5);
+    expect(pr[3]).toBeCloseTo(500, 5);
+
+    cache.dispose();
   });
 });
