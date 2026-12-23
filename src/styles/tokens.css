@@ -77,6 +77,15 @@
   --ruler: #8a8a94;
   --selection: #ffffff;
   --overlay-handle: #ffffff;
+  /* Inline audio waveforms on timeline clips. */
+  --wave-peak: rgba(155, 224, 184, 0.48);
+  --wave-rms: #5ee09b;
+  --wave-warn: #f5b83d;
+  --wave-clip: #ff5c5c;
+  --wave-bg: rgba(8, 12, 20, 0.34);
+  --wave-divider: rgba(255, 255, 255, 0.18);
+  --wave-line: rgba(255, 255, 255, 0.88);
+  --wave-shimmer: rgba(155, 224, 184, 0.32);
 }
 
 :root[data-theme-resolved='light'] {
@@ -113,6 +122,15 @@
   --ruler: #6a6a74;
   --selection: #17171a;
   --overlay-handle: #ffffff;
+  /* Inline audio waveforms on timeline clips. */
+  --wave-peak: rgba(176, 238, 204, 0.56);
+  --wave-rms: #4bd18c;
+  --wave-warn: #f2a93b;
+  --wave-clip: #f04444;
+  --wave-bg: rgba(16, 24, 40, 0.28);
+  --wave-divider: rgba(255, 255, 255, 0.26);
+  --wave-line: rgba(255, 255, 255, 0.94);
+  --wave-shimmer: rgba(176, 238, 204, 0.42);
 }
 
 @media (prefers-reduced-motion: reduce) {

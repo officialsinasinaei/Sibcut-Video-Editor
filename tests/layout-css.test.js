@@ -237,3 +237,38 @@ describe('Wave 3 WCAG contrast, focus rings, timeline CSS, and dead selector cle
     }
   });
 });
+
+describe('inline waveform tokens and overlay styles', () => {
+  const REQUIRED_WAVE_TOKENS = [
+    '--wave-peak',
+    '--wave-rms',
+    '--wave-warn',
+    '--wave-clip',
+    '--wave-bg',
+    '--wave-divider',
+    '--wave-line',
+    '--wave-shimmer',
+  ];
+
+  it('defines all waveform tokens in both dark and light themes', () => {
+    const src = css('tokens.css');
+    for (const sel of [":root[data-theme-resolved='dark']", ":root[data-theme-resolved='light']"]) {
+      const block = new RegExp(`${sel.replace(/[[\]]/g, '\\$&')}\\s*\\{([^}]*)\\}`).exec(src)[1];
+      for (const tok of REQUIRED_WAVE_TOKENS) {
+        expect(block, `${sel} missing ${tok}`).toContain(`${tok}:`);
+      }
+    }
+  });
+
+  it('styles Track C interactive waveform overlay classes and respects prefers-reduced-motion', () => {
+    const tl = css('timeline.css');
+    expect(rule(tl, '.clip-wave-ui')).toMatch(/pointer-events:\s*none/);
+    expect(rule(tl, '.clip-wave-ui')).toMatch(/bottom:\s*0/);
+    expect(rule(tl, '.clip-wave-vol')).toMatch(/cursor:\s*ns-resize/);
+    expect(rule(tl, '.clip-wave-vol')).toMatch(/pointer-events:\s*auto/);
+    expect(tl).toMatch(/\.clip-wave-fade-in,\s*\.clip-wave-fade-out\s*\{[^}]*cursor:\s*ew-resize/);
+    expect(rule(tl, '.clip-wave-tip')).toMatch(/pointer-events:\s*none/);
+    expect(rule(tl, '.tl-clip.locked .clip-wave-ui')).toMatch(/display:\s*none/);
+    expect(tl).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*\.clip-wave-shimmer\s*\{[^}]*animation:\s*none/);
+  });
+});
