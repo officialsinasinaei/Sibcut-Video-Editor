@@ -137,4 +137,76 @@ describe('keyframe panel view', () => {
     expect(animatableProps(vClip)).not.toContain('fx0.dark');
     expect(propLabel('fx0.strength', vClip)).toBe('1. Duotone — Amount');
   });
+
+  it('guards locked tracks, shows visible toast feedback when playhead is outside clip, clamps after snap, and disposes onView', async () => {
+    const p = fixture();
+    p.settings.fps = 30;
+    const [v] = onMain(p, clip('video', 2, 4, { keyframes: keyed().keyframes }));
+    const store = new EditorStore(p);
+    const ctx = { store, player: { playing: false } };
+    ctx.actions = createActions(ctx);
+    let viewCb = null;
+    const unsub = () => { viewCb = null; };
+    let unsubCalled = false;
+    const tl = {
+      el: document.createElement('div'),
+      geometry: () => ({ pps: 100, pad: 16, scrollLeft: 0, headerW: 92, timeToX: (t) => 16 + (t / 1e6) * 100 }),
+      onView: (fn) => {
+        viewCb = fn;
+        return () => {
+          unsubCalled = true;
+          unsub();
+        };
+      },
+      render() {},
+    };
+    const panel = createKeyframePanel(ctx, tl);
+    document.body.append(panel.el);
+    panel.setOpen(true);
+    store.select(v.id);
+
+    // Playhead outside clip shows visible toast (not only aria-live)
+    store.seek(0);
+    panel.el.querySelector('.kf-panel-head .btn').click();
+    [...document.querySelectorAll('.menu-item')].find((b) => b.textContent.includes('Scale')).click();
+    expect(document.body.textContent).toContain('Move the playhead over the clip to add a keyframe');
+    expect([...panel.el.querySelectorAll('.kf-lane')].map((l) => l.dataset.prop)).not.toContain('scale');
+
+    // Locked track disables controls and blocks mutations
+    store.project.tracks[0].locked = true;
+    store.emit('change', { label: 'Lock', structural: false });
+    expect(panel.el.classList.contains('locked')).toBe(true);
+    expect(panel.el.querySelector('.kf-panel-head .btn').disabled).toBe(true);
+    expect(panel.el.querySelector('.kf-toggle').disabled).toBe(true);
+    const keyEl = panel.el.querySelector('.kf-lane[data-prop="x"] .kf-key');
+    keyEl.focus();
+    keyEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+    expect(store.project.tracks[0].clips[0].keyframes.x).toHaveLength(2);
+
+    // Unlock and test dblclick clamp after snap for off-frame clip start/end
+    store.project.tracks[0].locked = false;
+    v.start = 10_000;
+    v.duration = 500_000;
+    store.emit('change', { label: 'Unlock', structural: false });
+    const lane = panel.el.querySelector('.kf-lane[data-prop="x"]');
+    lane.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 30 });
+    lane.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, clientX: 0 }));
+    expect(store.time).toBeGreaterThanOrEqual(v.start);
+    expect(store.time).toBeLessThanOrEqual(v.start + v.duration);
+
+    // onView listener skipped during playback and unsubscribed on dispose
+    ctx.player.playing = true;
+    const rowBefore = panel.el.querySelector('.kf-row');
+    viewCb?.();
+    await new Promise((r) => requestAnimationFrame(r));
+    expect(panel.el.querySelector('.kf-row')).toBe(rowBefore);
+    ctx.player.playing = false;
+    viewCb?.();
+    await new Promise((r) => requestAnimationFrame(r));
+    expect(panel.el.querySelector('.kf-row')).not.toBe(rowBefore);
+    panel.dispose();
+    expect(unsubCalled).toBe(true);
+    panel.el.remove();
+    document.body.replaceChildren();
+  });
 });

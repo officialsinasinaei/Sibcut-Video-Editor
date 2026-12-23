@@ -36,6 +36,7 @@ export function createTimelineCanvases({ el, scroller, store, media, getRows, ge
   let rafId = 0;
   let disposed = false;
   let mediaEpoch = 1;
+  const assetEpochs = new Map();
   let themeColors = null;
 
   const colors = () => (themeColors ||= readTimelineColors(el));
@@ -43,6 +44,23 @@ export function createTimelineCanvases({ el, scroller, store, media, getRows, ge
     themeColors = null;
     mediaEpoch++;
   };
+
+  function assetEpochFor(asset) {
+    return (asset.hash ? assetEpochs.get(`h:${asset.hash}`) || 0 : 0) + (asset.id ? assetEpochs.get(`i:${asset.id}`) || 0 : 0);
+  }
+
+  function beatsSig(beats) {
+    if (!beats?.length) return '';
+    let h = 2166136261;
+    for (let i = 0; i < beats.length; i++) {
+      const v = Math.round(beats[i]);
+      h ^= v & 0xffffffff;
+      h = Math.imul(h, 16777619);
+      h ^= Math.floor(v / 0x100000000) & 0xffffffff;
+      h = Math.imul(h, 16777619);
+    }
+    return `${beats.length}:${h >>> 0}`;
+  }
 
   function drawFilm(g, clip, asset, s0, cw, ch, pps) {
     const pictureSize = pictureSizeFor(clip, asset);
@@ -149,7 +167,10 @@ export function createTimelineCanvases({ el, scroller, store, media, getRows, ge
         const asset = store.project.assets[clip.assetId];
         if (!asset) continue;
         // Cache key excludes sub-pixel scroll offset; reuse while the visible slice stays inside the overscanned tile.
-        const baseSig = `${ch}|${dpr}|${pps}|${clip.in}|${clip.duration}|${clip.speed || 1}|${clip.freeze ? 1 : 0}|${clip.volume ?? 1}|${clip.beats ? clip.beats.length : 0}|${asset.id}|${mediaEpoch}`;
+        const pic = pictureSizeFor(clip, asset);
+        const picSig = pic ? `${pic.width}x${pic.height}` : `${asset.width || 0}x${asset.height || 0}`;
+        const curveSig = clip.speedCurve ? JSON.stringify(clip.speedCurve) : '';
+        const baseSig = `${ch}|${dpr}|${pps}|${clip.in}|${clip.duration}|${clip.speed || 1}|${curveSig}|${clip.freeze ? 1 : 0}|${clip.volume ?? 1}|${beatsSig(clip.beats)}|${picSig}|${asset.id}|${mediaEpoch}|${assetEpochFor(asset)}`;
         if (
           e._cvBaseSig === baseSig &&
           cv.width === e._cvTargetW &&
@@ -202,8 +223,16 @@ export function createTimelineCanvases({ el, scroller, store, media, getRows, ge
     rafId = requestAnimationFrame(drawCanvases);
   }
 
-  const onMediaUpdated = () => {
-    mediaEpoch++;
+  const onMediaUpdated = (ev) => {
+    if (ev?.hash) {
+      const k = `h:${ev.hash}`;
+      assetEpochs.set(k, (assetEpochs.get(k) || 0) + 1);
+    } else if (ev?.assetId) {
+      const k = `i:${ev.assetId}`;
+      assetEpochs.set(k, (assetEpochs.get(k) || 0) + 1);
+    } else {
+      mediaEpoch++;
+    }
     queueCanvases();
   };
   const mediaOffs = [media.on('thumb', onMediaUpdated), media.on('peaks', onMediaUpdated)];

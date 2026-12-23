@@ -700,3 +700,291 @@ describe('cutout clip status bar', () => {
   });
 });
 
+describe('Wave 2 timeline regressions', () => {
+  it('does not record an empty Move clip undo step when a dragged clip snaps back to its origin', () => {
+    const p = fixture();
+    const [v] = onMain(p, clip('video', 0, 2));
+    const { store, tl, tracks, node, pointer } = mountTimeline(p);
+    store.setToggle('snap', true);
+    store.setToggle('ripple', false);
+    const steps = store.history.undoStack.length;
+    const x0 = 16 + 10;
+    pointer(node(v.id), 'pointerdown', x0, 50);
+    pointer(tracks, 'pointermove', x0 + 5, 50); // past 3px threshold, still within 8px snap to 0
+    pointer(tracks, 'pointerup', x0 + 5, 50);
+    expect(T.findClip(store.project, v.id).clip.start).toBe(0);
+    expect(store.history.undoStack.length).toBe(steps);
+    tl.dispose();
+  });
+
+  it('clamps timeline keyframe drag after snapToFrame for off-frame clips', () => {
+    const p = fixture();
+    p.settings.fps = 30;
+    const offStart = 10_000; // between frames at 30 fps (frame ~33333us)
+    const [v] = onMain(p, clip('video', 0, 1, { start: offStart, duration: 500_000, keyframes: { opacity: [{ t: 0, v: 1, ease: 'linear' }, { t: 500_000, v: 0, ease: 'linear' }] } }));
+    const { store, tl, tracks, node, pointer } = mountTimeline(p);
+    store.select(v.id);
+    tl.render();
+    const dots = node(v.id).querySelectorAll('.kf-dot');
+    const firstDot = dots[0];
+    pointer(firstDot, 'pointerdown', 16 + (offStart / 1e6) * tl.pps);
+    pointer(tracks, 'pointermove', 16 + (offStart / 1e6) * tl.pps - 20);
+    pointer(tracks, 'pointerup', 16 + (offStart / 1e6) * tl.pps - 20);
+    const keys = T.findClip(store.project, v.id).clip.keyframes.opacity;
+    expect(keys.every((k) => k.t >= 0 && k.t <= 500_000)).toBe(true);
+    tl.dispose();
+  });
+
+  it('keeps marker drag atomic, accounts for scroll, shows snapLine, and cancels cleanly', () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 4), clip('video', 4, 4));
+    p.markers = [{ id: 'm1', time: s(1), color: '#f5b83d', label: 'Beat' }];
+    const { store, tl, contentAt, pointer } = mountTimeline(p);
+    store.setToggle('snap', true);
+    const ruler = tl.el.querySelector('.tl-ruler');
+    const snapLine = tl.el.querySelector('.tl-snap-line');
+    const pps = tl.pps;
+    const x0 = 16 + 1 * pps;
+    // Start dragging m1, then scroll right by 2s and move near the 4s cut
+    pointer(ruler, 'pointerdown', x0);
+    contentAt(-2 * pps);
+    pointer(ruler, 'pointermove', 16 + 2 * pps + 3);
+    // Project marker must NOT be mutated during drag
+    expect(store.project.markers[0].time).toBe(s(1));
+    expect(snapLine.hidden).toBe(false);
+    // Cancel leaves marker untouched
+    pointer(ruler, 'pointercancel', 16 + 2 * pps + 3);
+    expect(store.project.markers[0].time).toBe(s(1));
+    expect(snapLine.hidden).toBe(true);
+
+    // Drag again and commit on pointerup
+    contentAt(0);
+    pointer(ruler, 'pointerdown', x0);
+    contentAt(-2 * pps);
+    pointer(ruler, 'pointermove', 16 + 2 * pps + 3);
+    expect(store.project.markers[0].time).toBe(s(1));
+    pointer(ruler, 'pointerup', 16 + 2 * pps + 3);
+    expect(store.project.markers[0].time).toBe(s(4));
+    expect(snapLine.hidden).toBe(true);
+    tl.dispose();
+  });
+
+  it('rolls back the empty track and undo/redo entry when asset drop onto a new track fails', () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 2));
+    const { store, ctx, tl } = mountTimeline(p);
+    // Seed a redo entry to confirm failed drop doesn't destroy it
+    store.update('Rename', (proj) => void (proj.name = 'Temp'), { structural: false });
+    store.undo();
+    const tracksBefore = store.project.tracks.length;
+    const undoBefore = store.history.undoStack.length;
+    const redoBefore = store.history.redoStack.map((e) => e.label);
+
+    vi.spyOn(ctx.actions, 'addAsset').mockReturnValue(null);
+    tl.dropPayload(JSON.stringify({ kind: 'asset', assetId: 'img' }), { start: 0, y: 2 });
+
+    expect(store.project.tracks.length).toBe(tracksBefore);
+    expect(store.history.undoStack.length).toBe(undoBefore);
+    expect(store.history.redoStack.map((e) => e.label)).toEqual(redoBefore);
+    tl.dispose();
+  });
+
+  it('throttles marquee selection via rAF, flushes on pointerup, and snaps click-seek', () => {
+    const p = fixture();
+    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    const { store, tl, tracks, pointer } = mountTimeline(p);
+    const selectSpy = vi.spyOn(store, 'select');
+    const pps = tl.pps;
+    // Drag marquee across both clips with many pointermove events
+    pointer(tracks, 'pointerdown', 16 + 10, 200);
+    for (let dx = 10; dx <= 3 * pps; dx += 5) {
+      pointer(tracks, 'pointermove', 16 + 10 + dx, 10);
+    }
+    expect(selectSpy.mock.calls.length).toBe(0); // throttled until rAF
+    pointer(tracks, 'pointerup', 16 + 10 + 3 * pps, 10);
+    expect(new Set(store.selectedIds)).toEqual(new Set([a.id, b.id]));
+
+    // Click empty space near 2s cut snaps seek to 2s
+    store.setToggle('snap', true);
+    pointer(tracks, 'pointerdown', 16 + 2 * pps + 3, 200);
+    pointer(tracks, 'pointerup', 16 + 2 * pps + 3, 200);
+    expect(store.time).toBe(s(2));
+    tl.dispose();
+  });
+
+  it('clamps trim preview transform, player preview time, and tooltip to >= 0 on rippled main stills', () => {
+    const p = fixture();
+    const [img] = onMain(p, clip('image', 0, 2));
+    const { store, ctx, tl, tracks, node, pointer } = mountTimeline(p);
+    const setPreview = vi.spyOn(ctx.player, 'setPreview');
+    store.setToggle('ripple', true);
+    store.setToggle('snap', false);
+    const edge = node(img.id).querySelector('.clip-trim.l');
+    pointer(edge, 'pointerdown', 16);
+    pointer(tracks, 'pointermove', 16 - 2 * tl.pps);
+    const tip = tl.el.querySelector('.tl-tip');
+    expect(node(img.id).style.transform).toBe('translateX(16px)');
+    expect(tip.textContent).not.toMatch(/-\d/);
+    expect(setPreview.mock.calls.at(-1)?.[0]).toBe(0);
+    pointer(tracks, 'pointerup', 16 - 2 * tl.pps);
+    tl.dispose();
+  });
+
+  it('shows snapLine during ruler scrub and highlights target track with snapped insertLine on dragover', () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    const { store, tl, content } = mountTimeline(p);
+    store.setToggle('snap', true);
+    const ruler = tl.el.querySelector('.tl-ruler');
+    const snapLine = tl.el.querySelector('.tl-snap-line');
+    const insertLine = tl.el.querySelector('.tl-insert-line');
+    const nearCut = 16 + 2 * tl.pps + 3;
+
+    ruler.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: nearCut, pointerId: 1, button: 0 }));
+    expect(snapLine.hidden).toBe(false);
+    expect(snapLine.style.transform).toBe(`translateX(${16 + 2 * tl.pps}px)`);
+    ruler.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: nearCut, pointerId: 1 }));
+    expect(snapLine.hidden).toBe(true);
+
+    const dragOver = new Event('dragover', { bubbles: true, cancelable: true });
+    Object.assign(dragOver, { clientX: nearCut, clientY: 50, dataTransfer: { types: ['application/x-video-studio'], dropEffect: '' } });
+    content.dispatchEvent(dragOver);
+    expect(snapLine.hidden).toBe(false);
+    expect(insertLine.hidden).toBe(false);
+    expect(insertLine.style.transform).toBe(`translateX(${16 + 2 * tl.pps}px)`);
+    expect(tl.el.querySelector(`.tl-lane[data-track="${T.findClip(store.project, a.id).track.id}"]`).classList.contains('drop-target')).toBe(true);
+
+    const dragLeave = new Event('dragleave', { bubbles: true });
+    Object.defineProperty(dragLeave, 'relatedTarget', { value: document.body });
+    content.dispatchEvent(dragLeave);
+    expect(snapLine.hidden).toBe(true);
+    expect(insertLine.hidden).toBe(true);
+    expect(tl.el.querySelector('.tl-lane.drop-target')).toBe(null);
+    tl.dispose();
+  });
+
+  it('updates clip badge signature when clip.freeze toggles', () => {
+    const p = fixture();
+    const [v] = onMain(p, clip('video', 0, 2));
+    const { store, tl, node } = mountTimeline(p);
+    expect(node(v.id).querySelectorAll('.badge').length).toBe(0);
+    store.update('Freeze', (proj) => {
+      T.findClip(proj, v.id).clip.freeze = true;
+    });
+    tl.render();
+    expect(node(v.id).querySelectorAll('.badge').length).toBe(1);
+    tl.dispose();
+  });
+
+  it('invalidates only matching asset canvases on thumb/peaks events and tracks speedCurve/beats/pictureSize changes', async () => {
+    const listeners = new Map();
+    const media = {
+      on: (evt, fn) => {
+        if (!listeners.has(evt)) listeners.set(evt, new Set());
+        listeners.get(evt).add(fn);
+        return () => listeners.get(evt).delete(fn);
+      },
+      thumb: () => null,
+      peaksNow: () => ({ rate: 10, max: 1, data: new Float32Array(100) }),
+      peaks() {},
+    };
+    const p = fixture();
+    p.assets.a1 = { id: 'a1', hash: 'h1', kind: 'video', name: 'a1', duration: s(5), width: 100, height: 100 };
+    p.assets.a2 = { id: 'a2', hash: 'h2', kind: 'video', name: 'a2', duration: s(5), width: 100, height: 100 };
+    const [c1] = onMain(p, clip('video', 0, 2, { assetId: 'a1' }));
+    const c2 = clip('video', 0, 2, { assetId: 'a2' });
+    T.addClip(p, c2, { ripple: false });
+    const store = new EditorStore(p);
+    const { createTimelineCanvases } = await import('../src/ui/timeline/timeline-canvases.js');
+    const el = document.createElement('div');
+    const scroller = { scrollLeft: 0, clientWidth: 600 };
+    const mkEntry = (id) => {
+      const node = document.createElement('div');
+      document.body.append(node);
+      const cv = document.createElement('canvas');
+      cv.getContext = () => ({ setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, drawImage() {}, fillRect() {} });
+      return { node, cv };
+    };
+    const clipEls = new Map([[c1.id, mkEntry(c1.id)], [c2.id, mkEntry(c2.id)]]);
+    const canvases = createTimelineCanvases({
+      el,
+      scroller,
+      store,
+      media,
+      getRows: () => p.tracks.map((track, i) => ({ track, y: i * 50, h: 50 })),
+      getClipEls: () => clipEls,
+      getPps: () => 40,
+      timeToX: (t) => 16 + (t / 1e6) * 40,
+    });
+    const flush = () => new Promise((r) => requestAnimationFrame(r));
+    canvases.queueCanvases();
+    await flush();
+    const sig1 = clipEls.get(c1.id)._cvSig;
+    const sig2 = clipEls.get(c2.id)._cvSig;
+    expect(sig1).toBeTruthy();
+    expect(sig2).toBeTruthy();
+
+    // Targeted thumb event for h1 only invalidates c1, not c2
+    for (const fn of listeners.get('thumb')) fn({ hash: 'h1' });
+    await flush();
+    expect(clipEls.get(c1.id)._cvSig).not.toBe(sig1);
+    expect(clipEls.get(c2.id)._cvSig).toBe(sig2);
+
+    // speedCurve shape change invalidates c1 even with same mean speed
+    const prevCurveSig = clipEls.get(c1.id)._cvSig;
+    c1.speedCurve = [{ t: 0, s: 1 }, { t: 0.5, s: 2 }, { t: 1, s: 1 }];
+    canvases.queueCanvases();
+    await flush();
+    expect(clipEls.get(c1.id)._cvSig).not.toBe(prevCurveSig);
+
+    // pictureSize change invalidates c1
+    const prevPicSig = clipEls.get(c1.id)._cvSig;
+    c1.pictureSize = { width: 50, height: 100 };
+    canvases.queueCanvases();
+    await flush();
+    expect(clipEls.get(c1.id)._cvSig).not.toBe(prevPicSig);
+
+    // beat position change with same length invalidates c1
+    c1.beats = [s(0.5), s(1.0)];
+    canvases.queueCanvases();
+    await flush();
+    const prevBeatSig = clipEls.get(c1.id)._cvSig;
+    c1.beats = [s(0.6), s(1.0)];
+    canvases.queueCanvases();
+    await flush();
+    expect(clipEls.get(c1.id)._cvSig).not.toBe(prevBeatSig);
+
+    canvases.dispose();
+  });
+
+  it('auto-scrolls vertically when dragging a clip near top/bottom edges of a scrollable timeline', () => {
+    vi.useFakeTimers();
+    try {
+      const p = fixture();
+      const [v] = onMain(p, clip('video', 0, 2));
+      const { tl, tracks, scroller, node, pointer } = mountTimeline(p);
+      scroller.getBoundingClientRect = () => ({ left: 0, top: 0, right: 800, bottom: 200, width: 800, height: 200, x: 0, y: 0 });
+      Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 800 });
+      Object.defineProperty(scroller, 'scrollWidth', { configurable: true, value: 800 });
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 });
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 600 });
+      let st = 0;
+      Object.defineProperty(scroller, 'scrollTop', {
+        configurable: true,
+        get: () => st,
+        set: (val) => {
+          st = Math.max(0, Math.min(400, val));
+        },
+      });
+      pointer(node(v.id), 'pointerdown', 120, 50);
+      pointer(tracks, 'pointermove', 120, 196);
+      vi.advanceTimersByTime(160);
+      expect(st).toBeGreaterThan(0);
+      pointer(tracks, 'pointerup', 120, 196);
+      tl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+

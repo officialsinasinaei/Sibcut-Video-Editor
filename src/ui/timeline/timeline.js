@@ -202,16 +202,24 @@ export function createTimeline(ctx) {
     return capRight;
   }
 
+  let markerPreview = null;
+  function setMarkerPreview(next) {
+    markerPreview = next;
+  }
+
   function drawRulerNow() {
     const width = scroller.clientWidth - headerWidth();
     rulerCanvas.style.transform = `translateX(${scroller.scrollLeft}px)`;
+    const markers = markerPreview
+      ? store.project.markers.map((m) => (m.id === markerPreview.id ? { ...m, time: markerPreview.time } : m))
+      : store.project.markers;
     drawRuler(rulerCanvas, {
       scrollLeft: scroller.scrollLeft,
       width: Math.max(10, width),
       pps,
       pad: PAD,
       fps: store.fps,
-      markers: store.project.markers,
+      markers,
       range: store.project.range || null,
       startLabelX: capReach() + 3,
       colors: canvases.colors(),
@@ -312,7 +320,7 @@ export function createTimeline(ctx) {
     getPressedId: () => pressedId,
     getPointerFocus: () => pointerFocus,
     setActiveId: (id) => { activeId = id; },
-    contentPoint, timeToX, xToTime, headerWidth, drawRulerNow, render, queueRender, notifyView, scrollSeek,
+    contentPoint, timeToX, xToTime, headerWidth, drawRulerNow, setMarkerPreview, render, queueRender, notifyView, scrollSeek,
   });
 
   // ---- Store wiring --------------------------------------------------------
@@ -405,7 +413,7 @@ export function createTimeline(ctx) {
     },
   };
   const kfPanel = createKeyframePanel(ctx, api);
-  offs.push(onPrefsChange(() => { canvases.invalidateTheme(); render(true); }));
+  offs.push(onPrefsChange(() => { canvases.invalidateTheme(); render(); }));
   el.insertBefore(kfPanel.el, emptyHint);
   return api;
 }

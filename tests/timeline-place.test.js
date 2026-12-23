@@ -263,6 +263,16 @@ describe('moveClip', () => {
     expect(moveClip(p, t.id, { start: s(5) }, RIPPLE)).toBe(false);
     expect(t.start).toBe(s(1));
   });
+
+  it('returns false when a move ends back on the same track and start (no-op)', () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 2));
+    const t = clip('text', 1, 2);
+    addClip(p, t, FREE);
+    expect(moveClip(p, t.id, { start: s(1), trackId: trackOf(p, t.id).id }, FREE)).toBe(false);
+    expect(moveClip(p, a.id, { start: s(0), trackId: mainTrack(p).id }, FREE)).toBe(false);
+    expect(moveClip(p, a.id, { start: s(-1), trackId: mainTrack(p).id }, FREE)).toBe(false);
+  });
 });
 
 describe('pruneTracks and resolveOverlaps', () => {

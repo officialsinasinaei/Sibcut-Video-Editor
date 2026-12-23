@@ -295,7 +295,7 @@ export function createClipsRenderer(ctx, env) {
         e.node.tabIndex = clip.id === activeId ? 0 : -1;
         const label = clipText(clip);
         if (clip.multicam) multicams.push(clip);
-        const sig = `${label}|${clip.duration}|${clip.speed}|${clip.muted}|${row.track.locked}|${clip.start}|${clip.disabled}|${clip.group}|${clip.label}|${hasCurve(clip)}|${Boolean(clip.filter)}|${clip.effects?.length || 0}`;
+        const sig = `${label}|${clip.duration}|${clip.speed}|${Boolean(clip.freeze)}|${clip.muted}|${row.track.locked}|${clip.start}|${clip.disabled}|${clip.group}|${clip.label}|${hasCurve(clip)}|${Boolean(clip.filter)}|${clip.effects?.length || 0}`;
         if (e.sig !== sig) {
           e.sig = sig;
           e.name.textContent = label;

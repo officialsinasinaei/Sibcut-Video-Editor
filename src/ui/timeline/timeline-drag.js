@@ -89,47 +89,68 @@ export function createTimelineDrag(ctx, env) {
   // Edge auto-scroll while dragging or scrubbing (progressive speed near/past edges).
   let scrollRaf = 0;
   let scrollLastTs = 0;
-  let scrollV = 0;
+  let scrollVX = 0;
+  let scrollVY = 0;
   let scrollStep = null;
 
   function isAutoScrolling() {
-    if (!scrollV) return false;
-    if (scrollV < 0) return scroller.scrollLeft > 0;
-    const maxScroll = scroller.scrollWidth - scroller.clientWidth;
-    return maxScroll <= 0 || scroller.scrollLeft < maxScroll;
+    const maxX = scroller.scrollWidth - scroller.clientWidth;
+    const xCan = scrollVX < 0 ? scroller.scrollLeft > 0 : scrollVX > 0 ? (maxX <= 0 || scroller.scrollLeft < maxX) : false;
+    const maxY = scroller.scrollHeight - scroller.clientHeight;
+    const yCan = scrollVY < 0 ? scroller.scrollTop > 0 : scrollVY > 0 ? (maxY <= 0 || scroller.scrollTop < maxY) : false;
+    return xCan || yCan;
   }
 
   function autoScrollTick(now) {
-    if (!scrollV) {
+    if (!scrollVX && !scrollVY) {
       scrollRaf = 0;
       return;
     }
     const dt = scrollLastTs ? Math.min(48, Math.max(4, now - scrollLastTs)) : 16.667;
     scrollLastTs = now;
-    const prev = scroller.scrollLeft;
-    scroller.scrollLeft += scrollV * (dt / 16.667);
-    if (scroller.scrollLeft !== prev) scrollStep?.();
+    const scale = dt / 16.667;
+    const prevX = scroller.scrollLeft;
+    const prevY = scroller.scrollTop;
+    if (scrollVX) scroller.scrollLeft += scrollVX * scale;
+    if (scrollVY) scroller.scrollTop += scrollVY * scale;
+    if (scroller.scrollLeft !== prevX || scroller.scrollTop !== prevY) scrollStep?.();
     scrollRaf = requestAnimationFrame(autoScrollTick);
   }
 
-  function autoScroll(ev, onStep = null) {
+  function autoScroll(ev, onStep = null, { vertical = true } = {}) {
     const r = scroller.getBoundingClientRect();
     const left = r.left + headerWidth();
     const right = r.left + scroller.clientWidth;
     if (ev.clientX < left + SCROLL_EDGE_PX) {
       const d = Math.max(0, left + SCROLL_EDGE_PX - ev.clientX);
-      scrollV = -Math.min(32, 4 + d * 0.4);
+      scrollVX = -Math.min(32, 4 + d * 0.4);
     } else if (ev.clientX > right - SCROLL_EDGE_PX) {
       const d = Math.max(0, ev.clientX - (right - SCROLL_EDGE_PX));
-      scrollV = Math.min(32, 4 + d * 0.4);
+      scrollVX = Math.min(32, 4 + d * 0.4);
     } else {
-      scrollV = 0;
+      scrollVX = 0;
+    }
+    if (vertical && scroller.scrollHeight > scroller.clientHeight && scroller.clientHeight > 0) {
+      const rulerH = scroller.querySelector('.tl-ruler')?.offsetHeight || 0;
+      const top = r.top + rulerH;
+      const bottom = r.top + scroller.clientHeight;
+      if (ev.clientY < top + SCROLL_EDGE_PX) {
+        const d = Math.max(0, top + SCROLL_EDGE_PX - ev.clientY);
+        scrollVY = -Math.min(24, 4 + d * 0.35);
+      } else if (ev.clientY > bottom - SCROLL_EDGE_PX) {
+        const d = Math.max(0, ev.clientY - (bottom - SCROLL_EDGE_PX));
+        scrollVY = Math.min(24, 4 + d * 0.35);
+      } else {
+        scrollVY = 0;
+      }
+    } else {
+      scrollVY = 0;
     }
     scrollStep = onStep;
-    if (scrollV && !scrollRaf) {
+    if ((scrollVX || scrollVY) && !scrollRaf) {
       scrollLastTs = 0;
       scrollRaf = requestAnimationFrame(autoScrollTick);
-    } else if (!scrollV) {
+    } else if (!scrollVX && !scrollVY) {
       stopAutoScroll();
     }
   }
@@ -138,7 +159,8 @@ export function createTimelineDrag(ctx, env) {
     if (scrollRaf) cancelAnimationFrame(scrollRaf);
     scrollRaf = 0;
     scrollLastTs = 0;
-    scrollV = 0;
+    scrollVX = 0;
+    scrollVY = 0;
     scrollStep = null;
   }
 
@@ -226,8 +248,8 @@ export function createTimelineDrag(ctx, env) {
       if (!moved && Math.abs(p.x - p0.x) < 3) return;
       moved = true;
       player.pause();
-      to = Math.round(clamp(from + ((p.x - p0.x) / pps) * US, 0, clip.duration));
-      to = snapToFrame(clip.start + to, store.fps) - clip.start;
+      const snapped = snapToFrame(clip.start + from + ((p.x - p0.x) / pps) * US, store.fps);
+      to = Math.round(clamp(snapped - clip.start, 0, clip.duration));
       if (dot) dot.style.left = `${(to / US) * pps}px`;
       tip.show(ev, `Keyframe ${timecode(clip.start + to, store.fps)}`);
     };
@@ -255,17 +277,13 @@ export function createTimelineDrag(ctx, env) {
     let moved = false;
     const additive = e.shiftKey || e.metaKey || e.ctrlKey;
     const base = additive ? new Set(store.selection) : new Set();
+    let selectRaf = 0;
+    let pendingRect = null;
+    let lastSelectedKey = null;
     tracksEl.setPointerCapture(e.pointerId);
-    const move = (ev) => {
-      const p = contentPoint(ev);
-      if (!moved && Math.hypot(p.x - p0.x, p.y - p0.y) < 4) return;
-      moved = true;
-      const x0 = Math.min(p0.x, p.x);
-      const x1 = Math.max(p0.x, p.x);
-      const y0 = Math.min(p0.y, p.y);
-      const y1 = Math.max(p0.y, p.y);
-      Object.assign(marquee.style, { left: `${x0}px`, top: `${y0}px`, width: `${x1 - x0}px`, height: `${y1 - y0}px` });
-      marquee.hidden = false;
+    const applySelection = (rect) => {
+      if (!rect) return;
+      const { x0, x1, y0, y1 } = rect;
       const ta = xToTime(x0);
       const tbb = xToTime(x1);
       const ids = new Set(base);
@@ -273,17 +291,64 @@ export function createTimelineDrag(ctx, env) {
         if (row.y + row.h < y0 || row.y > y1) continue;
         for (const c of row.track.clips) if (T.clipEnd(c) > ta && c.start < tbb) ids.add(c.id);
       }
-      store.select(T.expandGroups(store.project, [...ids]));
+      const next = T.expandGroups(store.project, [...ids]);
+      const key = next.join('\0');
+      if (key === lastSelectedKey) return;
+      lastSelectedKey = key;
+      store.select(next);
     };
-    const up = () => {
+    const updateAt = (ev) => {
+      const p = contentPoint(ev);
+      if (!moved && Math.hypot(p.x - p0.x, p.y - p0.y) < 4) return;
+      moved = true;
+      drag.active = true;
+      drag.last = ev;
+      const x0 = Math.min(p0.x, p.x);
+      const x1 = Math.max(p0.x, p.x);
+      const y0 = Math.min(p0.y, p.y);
+      const y1 = Math.max(p0.y, p.y);
+      Object.assign(marquee.style, { left: `${x0}px`, top: `${y0}px`, width: `${x1 - x0}px`, height: `${y1 - y0}px` });
+      marquee.hidden = false;
+      pendingRect = { x0, x1, y0, y1 };
+      if (!selectRaf) {
+        selectRaf = requestAnimationFrame(() => {
+          selectRaf = 0;
+          const rect = pendingRect;
+          pendingRect = null;
+          applySelection(rect);
+        });
+      }
+    };
+    drag = { type: 'marquee', ids: new Set(), cls: '', active: false, move: (ev) => updateAt(ev), last: null };
+    const move = (ev) => {
+      drag.last = ev;
+      updateAt(ev);
+      if (moved) autoScroll(ev, () => updateAt(drag.last));
+    };
+    const up = (ev) => {
       marquee.hidden = true;
       tracksEl.removeEventListener('pointermove', move);
       tracksEl.removeEventListener('pointerup', up);
       tracksEl.removeEventListener('pointercancel', up);
-      if (!moved) {
-        if (!additive) store.clearSelection();
-        store.seek(snapToFrame(startT, store.fps));
+      stopAutoScroll();
+      drag = null;
+      if (selectRaf) {
+        cancelAnimationFrame(selectRaf);
+        selectRaf = 0;
       }
+      if (moved) {
+        if (ev?.type !== 'pointercancel' && pendingRect) applySelection(pendingRect);
+        pendingRect = null;
+        return;
+      }
+      pendingRect = null;
+      if (!additive) store.clearSelection();
+      let t = startT;
+      if (store.toggles.snap !== ev?.altKey) {
+        const s = T.snap(t, T.snapPoints(store.project, {}), snapThreshold());
+        if (s.snapped) t = s.time;
+      }
+      store.seek(snapToFrame(t, store.fps));
     };
     tracksEl.addEventListener('pointermove', move);
     tracksEl.addEventListener('pointerup', up);
@@ -476,7 +541,7 @@ export function createTimelineDrag(ctx, env) {
       drag.last = ev;
       const p = contentPoint(ev);
       if (!moved && Math.abs(p.x - p0.x) < 2) return;
-      autoScroll(ev); // reads layout, so before the writes below
+      autoScroll(ev, null, { vertical: false }); // reads layout, so before the writes below
       if (!moved) {
         moved = true;
         drag.active = true;
@@ -498,11 +563,13 @@ export function createTimelineDrag(ctx, env) {
       showSnap(snapAt);
       const start = edge === 'start' ? at : clip.start;
       const end = edge === 'end' ? at : T.clipEnd(clip);
-      node.style.transform = `translateX(${timeToX(start)}px)`;
+      const visualStart = Math.max(0, start);
+      const previewAt = Math.max(0, at);
+      node.style.transform = `translateX(${timeToX(visualStart)}px)`;
       node.style.width = `${Math.max(2, ((end - start) / US) * pps)}px`;
       // Preview the frame at the new edge.
-      player.setPreview(edge === 'start' ? at : Math.max(start, at - Math.round(US / store.fps)));
-      tip.show(ev, `${edge === 'start' ? 'Start' : 'End'} ${timecode(at, store.fps)}  Duration ${timecode(end - start, store.fps)}`);
+      player.setPreview(edge === 'start' ? previewAt : Math.max(visualStart, previewAt - Math.round(US / store.fps)));
+      tip.show(ev, `${edge === 'start' ? 'Start' : 'End'} ${timecode(previewAt, store.fps)}  Duration ${timecode(end - start, store.fps)}`);
     };
     const up = () => {
       tracksEl.removeEventListener('pointermove', move);
@@ -580,6 +647,7 @@ export function createTimelineDrag(ctx, env) {
     rowAt,
     dropTarget,
     snapThreshold,
+    showSnap,
     chipDown,
     autoScroll,
     stopAutoScroll,

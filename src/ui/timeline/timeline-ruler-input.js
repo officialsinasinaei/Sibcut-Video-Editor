@@ -16,9 +16,9 @@ export function bindTimelineInput(ctx, env) {
   const {
     ruler, playhead, content, scroller, tracksEl, previewLine, insertLine, clipEls,
     dragCtrl, getRows, getPps, setPps, getCentered, getPressedId, getPointerFocus, setActiveId,
-    contentPoint, timeToX, xToTime, headerWidth, drawRulerNow, render, queueRender, notifyView, scrollSeek,
+    contentPoint, timeToX, xToTime, headerWidth, drawRulerNow, setMarkerPreview, render, queueRender, notifyView, scrollSeek,
   } = env;
-  const { tip, rowAt, dropTarget, snapThreshold, autoScroll, stopAutoScroll, isAutoScrolling, getDrag } = dragCtrl;
+  const { tip, rowAt, dropTarget, snapThreshold, showSnap, autoScroll, stopAutoScroll, isAutoScrolling, getDrag } = dragCtrl;
 
   // Ruler and playhead scrubbing.
   function scrub(e) {
@@ -33,18 +33,23 @@ export function bindTimelineInput(ctx, env) {
     const at = (ev) => {
       const r = content.getBoundingClientRect();
       let t = xToTime(ev.clientX - r.left);
+      let snapAt = null;
       // Alt flips snapping, as when dragging clips, trims and markers; pause snapping while edge-scrolling.
       if (store.toggles.snap !== ev.altKey && !isAutoScrolling()) {
         pts ||= T.snapPoints(store.project, {});
         const s = T.snap(t, pts, snapThreshold());
-        if (s.snapped) t = s.time;
+        if (s.snapped) {
+          t = s.time;
+          snapAt = s.time;
+        }
       }
+      showSnap(snapAt);
       store.seek(snapToFrame(t, store.fps));
     };
     at(e);
     const move = (ev) => {
       lastEv = ev;
-      if (!getCentered()) autoScroll(ev, () => at(lastEv));
+      if (!getCentered()) autoScroll(ev, () => at(lastEv), { vertical: false });
       at(ev);
     };
     const up = () => {
@@ -52,6 +57,7 @@ export function bindTimelineInput(ctx, env) {
       target.removeEventListener('pointerup', up);
       target.removeEventListener('pointercancel', up);
       stopAutoScroll();
+      showSnap(null);
       player.endScrub?.();
     };
     target.addEventListener('pointermove', move);
@@ -87,36 +93,50 @@ export function bindTimelineInput(ctx, env) {
     player.beginScrub?.();
     if (!player.beginScrub) player.pause();
     ruler.setPointerCapture(e.pointerId);
-    const x0 = e.clientX;
+    const x0 = e.clientX - content.getBoundingClientRect().left;
     const t0 = m.time;
     const points = T.snapPoints(store.project, { playhead: store.time }).filter((p) => p !== t0);
     let moved = false;
     let to = t0;
-    const move = (ev) => {
-      if (!moved && Math.abs(ev.clientX - x0) < 3) return;
+    let lastEv = e;
+    const updateAt = (ev) => {
+      const x = ev.clientX - content.getBoundingClientRect().left;
+      if (!moved && Math.abs(x - x0) < 3) return;
       moved = true;
-      let t = Math.max(0, t0 + ((ev.clientX - x0) / getPps()) * US);
-      if (store.toggles.snap !== ev.altKey) {
+      let t = Math.max(0, t0 + ((x - x0) / getPps()) * US);
+      let snapAt = null;
+      if (store.toggles.snap !== ev.altKey && !isAutoScrolling()) {
         const sn = T.snap(t, points, snapThreshold());
-        if (sn.snapped) t = sn.time;
+        if (sn.snapped) {
+          t = sn.time;
+          snapAt = sn.time;
+        }
       }
       to = snapToFrame(t, store.fps);
-      m.time = to; // live preview; committed as one edit on release
+      showSnap(snapAt);
+      setMarkerPreview?.({ id: m.id, time: to });
       drawRulerNow();
       tip.show(ev, `Marker ${timecode(to, store.fps)}`);
     };
-    const up = () => {
+    const move = (ev) => {
+      lastEv = ev;
+      updateAt(ev);
+      if (moved && !getCentered()) autoScroll(ev, () => updateAt(lastEv), { vertical: false });
+    };
+    const up = (ev) => {
       ruler.removeEventListener('pointermove', move);
       ruler.removeEventListener('pointerup', up);
       ruler.removeEventListener('pointercancel', up);
+      stopAutoScroll();
+      showSnap(null);
       tip.hide();
+      setMarkerPreview?.(null);
       if (!moved) {
-        store.seek(m.time);
+        store.seek(t0);
         player.endScrub?.();
         return;
       }
-      m.time = t0;
-      if (to !== t0) actions.moveMarker(m.id, to);
+      if (ev?.type !== 'pointercancel' && to !== t0) actions.moveMarker(m.id, to);
       else drawRulerNow();
       player.endScrub?.();
     };
@@ -354,15 +374,36 @@ export function bindTimelineInput(ctx, env) {
       if (target?.row) trackId = target.row.track.id;
       const main = Boolean(target?.row?.track.main) || (!target && kind === 'video' && T.mainTrack(store.project).clips.length === 0);
       // A fresh track at that spot, made in the same undo step as the clip on it.
-      const mark = target?.newTrackAt !== undefined ? store.beginBatch() : null;
-      if (mark) {
+      if (target?.newTrackAt !== undefined) {
+        const beforeUndo = store.history.undoStack.length;
+        const beforeRedo = store.history.redoStack.slice();
+        const prevRev = store.revision;
+        const prevSaved = store.savedRevision;
+        const mark = store.beginBatch();
         store.update(`Add ${a.name}`, (p) => {
           const tr = T.addTrack(p, kind, target.newTrackAt);
           trackId = tr.id;
         }, { keepEmptyTracks: true });
+        let added = null;
+        try {
+          added = actions.addAsset(a, { start: t, trackId: main ? undefined : trackId ?? (kind === 'video' ? null : undefined), main });
+        } finally {
+          if (added) {
+            store.endBatch(mark, `Add ${a.name}`);
+          } else {
+            // Roll back the temporary empty track and undo/redo history on failure/cancel.
+            const entry = store.endBatch(mark, 'Add track');
+            if (entry) {
+              store.undo();
+              store.history.redoStack.splice(0, store.history.redoStack.length, ...beforeRedo);
+              if (store.history.undoStack.length === beforeUndo) store.emit('history', { label: store.history.undoLabel });
+              if (prevSaved === prevRev) store.savedRevision = store.revision;
+            }
+          }
+        }
+        return;
       }
-      const added = actions.addAsset(a, { start: t, trackId: main ? undefined : trackId ?? (kind === 'video' ? null : undefined), main });
-      if (mark) store.endBatch(mark, added ? `Add ${a.name}` : 'Add track');
+      actions.addAsset(a, { start: t, trackId: main ? undefined : trackId ?? (kind === 'video' ? null : undefined), main });
       return;
     }
     if (d.kind === 'transition') {
@@ -406,21 +447,69 @@ export function bindTimelineInput(ctx, env) {
     else if (d.kind === 'adjust') actions.addAdjustment({ start: t, trackId, name: d.name, adjust: d.adjust, grade: d.grade });
   }
 
+  let dropLane = null;
+  let dragSnapPts = null;
+  function clearDropTarget() {
+    insertLine.hidden = true;
+    showSnap(null);
+    dragSnapPts = null;
+    if (dropLane) {
+      dropLane.classList.remove('drop-target');
+      dropLane = null;
+    }
+  }
+  function highlightDropLane(trackId) {
+    const next = trackId ? tracksEl.querySelector(`.tl-lane[data-track="${trackId}"]`) : null;
+    if (next === dropLane) return;
+    if (dropLane) dropLane.classList.remove('drop-target');
+    dropLane = next;
+    if (dropLane) dropLane.classList.add('drop-target');
+  }
+
   content.addEventListener('dragover', (e) => {
     const types = [...(e.dataTransfer?.types || [])];
     if (!types.includes('application/x-video-studio') && !types.includes('Files')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
     const p = contentPoint(e);
-    insertLine.hidden = false;
-    Object.assign(insertLine.style, { transform: `translateX(${timeToX(xToTime(p.x))}px)`, top: '0px', height: '100%', width: '' });
+    let t = xToTime(p.x);
+    let snapAt = null;
+    if (store.toggles.snap) {
+      dragSnapPts ||= T.snapPoints(store.project, { playhead: store.time });
+      const s = T.snap(t, dragSnapPts, snapThreshold());
+      if (s.snapped) {
+        t = s.time;
+        snapAt = s.time;
+      }
+    }
+    showSnap(snapAt);
+    const rows = getRows();
+    const row = rowAt(p.y);
+    if (row && !row.track.locked) {
+      highlightDropLane(row.track.id);
+      insertLine.hidden = false;
+      Object.assign(insertLine.style, { transform: `translateX(${timeToX(t)}px)`, top: `${row.y}px`, height: `${row.h}px`, width: '' });
+    } else if (rows.length && p.y < rows[0].y) {
+      highlightDropLane(null);
+      insertLine.hidden = false;
+      Object.assign(insertLine.style, { transform: `translateX(${timeToX(t)}px)`, top: `${Math.max(0, rows[0].y - 6)}px`, height: '3px', width: '64px' });
+    } else if (rows.length && p.y >= rows.at(-1).y + rows.at(-1).h) {
+      highlightDropLane(null);
+      const last = rows.at(-1);
+      insertLine.hidden = false;
+      Object.assign(insertLine.style, { transform: `translateX(${timeToX(t)}px)`, top: `${last.y + last.h + 2}px`, height: '3px', width: '64px' });
+    } else {
+      highlightDropLane(null);
+      insertLine.hidden = false;
+      Object.assign(insertLine.style, { transform: `translateX(${timeToX(t)}px)`, top: '0px', height: '100%', width: '' });
+    }
   });
   content.addEventListener('dragleave', (e) => {
-    if (!content.contains(e.relatedTarget)) insertLine.hidden = true;
+    if (!content.contains(e.relatedTarget)) clearDropTarget();
   });
   content.addEventListener('drop', async (e) => {
     e.preventDefault();
-    insertLine.hidden = true;
+    clearDropTarget();
     const p = contentPoint(e);
     let t = xToTime(p.x);
     if (store.toggles.snap) {

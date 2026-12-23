@@ -347,8 +347,12 @@ export function moveClip(project, id, target, opts = {}) {
   // on its own would bunch them up there).
   const dt = Math.max(Math.round(target.start) - origStart, -Math.min(origStart, ...otherStarts));
   const sameTrack = target.newTrackAt === undefined && (!target.trackId || target.trackId === from.id);
-  // Asked to move earlier while already held at 0: nothing can move.
-  if (!dt && Math.round(target.start) !== origStart && sameTrack) return false;
+  // Nothing to move when staying on the same track with zero offset (including clamped at 0).
+  if (!dt && sameTrack) return false;
+  if (!dt && target.newTrackAt === undefined && target.trackId) {
+    const requested = findTrack(project, target.trackId);
+    if (!requested || !trackAccepts(requested, clip) || requested.locked) return false;
+  }
   return withRipple(project, opts, () => {
     from.clips.splice(from.clips.indexOf(clip), 1);
     let dest = target.trackId ? findTrack(project, target.trackId) : from;

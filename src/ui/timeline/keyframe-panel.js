@@ -12,6 +12,7 @@ import { EFFECTS } from '../../model/catalog.js';
 import { effectParamDefs } from '../../model/effect-params.js';
 import * as T from '../../model/timeline.js';
 import { showMenu } from '../menu.js';
+import { toast } from '../dialog.js';
 import { EASE_LABELS, easeLabel } from '../organize-actions.js';
 import { openEaseEditor } from '../ease-editor.js';
 
@@ -121,6 +122,7 @@ export function createKeyframePanel(ctx, timeline) {
   let open = false;
   let extra = new Set(); // props added to the panel without keys yet
   let drag = null;
+  let curveRaf = 0;
   let selKey = null; // { prop, t }
   let focusNext = null; // where keyboard focus goes after the next render: { prop, key } or { prop, nav }
   const title = h('span.kf-panel-title', 'Keyframes');
@@ -130,10 +132,16 @@ export function createKeyframePanel(ctx, timeline) {
   const empty = h('p.kf-panel-empty', 'Select a clip to see its keyframes.');
   const el = h('section.kf-panel', { hidden: true, 'aria-label': 'Keyframe panel' }, h('div.kf-panel-head', title, h('span.spacer'), addBtn, closeBtn), body, empty);
 
+  const isLocked = (c) => Boolean(c && T.findClip(store.project, c.id)?.track?.locked);
+
   closeBtn.addEventListener('click', () => setOpen(false));
   addBtn.addEventListener('click', () => {
     const c = store.selected?.clip;
     if (!c) return;
+    if (isLocked(c)) {
+      toastLocked();
+      return;
+    }
     const have = new Set([...Object.keys(c.keyframes || {}), ...extra]);
     const items = animatableProps(c).filter((p) => !have.has(p)).map((p) => ({ label: propLabel(p, c), onSelect: () => addKeyAtPlayhead(c.id, p) }));
     showMenu(addBtn, items.length ? items : [{ label: 'Every property already has a lane', disabled: true }], { label: 'Add property' });
@@ -143,22 +151,35 @@ export function createKeyframePanel(ctx, timeline) {
 
   function addKeyAtPlayhead(clipId, prop) {
     const f = T.findClip(store.project, clipId);
-    if (!f) return;
+    if (!f) return false;
+    if (f.track.locked) {
+      toastLocked();
+      return false;
+    }
     const local = Math.round(store.time - f.clip.start);
     if (local < 0 || local > f.clip.duration) {
       toastOutside();
-      return;
+      return false;
     }
-    actions.editClip(clipId, `Add ${propLabel(prop).toLowerCase()} keyframe`, (c) => {
+    const ok = actions.editClip(clipId, `Add ${propLabel(prop, f.clip).toLowerCase()} keyframe`, (c) => {
       c.keyframes ||= {};
       const v = valueAt(c.keyframes, prop, local, baseValue(c, prop) ?? c.keyframes[prop]?.[0]?.v ?? 0);
       setKey(c.keyframes, prop, local, v, 'linear', tol());
     });
-    extra.add(prop);
+    if (ok) extra.add(prop);
+    return ok;
   }
 
   function toastOutside() {
-    announce('Move the playhead over the clip to add a keyframe');
+    const msg = 'Move the playhead over the clip to add a keyframe';
+    toast(msg, { kind: 'info' });
+    announce(msg);
+  }
+
+  function toastLocked() {
+    const msg = 'Unlock the track to edit keyframes';
+    toast(msg, { kind: 'info' });
+    announce(msg);
   }
 
   function setOpen(v) {
@@ -210,31 +231,52 @@ export function createKeyframePanel(ctx, timeline) {
     const s = store.selected;
     const c = s?.clip;
     if (!c || !c.keyframes) {
+      el.classList.remove('locked');
+      addBtn.disabled = true;
+      addBtn.title = '';
       body.replaceChildren();
       empty.hidden = false;
       empty.textContent = c ? 'This clip has nothing to animate.' : 'Select a clip to see its keyframes.';
       title.textContent = 'Keyframes';
       return;
     }
+    const locked = Boolean(s.track?.locked);
+    el.classList.toggle('locked', locked);
+    addBtn.disabled = locked;
+    addBtn.title = locked ? 'Unlock the track to edit keyframes' : '';
     empty.hidden = true;
-    title.textContent = `Keyframes: ${T.clipLabel(store.project, c)}`;
+    title.textContent = `Keyframes: ${T.clipLabel(store.project, c)}${locked ? ' (Locked)' : ''}`;
     const g = timeline.geometry();
     const props = lanesFor(c);
     if (!props.length) {
       body.replaceChildren();
       empty.hidden = false;
-      empty.textContent = 'No keyframes yet. Use + Property, or the diamond next to a setting in Details.';
+      empty.textContent = locked
+        ? 'Track is locked. Unlock it to add or edit keyframes.'
+        : 'No keyframes yet. Use + Property, or the diamond next to a setting in Details.';
       return;
     }
     const x0 = g.timeToX(c.start) - g.scrollLeft;
     const wpx = (c.duration / US) * g.pps;
     const local = store.time - c.start;
+    const accentColor = (typeof getComputedStyle === 'function' ? getComputedStyle(el).getPropertyValue('--accent').trim() : '') || '#4f8ff7';
+    const pendingCurves = [];
     body.replaceChildren(...props.map((prop) => {
       const keys = c.keyframes[prop] || [];
       const atKey = keyIndexAt(c.keyframes, prop, local, tol()) >= 0;
       const name = propLabel(prop, c);
-      const kfBtn = h(`button.icon-btn.small.kf-toggle${atKey ? '.on' : ''}`, { type: 'button', 'aria-pressed': String(atKey), 'aria-label': `${atKey ? 'Remove' : 'Add'} ${name} keyframe at the playhead`, 'data-tip': atKey ? 'Remove keyframe' : 'Add keyframe' }, icon('keyframe', 12));
+      const kfBtn = h(`button.icon-btn.small.kf-toggle${atKey ? '.on' : ''}`, {
+        type: 'button',
+        disabled: locked,
+        'aria-pressed': String(atKey),
+        'aria-label': `${atKey ? 'Remove' : 'Add'} ${name} keyframe at the playhead`,
+        'data-tip': locked ? 'Track is locked' : (atKey ? 'Remove keyframe' : 'Add keyframe'),
+      }, icon('keyframe', 12));
       kfBtn.addEventListener('click', () => {
+        if (locked) {
+          toastLocked();
+          return;
+        }
         if (atKey) actions.editClip(c.id, 'Remove keyframe', (cc) => deleteKey(cc, prop, local, tol()));
         else addKeyAtPlayhead(c.id, prop);
       });
@@ -260,17 +302,33 @@ export function createKeyframePanel(ctx, timeline) {
             type: 'button',
             'data-t': String(k.t),
             'data-ease': k.ease || 'linear',
+            ...(locked ? { 'aria-disabled': 'true' } : {}),
             'aria-label': `${name} keyframe at ${timecode(c.start + k.t, store.fps)}, ${easeLabel(k.ease || 'linear')}`,
             style: { left: `${x0 + (k.t / US) * g.pps}px` },
           });
         }),
       );
-      requestAnimationFrame(() => drawCurve(cv, c, prop, x0, wpx));
+      pendingCurves.push({ cv, prop });
       return h('div.kf-row', { 'data-prop': prop, style: { height: `${ROW_H}px` } }, label, lane);
     }));
+    const unlaid = [];
+    for (const item of pendingCurves) {
+      if (item.cv.parentElement?.clientWidth) drawCurve(item.cv, c, item.prop, x0, wpx, accentColor);
+      else unlaid.push(item);
+    }
+    if (curveRaf) {
+      cancelAnimationFrame(curveRaf);
+      curveRaf = 0;
+    }
+    if (unlaid.length) {
+      curveRaf = requestAnimationFrame(() => {
+        curveRaf = 0;
+        for (const item of unlaid) drawCurve(item.cv, c, item.prop, x0, wpx, accentColor);
+      });
+    }
   }
 
-  function drawCurve(cv, c, prop, x0, wpx) {
+  function drawCurve(cv, c, prop, x0, wpx, accentColor) {
     const w = cv.parentElement?.clientWidth || 0;
     const hgt = ROW_H - 6;
     if (!w) return;
@@ -284,7 +342,7 @@ export function createKeyframePanel(ctx, timeline) {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     const { lo, hi } = curveRange(c, prop);
     const base = baseValue(c, prop) ?? c.keyframes[prop]?.[0]?.v ?? 0;
-    g.strokeStyle = getComputedStyle(el).getPropertyValue('--accent').trim() || '#4f8ff7';
+    g.strokeStyle = accentColor || '#4f8ff7';
     g.lineWidth = 1.5;
     g.beginPath();
     const a = Math.max(0, x0);
@@ -305,20 +363,29 @@ export function createKeyframePanel(ctx, timeline) {
     if (!keyEl || e.button !== 0) return;
     const c = store.selected?.clip;
     if (!c) return;
-    e.preventDefault();
-    keyEl.setPointerCapture(e.pointerId);
     const prop = keyEl.closest('.kf-lane').dataset.prop;
     const from = Number(keyEl.dataset.t);
+    const locked = isLocked(c);
+    selKey = { prop, t: from };
+    if (locked) {
+      focusNext = { prop, key: from };
+      store.seek(c.start + from);
+      if (focusNext) render();
+      focusNext = null;
+      return;
+    }
+    e.preventDefault();
+    keyEl.setPointerCapture(e.pointerId);
     const g = timeline.geometry();
     const x0 = e.clientX;
     let to = from;
     let moved = false;
-    selKey = { prop, t: from };
     drag = true;
     const move = (ev) => {
       if (!moved && Math.abs(ev.clientX - x0) < 3) return;
       moved = true;
-      to = snapToFrame(c.start + clamp(from + ((ev.clientX - x0) / g.pps) * US, 0, c.duration), store.fps) - c.start;
+      const snapped = snapToFrame(c.start + from + ((ev.clientX - x0) / g.pps) * US, store.fps);
+      to = Math.round(clamp(snapped - c.start, 0, c.duration));
       keyEl.style.left = `${g.timeToX(c.start + to) - g.scrollLeft}px`;
     };
     const up = () => {
@@ -350,10 +417,15 @@ export function createKeyframePanel(ctx, timeline) {
     const lane = e.target.closest('.kf-lane');
     const c = store.selected?.clip;
     if (!lane || !c || e.target.closest('.kf-key')) return;
+    if (isLocked(c)) {
+      toastLocked();
+      return;
+    }
     // Double-clicking an empty part of a lane adds a key there.
     const g = timeline.geometry();
     const r = lane.getBoundingClientRect();
-    const t = snapToFrame(clamp(((e.clientX - r.left + g.scrollLeft - g.timeToX(c.start)) / g.pps) * US + c.start, c.start, c.start + c.duration), store.fps);
+    const raw = ((e.clientX - r.left + g.scrollLeft - g.timeToX(c.start)) / g.pps) * US + c.start;
+    const t = Math.round(clamp(snapToFrame(raw, store.fps), c.start, c.start + c.duration));
     store.seek(t);
     addKeyAtPlayhead(c.id, lane.dataset.prop);
   });
@@ -362,15 +434,17 @@ export function createKeyframePanel(ctx, timeline) {
     const c = store.selected?.clip;
     if (!keyEl || !c) return;
     e.preventDefault();
+    const locked = isLocked(c);
     const prop = keyEl.closest('.kf-lane').dataset.prop;
     const t = Number(keyEl.dataset.t);
     const cur = keyEl.dataset.ease;
     showMenu({ x: e.clientX, y: e.clientY }, [
-      ...Object.entries(EASE_LABELS).map(([k, label]) => ({ label, icon: 'easing', radio: true, checked: cur === k, onSelect: () => actions.editClip(c.id, `Keyframe: ${label}`, (cc) => setEase(cc, prop, t, k, tol())) })),
+      ...Object.entries(EASE_LABELS).map(([k, label]) => ({ label, icon: 'easing', radio: true, disabled: locked, checked: cur === k, onSelect: () => actions.editClip(c.id, `Keyframe: ${label}`, (cc) => setEase(cc, prop, t, k, tol())) })),
       {
         label: 'Custom curve...',
         icon: 'easing',
         radio: true,
+        disabled: locked,
         checked: cur.startsWith('cubic('),
         onSelect: async () => {
           const name = await openEaseEditor(cur);
@@ -379,8 +453,8 @@ export function createKeyframePanel(ctx, timeline) {
       },
       'separator',
       { label: 'Go to keyframe', onSelect: () => store.seek(c.start + t) },
-      { label: 'Delete keyframe', icon: 'trash', danger: true, onSelect: () => actions.editClip(c.id, 'Delete keyframe', (cc) => deleteKey(cc, prop, t, tol())) },
-    ], { label: `${propLabel(prop)} keyframe` });
+      { label: 'Delete keyframe', icon: 'trash', danger: true, disabled: locked, onSelect: () => actions.editClip(c.id, 'Delete keyframe', (cc) => deleteKey(cc, prop, t, tol())) },
+    ], { label: `${propLabel(prop, c)} keyframe` });
   });
   body.addEventListener('keydown', (e) => {
     const keyEl = e.target.closest?.('.kf-key');
@@ -391,10 +465,18 @@ export function createKeyframePanel(ctx, timeline) {
     if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault();
       e.stopPropagation();
+      if (isLocked(c)) {
+        toastLocked();
+        return;
+      }
       actions.editClip(c.id, 'Delete keyframe', (cc) => deleteKey(cc, prop, t, tol()));
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       e.stopPropagation();
+      if (isLocked(c)) {
+        toastLocked();
+        return;
+      }
       const step = Math.round(US / store.fps) * (e.shiftKey ? 10 : 1) * (e.key === 'ArrowLeft' ? -1 : 1);
       selKey = { prop, t: clamp(t + step, 0, c.duration) };
       focusNext = { prop, key: selKey.t };
@@ -417,16 +499,17 @@ export function createKeyframePanel(ctx, timeline) {
     }),
   ];
   // The timeline says its view changed on every scroll and render (twice per scroll event, and
-  // on each frame of playback when it follows the playhead): the panel redraws once a frame.
-  let viewQueued = false;
-  timeline.onView?.(() => {
-    if (viewQueued || !open) return;
-    viewQueued = true;
-    requestAnimationFrame(() => {
-      viewQueued = false;
-      if (open && !drag) render();
+  // on each frame of playback when it follows the playhead): the panel redraws once a frame,
+  // skipping full lane rebuilds during playback scroll.
+  let viewRaf = 0;
+  const offView = timeline.onView?.(() => {
+    if (viewRaf || !open || ctx.player?.playing) return;
+    viewRaf = requestAnimationFrame(() => {
+      viewRaf = 0;
+      if (open && !drag && !ctx.player?.playing) render();
     });
   });
+  if (offView) offs.push(offView);
 
   return {
     el,
@@ -437,6 +520,14 @@ export function createKeyframePanel(ctx, timeline) {
     toggle: () => setOpen(!open),
     render,
     dispose() {
+      if (curveRaf) {
+        cancelAnimationFrame(curveRaf);
+        curveRaf = 0;
+      }
+      if (viewRaf) {
+        cancelAnimationFrame(viewRaf);
+        viewRaf = 0;
+      }
       offs.forEach((f) => f());
     },
   };
