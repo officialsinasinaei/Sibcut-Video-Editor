@@ -400,63 +400,83 @@ vec3 retouch(vec2 uv, vec3 c) {
   vec2 st = u_texel * (1.0 + 1.8 * smoothAmt) * basePx;
   vec3 acc = vec3(0.0);
   float wa = 0.0;
-  vec3 near = vec3(0.0);
   bool needSharp = sharpAmt > 0.001 && w0 < 0.99;
-  if (w0 > 0.002 && (smoothAmt > 0.001 || evenAmt > 0.001) || needSharp) {
+  if (w0 > 0.002 && (smoothAmt > 0.001 || evenAmt > 0.001)) {
     for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) {
       vec2 o = vec2(float(i), float(j));
       vec2 suv = uv + o * st;
       vec3 s = tap(suv).rgb;
-      if (needSharp) near += s;
-      if (w0 > 0.002) {
-        vec3 d = s - c;
-        float sk = useSemantic ? parseSkinW(suv) : skinW(s);
-        float w = exp(-dot(o, o) * 0.20 - dot(d, d) * 95.0) * sk;
-        acc += s * w;
-        wa += w;
-      }
+      vec3 d = s - c;
+      float sk = useSemantic ? parseSkinW(suv) : skinW(s);
+      // Edge-preserving bilateral weight: smooths pores/blotches while keeping nostrils, eyes, lips, and moles sharp.
+      float w = exp(-dot(o, o) * 0.16 - dot(d, d) * 26.0) * sk;
+      acc += s * w;
+      wa += w;
     }
   }
   vec3 outc = c;
   if (w0 > 0.002) {
     vec3 sm = wa > 1e-4 ? acc / wa : c;
     if (smoothAmt > 0.001) {
-      vec3 hf = c - sm;
-      vec3 restored = sm + clamp(hf, vec3(-0.045), vec3(0.045)) * (u_porePreserve * 0.85);
-      outc = mix(outc, restored, clamp(smoothAmt * 1.1, 0.0, 1.0) * w0);
+      // Preserve true 1px micro-texture/pores so Pore preserve keeps texture without cancelling smoothing.
+      vec3 fineBlur = (
+        tapRgb(uv + vec2(u_texel.x, 0.0)) +
+        tapRgb(uv - vec2(u_texel.x, 0.0)) +
+        tapRgb(uv + vec2(0.0, u_texel.y)) +
+        tapRgb(uv - vec2(0.0, u_texel.y))
+      ) * 0.25;
+      vec3 hf = clamp(c - fineBlur, vec3(-0.03), vec3(0.03));
+      vec3 restored = sm + hf * (u_porePreserve * 0.65);
+      outc = mix(outc, restored, clamp(smoothAmt * 1.0, 0.0, 1.0) * w0);
     }
     if (evenAmt > 0.001) {
-      // Wide 8-tap ring averages broad blotchiness across cheeks and forehead.
+      // Wide 8-tap ring averages broad blotchiness and patchy shadows across cheeks and forehead.
       vec2 wst = st * 3.1;
-      vec3 wide = sm * 0.6;
-      float ww = 0.6;
+      vec3 wide = sm * 0.5;
+      float ww = 0.5;
       for (int k = 0; k < 8; k++) {
         float ang = float(k) * 0.78539816;
         vec2 suv = uv + vec2(cos(ang), sin(ang)) * wst;
         vec3 s = tap(suv).rgb;
         vec3 d = s - c;
-        float sk = (useSemantic ? parseSkinW(suv) : skinW(s)) * exp(-dot(d, d) * 28.0);
+        float sk = (useSemantic ? parseSkinW(suv) : skinW(s)) * exp(-dot(d, d) * 14.0);
         wide += s * sk;
         ww += sk;
       }
       if (ww > 1e-4) {
         vec3 avg = wide / ww;
         float l = luma(outc);
-        vec3 chroma = mix(outc - l, avg - luma(avg), evenAmt * 0.72 * w0);
-        outc = l + chroma;
+        float avgL = luma(avg);
+        float evenL = mix(l, avgL, evenAmt * 0.30 * w0);
+        vec3 chroma = mix(outc - l, avg - avgL, evenAmt * 0.82 * w0);
+        outc = evenL + chroma;
       }
     }
     if (brightAmt > 0.001) {
-      // Neutral midtone luminance lift (clear glow without clipping highlights or orange-shifting skin).
+      // Balanced midtone luminance glow with smooth highlight rolloff (prevents chalky blowout at 100%).
       float l = luma(outc);
-      float curve = smoothstep(0.02, 0.20, l) * (1.0 - smoothstep(0.72, 1.0, l) * 0.85);
-      float lift = brightAmt * 0.34 * w0 * curve;
-      outc += vec3(lift) * (1.0 - outc * 0.35);
+      float curve = smoothstep(0.04, 0.24, l) * (1.0 - smoothstep(0.55, 0.96, l) * 0.90);
+      float lift = brightAmt * 0.18 * w0 * curve;
+      outc += lift * (1.0 - outc) * (0.65 + 0.35 * outc);
     }
   }
   if (needSharp) {
-    vec3 blur = near / 25.0;
-    outc += (c - blur) * sharpAmt * 1.55 * (1.0 - w0) * person;
+    // Tight 1px Laplacian unsharp mask gated to the face region (no background/hijab halos).
+    float sharpRegion = person;
+    if (useSemantic) {
+      vec2 puv = parseUv(uv);
+      sharpRegion = inParseRect(puv) ? smoothstep(0.18, 0.60, texture(u_parseFeat, puv).a) : 0.0;
+    }
+    if (sharpRegion > 0.002) {
+      vec3 fine = (
+        tapRgb(uv + vec2(u_texel.x, 0.0)) +
+        tapRgb(uv - vec2(u_texel.x, 0.0)) +
+        tapRgb(uv + vec2(0.0, u_texel.y)) +
+        tapRgb(uv - vec2(0.0, u_texel.y))
+      ) * 0.25;
+      vec3 detail = clamp(c - fine, vec3(-0.08), vec3(0.08));
+      outc += detail * sharpAmt * 0.85 * (1.0 - w0 * 0.85) * sharpRegion;
+    }
   }
   return clamp(outc, 0.0, 1.0);
 }
@@ -551,21 +571,21 @@ vec3 clearSpots(vec2 uv, vec3 c, float amt, bool useSemantic) {
     }
     for (int k = 0; k < 10; k++) {
       float lv = luma(taps[k]);
-      float keep = tapSk[k] * (1.0 - smoothstep(0.10, 0.24, maxL - lv));
+      float keep = tapSk[k] * (1.0 - smoothstep(0.08, 0.18, maxL - lv));
       avg += taps[k] * keep;
       wsum += keep;
     }
-    if (wsum < 3.5) continue;
+    if (wsum < 5.0) continue;
     float diff = mn - v;
-    // Fade slightly on very dark crisp moles/beauty marks so natural features survive.
-    float moleKeep = 1.0 - smoothstep(0.22, 0.34, diff) * 0.6;
-    float w = smoothstep(0.012, 0.045, diff) * moleKeep;
+    // Preserve natural anatomical shadow creases, nostrils, and dark crisp moles/beauty marks.
+    float moleKeep = 1.0 - smoothstep(0.18, 0.30, diff) * 0.72;
+    float w = smoothstep(0.022, 0.055, diff) * moleKeep;
     if (w > best) {
       best = w;
       fill = avg / wsum;
     }
   }
-  return mix(c, fill, useSemantic ? (best * amt) : (best * amt * skinW(fill)));
+  return mix(c, fill, useSemantic ? (best * amt * 0.85) : (best * amt * 0.85 * skinW(fill)));
 }
 // Skin fixes using BiSeNet semantic masks when available (works even if MediaPipe fails)
 // and MediaPipe region masks for dark circles / web fallback.
@@ -599,26 +619,31 @@ vec3 faceFix(vec2 uv, vec3 c) {
     c += vec3(lift + blueExcess * 0.32 * k, lift + blueExcess * 0.14 * k, lift - blueExcess * 0.42 * k);
   }
   if (u_faceFix.z > 0.0 && teethMask > 0.002) {
-    // Teeth: ratio-based a* pink-gum exclusion + strong yellow desaturation and crisp luminance lift.
+    // Teeth: semantic mode already isolates mouth interior from lips, so relax pink-gum
+    // exclusion to handle warm indoor lighting where yellow teeth carry R>G cast.
     float l = luma(c);
     float aStar = (c.r - c.g) / max(l, 0.08);
     float red = c.r - 0.5 * (c.g + c.b);
-    float gumFree = (1.0 - smoothstep(0.16, 0.34, aStar)) * (1.0 - smoothstep(0.08, 0.20, red));
-    float k = u_faceFix.z * teethMask * smoothstep(0.14, 0.32, l) * gumFree;
+    float gumFree = useSemantic
+      ? (1.0 - smoothstep(0.42, 0.64, aStar)) * (1.0 - smoothstep(0.28, 0.42, red))
+      : (1.0 - smoothstep(0.28, 0.46, aStar)) * (1.0 - smoothstep(0.18, 0.30, red));
+    float k = u_faceFix.z * teethMask * smoothstep(0.16, 0.34, l) * gumFree;
     float bYellow = max(0.5 * (c.r + c.g) - c.b, 0.0);
-    float desatAmt = smoothstep(0.0, 0.06, bYellow) * clamp(k * 0.92, 0.0, 0.92);
-    c = mix(c, vec3(l), desatAmt * 0.88);
-    c += (vec3(1.0) - c) * (0.42 * k * smoothstep(0.14, 0.48, l));
+    float warmCast = max(bYellow, max(c.r - c.g, 0.0));
+    float desatAmt = smoothstep(0.01, 0.10, warmCast) * clamp(k * 0.90, 0.0, 0.90);
+    float neutralL = clamp(l + 0.04 * k, 0.0, 1.0);
+    c = mix(c, vec3(neutralL), desatAmt * 0.88);
+    c += (vec3(0.98, 0.99, 1.0) - c) * (0.48 * k * smoothstep(0.16, 0.52, l));
   }
   if (u_faceFix.w > 0.0 && lipMask > 0.002) {
-    // Lips: rich luminance-preserving chrominance transfer keeps specular gloss and
-    // natural depth on dark shades and deep skin tones.
+    // Lips: velvety luminance-preserving chrominance transfer keeps specular gloss and
+    // natural depth on rich shades and deep skin tones.
     float l = luma(c);
     float tl = max(luma(u_lipColor), 0.05);
     vec3 lipChroma = u_lipColor - vec3(tl);
-    float spec = smoothstep(0.68, 0.95, l);
-    vec3 tinted = clamp(vec3(mix(l, tl, 0.36)) + lipChroma * (1.08 - 0.45 * spec), 0.0, 1.0);
-    float k = u_faceFix.w * lipMask * 0.90 * (1.0 - 0.30 * spec);
+    float spec = smoothstep(0.66, 0.94, l);
+    vec3 tinted = clamp(vec3(mix(l, tl, 0.25)) + lipChroma * (0.95 - 0.40 * spec), 0.0, 1.0);
+    float k = u_faceFix.w * lipMask * 0.78 * (1.0 - 0.30 * spec);
     c = mix(c, tinted, k);
   }
   return clamp(c, 0.0, 1.0);
@@ -759,8 +784,8 @@ float parseHairAt(vec2 uv, vec2 puv, vec2 pStep, vec3 rgb) {
     acc += texture(u_parseMask, npuv).a * w;
     wsum += w;
   }
-  // Suppress faint hair probability (< 0.35) so hijabs, hats, and backgrounds stay untouched.
-  return smoothstep(0.35, 0.68, acc / max(wsum, 1e-5));
+  // Suppress faint hair probability (< 0.46) so hijabs, hats, and backgrounds stay untouched.
+  return smoothstep(0.46, 0.78, acc / max(wsum, 1e-5));
 }
 // Hair color: preserves jet-black dye richness, bright highlights, and wispy
 // flyaway strands, with optional root feathering and anisotropic gloss shine.
@@ -778,7 +803,7 @@ vec3 hairRecolor(vec2 uv, vec3 c) {
         max(texture(u_parseMask, puv + vec2(0.0, pStep.y)).a, texture(u_parseMask, puv - vec2(0.0, pStep.y)).a)
       )
     );
-    if (hRaw < 0.35) return c;
+    if (hRaw < 0.44) return c;
     h = parseHairAt(uv, puv, pStep, c);
   } else {
     if (u_hairMaskOn != 1) return c;
@@ -803,15 +828,18 @@ vec3 hairRecolor(vec2 uv, vec3 c) {
   }
   float l = luma(c);
   float targetL = luma(u_hairColor);
-  float rel = pow(max(l, 0.01) / max(u_hairLuma, 0.04), 0.82);
-  vec3 scaled = u_hairColor * rel;
+  float rel = pow(max(l, 0.01) / max(u_hairLuma, 0.04), 0.78);
+  vec3 softDye = mix(vec3(targetL), u_hairColor, targetL > 0.28 ? 0.78 : 1.0);
+  vec3 scaled = softDye * min(rel, 1.85);
   // Keep jet-black & deep dyes rich instead of washing out to flat grey.
   vec3 deep = c * (0.25 + 1.5 * targetL) + u_hairColor * (0.55 * (1.0 - smoothstep(0.45, 0.88, l)));
   vec3 tgt = mix(deep, scaled, smoothstep(0.08, 0.28, targetL));
   // Protect natural bright specular highlights so strands stay glossy.
   float spec = smoothstep(max(0.55, u_hairLuma * 1.4), max(0.82, u_hairLuma * 2.1 + 0.15), l);
   tgt = mix(tgt, max(tgt, c * 0.92 + tgt * 0.12), spec * 0.6);
-  vec3 outc = mix(c, clamp(tgt, 0.0, 1.0), u_hairAmount * h);
+  // Avoid neon fringe on near-pure-black fabric edges/hijab crowns under bright dyes.
+  float lightDyeGuard = targetL > 0.22 ? smoothstep(0.025, 0.10, l) : 1.0;
+  vec3 outc = mix(c, clamp(tgt, 0.0, 1.0), u_hairAmount * h * lightDyeGuard);
   if (u_hairShine > 0.0) {
     float ol = luma(outc);
     float band = smoothstep(max(0.18, u_hairLuma * 0.85), max(0.48, u_hairLuma * 1.7 + 0.12), ol);

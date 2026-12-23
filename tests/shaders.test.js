@@ -116,6 +116,6 @@ describe('LAYER_FS retouch 100x uniforms & guards', () => {
     expect(c).toMatch(/bool\s+inParseRect\s*\(\s*vec2\s+puv\s*\)/);
     expect(c).toMatch(/u_parseRect\.xy/);
     expect(c).toMatch(/u_parseRect\.zw\s*\*\s*pStep/);
-    expect(c).toMatch(/if\s*\(\s*hRaw\s*<\s*0\.35\s*\)\s*return\s+c;/);
+    expect(c).toMatch(/if\s*\(\s*hRaw\s*<\s*0\.44\s*\)\s*return\s+c;/);
   });
 });
