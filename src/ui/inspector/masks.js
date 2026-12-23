@@ -201,7 +201,7 @@ export function maskTab(view) {
     } else if (type === 'band') {
       rows.push(keyed('h', { label: 'Band width', min: 1, max: 200, hardMin: 0.1, hardMax: 2000, unit: '%', edit: 'Resize mask', toUi: (v) => Math.round(v * 1000) / 10, fromUi: (v) => Math.max(0.001, v / 100), step: 0.1 }).el);
     }
-    rows.push(keyed('rotation', { label: 'Rotate', min: -180, max: 180, hardMin: -3600, hardMax: 3600, unit: '°', className: 'centered', edit: 'Rotate mask', toUi: (v) => Math.round(v * 10) / 10, fromUi: (v) => v, decimals: 0 }).el);
+    rows.push(keyed('rotation', { label: 'Rotate', min: -180, max: 180, hardMin: -3600, hardMax: 3600, unit: '°', className: 'centered', edit: 'Rotate mask', toUi: (v) => Math.round(v), fromUi: (v) => v, decimals: 0 }).el);
     rows.push(keyed('feather', { label: 'Feather', min: 0, max: 100, edit: 'Feather mask', toUi: (v) => Math.round(v), fromUi: (v) => v }).el);
     rows.push(keyed('opacity', { label: 'Opacity', min: 0, max: 100, unit: '%', edit: 'Mask opacity', toUi: (v) => Math.round(v * 100), fromUi: (v) => Math.min(1, Math.max(0, v / 100)) }).el);
     rows.push(toggle(sv, {

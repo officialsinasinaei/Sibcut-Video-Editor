@@ -93,7 +93,7 @@ export function hslTab(view, state = {}) {
     set: (v, final) => editGrade(view, `${range().label} ${f.label.toLowerCase()}`, (g) => {
       const e = (g.hsl[current] ||= { h: 0, s: 0, l: 0 });
       e[f.key] = v;
-    }, { key: `hsl-${current}-${f.key}`, final }),
+    }, { key: `hsl-${current}-${f.key}`, final, enable: 'hsl' }),
   }));
   const resetRange = h('button.btn.small.ghost', { type: 'button' }, icon('rotateLeft', 14), h('span.hsl-reset-label'));
   // The button turns off once the range is reset; focus goes to the range.

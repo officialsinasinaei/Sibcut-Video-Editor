@@ -935,11 +935,16 @@ describe('number boxes', () => {
       T.findClip(p, env.v1.id).clip.opacity = 0.5;
       T.findClip(p, env.img.id).clip.opacity = 0.8;
     }, { structural: false });
-    // Several clips: the box shows the first one's value.
+    // Several clips with differing opacity show Mixed placeholder, and typing 50 applies to all.
     env.store.select([env.v1.id, env.img.id]);
-    expect(field('Opacity').querySelector('.num-input').value).toBe('50');
+    const opNum = field('Opacity').querySelector('.num-input');
+    expect(opNum.value).toBe('');
+    expect(opNum.placeholder).toBe('Mixed');
+    expect(field('Opacity').classList.contains('is-mixed')).toBe(true);
     typeEnter('Opacity', 50);
     expect(clip(env.img.id).opacity).toBe(0.5);
+    expect(field('Opacity').classList.contains('is-mixed')).toBe(false);
+    expect(opNum.value).toBe('50');
     // Between keys: typing the value shown adds a key there.
     env.store.update('Keys', (p) => {
       T.findClip(p, env.v1.id).clip.keyframes = { opacity: [{ t: 0, v: 0, ease: 'linear' }, { t: 2 * US, v: 1, ease: 'linear' }] };
@@ -1225,5 +1230,103 @@ describe('Wave 1 inspector regressions', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('Wave 2 inspector regressions', () => {
+  it('shows lockNote in transition view when its track is locked', () => {
+    env.store.update('Add transition', (p) => {
+      T.findClip(p, env.v1.id).clip.transition = { id: 'crossfade', duration: 500_000 };
+    });
+    env.store.selectTransition(env.v1.id);
+    const lockNote = [...env.el.querySelectorAll('.insp-note')].find((n) => n.textContent.includes('locked'));
+    expect(lockNote).toBeTruthy();
+    expect(lockNote.hidden).toBe(true);
+    env.store.update('Lock track', (p) => {
+      T.mainTrack(p).locked = true;
+    });
+    expect(lockNote.hidden).toBe(false);
+    env.store.undo();
+    expect(lockNote.hidden).toBe(true);
+  });
+
+  it('auto-enables chroma key when tweaking controls while off', () => {
+    env.store.select(env.v1.id);
+    tab('Chroma key').click();
+    const strength = range('Strength');
+    expect(strength.disabled).toBe(false);
+    expect(clip(env.v1.id).chroma).toBeUndefined();
+    drag(strength, [65]);
+    expect(clip(env.v1.id).chroma).toMatchObject({ strength: 65 });
+    const sw = env.el.querySelector('.video-tab [role=switch]');
+    expect(sw.getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('renders More overflow bar on video and retouch sub-tabs and persists retouch segment', () => {
+    env.store.select(env.v1.id);
+    expect(env.el.querySelector('.insp-tabs-bar.subtabs-bar .insp-tabs-more')).toBeTruthy();
+    tab('Retouch').click();
+    expect(env.el.querySelector('.insp-tabs-bar.retouch-segs-bar .insp-tabs-more')).toBeTruthy();
+    tab('Hair').click();
+    env.store.select(env.v2.id);
+    expect(tab('Hair').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('shows px units on transform positions, wires resetTo on core controls, and disconnects ResizeObserver on dispose', () => {
+    env.store.select(env.v1.id);
+    expect(field('Position X').querySelector('.num-unit')?.textContent).toBe('px');
+    expect(field('Position Y').querySelector('.num-unit')?.textContent).toBe('px');
+    expect(field('Scale').querySelector('.reset-btn')).toBeTruthy();
+    expect(field('Opacity').querySelector('.reset-btn')).toBeTruthy();
+    drag(range('Scale'), [180]);
+    expect(field('Scale').classList.contains('is-modified')).toBe(true);
+    field('Scale').querySelector('.reset-btn').click();
+    expect(clip(env.v1.id).transform.scale).toBe(1);
+    expect(field('Scale').classList.contains('is-modified')).toBe(false);
+
+    // Rotation rounding matches decimals: 0 without snapping mismatch.
+    env.store.update('Frac rotation', (p) => {
+      T.findClip(p, env.v1.id).clip.transform.rotation = 15.4;
+    }, { structural: false });
+    expect(field('Rotate').querySelector('.num-input').value).toBe('15');
+
+    // lostpointercapture clears slider drag flag so external updates apply.
+    const op = range('Opacity');
+    op.focus();
+    op.dispatchEvent(new Event('pointerdown'));
+    op.dispatchEvent(new Event('lostpointercapture'));
+    env.store.update('Set opacity', (p) => {
+      T.findClip(p, env.v1.id).clip.opacity = 0.25;
+    }, { structural: false });
+    expect(op.value).toBe('25');
+
+    // ResizeObserver is disconnected on dispose.
+    const disconnect = vi.fn();
+    const origRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe() {}
+      disconnect() { disconnect(); }
+    };
+    try {
+      const i2 = createInspector({ store: env.store, actions: env.ctx.actions });
+      i2.dispose();
+      expect(disconnect).toHaveBeenCalled();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+    }
+  });
+
+  it('wires reset button and double-click reset on Speed constant slider', () => {
+    env.store.select(env.v1.id);
+    tab('Speed').click();
+    const speedField = field('Speed');
+    const resetBtn = speedField.querySelector('.reset-btn');
+    expect(resetBtn.disabled).toBe(true);
+    typeNumber('Speed', 2);
+    expect(clip(env.v1.id).speed).toBe(2);
+    expect(resetBtn.disabled).toBe(false);
+    resetBtn.click();
+    expect(clip(env.v1.id).speed).toBe(1);
+    expect(resetBtn.disabled).toBe(true);
   });
 });

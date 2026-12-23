@@ -35,6 +35,26 @@ const syncPct = (input) => {
   input.style.setProperty('--pct', `${((Number(input.value) - min) / (max - min || 1)) * 100}%`);
 };
 
+function sharedValue(items, read) {
+  if (!items.length) return { value: undefined, mixed: false };
+  const firstVal = read(items[0]);
+  for (let i = 1; i < items.length; i++) {
+    if (read(items[i]) !== firstVal) return { value: firstVal, mixed: true };
+  }
+  return { value: firstVal, mixed: false };
+}
+
+function attachMixedBadge(fieldEl) {
+  const badge = h('span.mixed-badge', { hidden: true }, 'Mixed');
+  const label = fieldEl.querySelector('.field-label');
+  if (label) label.after(badge);
+  else fieldEl.append(badge);
+  return (on) => {
+    badge.hidden = !on;
+    fieldEl.classList.toggle('is-mixed', Boolean(on));
+  };
+}
+
 export function multiView(ctx) {
   const { store, actions } = ctx;
   const scope = createScope();
@@ -57,11 +77,14 @@ export function multiView(ctx) {
   const fields = [];
   const withOpacity = list.filter((c) => 'opacity' in c);
   if (withOpacity.length) {
+    const readOpacity = (x) => Math.round(x.opacity * 100);
     const f = sliderField({
       label: 'Opacity',
       min: 0,
       max: 100,
-      value: Math.round(withOpacity[0].opacity * 100),
+      unit: '%',
+      resetTo: 100,
+      value: readOpacity(withOpacity[0]),
       onInput: (v, final) => {
         actions.editSelected('Opacity', (c) => {
           if (!('opacity' in c)) return false;
@@ -71,21 +94,28 @@ export function multiView(ctx) {
         if (final) store.seal();
       },
     });
-    f.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, '%'));
-    scope.bind(() => {
-      const c = first((x) => 'opacity' in x);
-      if (c) f.set(Math.round(c.opacity * 100));
-    });
+    const syncOp = () => {
+      const items = clips().filter((x) => 'opacity' in x);
+      if (!items.length) return;
+      const s = sharedValue(items, readOpacity);
+      f.set(s.value);
+      f.setMixed(s.mixed);
+    };
+    syncOp();
+    scope.bind(syncOp);
     fields.push(f.el);
   }
   const withVolume = list.filter((c) => 'volume' in c);
   if (withVolume.length) {
+    const readVol = (x) => gainToDb(x.volume);
     const f = sliderField({
       label: 'Volume',
       min: DB_MIN,
       max: DB_MAX,
       step: 0.1,
-      value: gainToDb(withVolume[0].volume),
+      unit: 'dB',
+      resetTo: 0,
+      value: readVol(withVolume[0]),
       onInput: (v, final) => {
         actions.editSelected('Volume', (c) => {
           if (!('volume' in c)) return false;
@@ -95,11 +125,15 @@ export function multiView(ctx) {
         if (final) store.seal();
       },
     });
-    f.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 'dB'));
-    scope.bind(() => {
-      const c = first((x) => 'volume' in x);
-      if (c) f.set(gainToDb(c.volume));
-    });
+    const syncVol = () => {
+      const items = clips().filter((x) => 'volume' in x);
+      if (!items.length) return;
+      const s = sharedValue(items, readVol);
+      f.set(s.value);
+      f.setMixed(s.mixed);
+    };
+    syncVol();
+    scope.bind(syncVol);
     fields.push(f.el);
   }
   const withTextStyle = list.filter((c) => c.type === 'text' && c.style);
@@ -118,6 +152,7 @@ export function multiView(ctx) {
         });
       },
     });
+    const setFontMixed = attachMixedBadge(font.el);
     const weight = createWeightPicker({
       label: 'Weight',
       font: () => first((x) => x.type === 'text' && x.style)?.style.font || DEFAULT_TEXT_STYLE.font,
@@ -133,18 +168,29 @@ export function multiView(ctx) {
         });
       },
     });
-    scope.bind(() => {
-      const c = first((x) => x.type === 'text' && x.style);
-      if (c) font.set(c.style.font || DEFAULT_TEXT_STYLE.font);
+    const setWeightMixed = attachMixedBadge(weight.el);
+    const syncTextPickers = () => {
+      const items = clips().filter((x) => x.type === 'text' && x.style);
+      if (items.length) {
+        const fs = sharedValue(items, (x) => x.style.font || DEFAULT_TEXT_STYLE.font);
+        font.set(fs.value);
+        setFontMixed(fs.mixed);
+        const ws = sharedValue(items, (x) => styleWeight(x.style));
+        setWeightMixed(ws.mixed);
+      }
       weight.sync();
-    });
+    };
+    syncTextPickers();
+    scope.bind(syncTextPickers);
     fields.push(font.el, weight.el);
 
+    const readSize = (x) => Math.round(x.style.size || DEFAULT_TEXT_STYLE.size);
     const size = sliderField({
       label: 'Font size',
-      min: 12,
-      max: 200,
-      value: Math.round(withTextStyle[0].style.size || DEFAULT_TEXT_STYLE.size),
+      min: 4,
+      max: 300,
+      unit: 'px',
+      value: readSize(withTextStyle[0]),
       onInput: (v, final) => {
         actions.editSelected('Font size', (c) => {
           if (c.type !== 'text' || !c.style) return false;
@@ -154,11 +200,16 @@ export function multiView(ctx) {
         if (final) store.seal();
       },
     });
-    size.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 'px'));
-    scope.bind(() => {
-      const c = first((x) => x.type === 'text' && x.style);
-      if (c) size.set(Math.round(c.style.size || DEFAULT_TEXT_STYLE.size));
-    });
+    size.setLimits(4, 600);
+    const syncSize = () => {
+      const items = clips().filter((x) => x.type === 'text' && x.style);
+      if (!items.length) return;
+      const s = sharedValue(items, readSize);
+      size.set(s.value);
+      size.setMixed(s.mixed);
+    };
+    syncSize();
+    scope.bind(syncSize);
     fields.push(size.el);
   }
   const withTransform = list.filter((c) => c.transform);
@@ -168,11 +219,14 @@ export function multiView(ctx) {
       { axis: 'y', label: 'Position Y', sign: -1, dim: () => store.project.settings.height },
     ];
     for (const { axis, label, sign, dim } of axes) {
+      const readAxis = (x, d = dim()) => Math.round(sign * (x.transform[axis] || 0) * d);
       const f = sliderField({
         label,
         min: -dim(),
         max: dim(),
-        value: Math.round(sign * (withTransform[0].transform[axis] || 0) * dim()),
+        unit: 'px',
+        resetTo: 0,
+        value: readAxis(withTransform[0]),
         onInput: (v, final) => {
           actions.editSelected('Move', (c) => {
             if (!c.transform) return false;
@@ -183,18 +237,23 @@ export function multiView(ctx) {
         },
       });
       f.el.classList.add('centered');
-      f.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 'px'));
       const range = f.el.querySelector('input[type=range]');
-      scope.bind(() => {
+      const syncAxis = () => {
         const d = dim();
         if (range) {
           range.min = String(-d);
           range.max = String(d);
         }
-        const c = first((x) => x.transform);
-        if (c) f.set(Math.round(sign * (c.transform[axis] || 0) * d));
+        const items = clips().filter((x) => x.transform);
+        if (items.length) {
+          const s = sharedValue(items, (x) => readAxis(x, d));
+          f.set(s.value);
+          f.setMixed(s.mixed);
+        }
         if (range) syncPct(range);
-      });
+      };
+      syncAxis();
+      scope.bind(syncAxis);
       fields.push(f.el);
     }
   }
@@ -274,11 +333,17 @@ export function multiView(ctx) {
         applyColor(hex, true);
       },
     });
-    scope.bind(() => {
-      const c = first((x) => x.type === 'text' && x.style);
-      if (c) fillColor.set(c.style.color || DEFAULT_TEXT_STYLE.color);
+    const syncFill = () => {
+      const items = clips().filter((x) => x.type === 'text' && x.style);
+      if (items.length) {
+        const s = sharedValue(items, (x) => (x.style.color || DEFAULT_TEXT_STYLE.color).toLowerCase());
+        fillColor.set(s.value);
+        fillColor.setMixed(s.mixed);
+      }
       fav.sync();
-    });
+    };
+    syncFill();
+    scope.bind(syncFill);
     return propSection('Fill / Color', [fillColor.el, fav.el]);
   })();
 
@@ -293,11 +358,14 @@ export function multiView(ctx) {
     };
     const selId = uidFor('multi-anim');
     const animSelect = h('select.select', { id: selId, 'aria-label': 'Animation' });
+    const animRow = row('Preset', animSelect, { id: selId });
+    const setAnimMixed = attachMixedBadge(animRow);
     const dur = sliderField({
       label: 'Duration',
       min: 0.1,
       max: 5,
       step: 0.1,
+      unit: 's',
       value: 0.5,
       onInput: (v, final) => {
         const key = animKey(kind);
@@ -309,7 +377,6 @@ export function multiView(ctx) {
         if (final) store.seal();
       },
     });
-    dur.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 's'));
     const durRange = dur.el.querySelector('input[type=range]');
 
     let shownExtraId = '';
@@ -335,6 +402,8 @@ export function multiView(ctx) {
       const neededExtra = currentId && !opts.some((a) => a.id === currentId) ? currentId : '';
       if (neededExtra !== shownExtraId) populateOptions(neededExtra);
       animSelect.value = currentId;
+      const animMixed = sharedValue(compat, (c) => c[key]?.id || '').mixed;
+      setAnimMixed(animMixed);
       const def = ANIMATIONS[kind].find((a) => a.id === sampleAnim?.id);
       dur.el.hidden = !active.length || Boolean(def?.whole);
       if (active.length && durRange) {
@@ -343,8 +412,11 @@ export function multiView(ctx) {
         durRange.max = String(Math.min(5, maxSec));
       }
       if (active.length) {
+        const readDur = (c) => Math.min(5, Math.max(0.1, Math.round((c[key].duration / US) * 10) / 10));
+        const ds = sharedValue(active, readDur);
         const shownUs = active.reduce((m, c) => Math.max(m, c[key].duration), 0);
         dur.set(Math.min(5, Math.max(0.1, Math.round((shownUs / US) * 10) / 10)));
+        dur.setMixed(ds.mixed);
       }
       if (durRange) syncPct(durRange);
     };
@@ -391,7 +463,7 @@ export function multiView(ctx) {
     populateOptions();
     syncAnim();
     scope.bind(syncAnim);
-    return propSection('Animation', [tabs.list, row('Preset', animSelect, { id: selId }), dur.el]);
+    return propSection('Animation', [tabs.list, animRow, dur.el]);
   })();
 
   const withEffects = list.filter((c) => canHaveEffects(c));

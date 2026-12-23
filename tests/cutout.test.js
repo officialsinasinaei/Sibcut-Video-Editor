@@ -275,10 +275,12 @@ describe('cutout panel', () => {
     const sw = env.el.querySelector('.video-tab [role=switch], .video-tab input[type=checkbox]');
     expect(sw).toBeTruthy();
     const slider = () => [...env.el.querySelectorAll('.field')].find((f) => f.querySelector('.field-label')?.textContent === 'Edge softness').querySelector('input[type=range]');
-    expect(slider().disabled).toBe(true);
+    expect(slider().disabled).toBe(false);
+    expect(slider().closest('.chroma-params').classList.contains('is-off')).toBe(true);
     sw.click();
     expect(clip().cutout).toEqual(CUTOUT_DEFAULT);
     expect(slider().disabled).toBe(false);
+    expect(slider().closest('.chroma-params').classList.contains('is-off')).toBe(false);
     const { ready } = await import('../src/media/segmenter.js');
     expect(ready).toHaveBeenCalled();
     expect(env.el.querySelector('.cutout-status').textContent).toMatch(/ready/);
@@ -293,6 +295,18 @@ describe('cutout panel', () => {
     expect(clip().cutout.feather).toBe(70);
     env.store.undo();
     expect(clip().cutout).toBeUndefined();
+  });
+
+  it('auto-enables background removal when tweaking a slider while off', async () => {
+    tab('Cutout').click();
+    const s = [...env.el.querySelectorAll('.field')].find((f) => f.querySelector('.field-label')?.textContent === 'Edge softness').querySelector('input[type=range]');
+    expect(clip().cutout).toBeUndefined();
+    s.value = '55';
+    s.dispatchEvent(new Event('input', { bubbles: true }));
+    s.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(clip().cutout).toMatchObject({ feather: 55 });
+    const sw = env.el.querySelector('.video-tab [role=switch]');
+    expect(sw.getAttribute('aria-checked')).toBe('true');
   });
 
   it('disables brush refinement while its track is locked and restores it on unlock', () => {

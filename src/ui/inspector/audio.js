@@ -34,6 +34,7 @@ export function volumeSlider(view) {
     step: 0.1,
     unit: 'dB',
     prop: 'volume',
+    resetTo: 0,
     get: () => gainToDb(view.valueOf('volume')),
     set: (v, final) => view.animate('volume', dbToGain(v), { label: 'Volume', final }),
   });
@@ -53,6 +54,7 @@ function fadeSlider(view, which) {
     max: 10,
     step: 0.1,
     unit: 's',
+    resetTo: 0,
     get: (c) => Math.round((c[key] / US) * 10) / 10,
     set: (v, final) => view.edit(which === 'in' ? 'Fade in' : 'Fade out', (c) => {
       resetContentTiming(c, key);

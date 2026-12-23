@@ -14,15 +14,26 @@ import { ready, segmenterState, segmenterError, onSegmenterChange } from '../../
 import { getCutoutClipProgress, onCutoutProgress } from '../../engine/cutout.js';
 import { modelStatusLine } from './model-status.js';
 
+const MAX_REMEMBERED = 100;
 const remembered = new Map();
+function remember(id, value) {
+  remembered.delete(id);
+  remembered.set(id, value);
+  if (remembered.size > MAX_REMEMBERED) remembered.delete(remembered.keys().next().value);
+}
 
 export function cutoutTab(view) {
   const cur = (c) => c.cutout || remembered.get(c.id) || CUTOUT_DEFAULT;
-  const setCutout = (label, key, fn, final) => view.edit(label, (c) => {
-    if (!c.cutout) return false;
-    fn(c.cutout);
-    remembered.set(c.id, { ...c.cutout });
-  }, { key: `cutout-${key}`, final });
+  const setCutout = (label, key, fn, final) => {
+    const wasOff = !view.clip?.cutout;
+    const ok = view.edit(label, (c) => {
+      if (!c.cutout) c.cutout = { ...cur(c) };
+      fn(c.cutout);
+      remember(c.id, { ...c.cutout });
+    }, { key: `cutout-${key}`, final });
+    if (wasOff && ok !== false && view.clip?.cutout) ready();
+    return ok;
+  };
 
   const enable = toggle(view, {
     label: 'Remove background',
@@ -32,7 +43,7 @@ export function cutoutTab(view) {
       view.edit(on ? 'Remove background' : 'Keep background', (c) => {
         if (on) c.cutout = { ...cur(c) };
         else {
-          if (c.cutout) remembered.set(c.id, { ...c.cutout });
+          if (c.cutout) remember(c.id, { ...c.cutout });
           delete c.cutout;
         }
       });
@@ -45,6 +56,7 @@ export function cutoutTab(view) {
     label: 'Edge softness',
     min: 0,
     max: 100,
+    resetTo: CUTOUT_DEFAULT.feather,
     get: (c) => Math.round(cur(c).feather),
     set: (v, final) => setCutout('Cutout edge softness', 'feather', (k) => (k.feather = v), final),
   });
@@ -52,6 +64,7 @@ export function cutoutTab(view) {
     label: 'Edge position',
     min: -50,
     max: 50,
+    resetTo: CUTOUT_DEFAULT.shrink,
     get: (c) => Math.round(cur(c).shrink),
     set: (v, final) => setCutout('Cutout edge position', 'shrink', (k) => (k.shrink = v), final),
   });
@@ -59,11 +72,15 @@ export function cutoutTab(view) {
     label: 'Steadiness',
     min: 0,
     max: 100,
+    resetTo: CUTOUT_DEFAULT.smooth,
     get: (c) => Math.round(cur(c).smooth),
     set: (v, final) => setCutout('Cutout steadiness', 'smooth', (k) => (k.smooth = v), final),
   });
   const refine = h('button.btn.small', { type: 'button' }, icon('brush', 14), 'Refine with brush...');
-  refine.addEventListener('click', () => openCutoutRefine(view.ctx, view.id));
+  refine.addEventListener('click', () => {
+    if (!view.clip?.cutout) setCutout('Remove background', 'enable', () => {}, true);
+    openCutoutRefine(view.ctx, view.id);
+  });
   const fixes = h('span.asset-hint.cutout-fixes');
   const clearFixes = h('button.btn.small.ghost', { type: 'button' }, 'Clear fixes');
   // The button hides once there are no fixes; focus goes to the brush.
@@ -162,10 +179,7 @@ export function cutoutTab(view) {
     if (!c) return;
     const on = Boolean(c.cutout);
     params.classList.toggle('is-off', !on);
-    params.querySelectorAll('input, button').forEach((el) => {
-      el.disabled = !on;
-    });
-    refine.disabled = !on || Boolean(view.found?.track.locked);
+    refine.disabled = Boolean(view.found?.track.locked);
     const n = c.cutout?.strokes?.length || 0;
     fixes.textContent = n ? `${n} fix${n === 1 ? '' : 'es'}` : '';
     clearFixes.hidden = !n;

@@ -546,17 +546,15 @@ const SEGMENTS = [
   { id: 'looks', label: 'Looks', icon: 'magic', make: (view) => [looksSection(view), yourLooksSection(view)], on: () => false },
 ];
 
-/** The segment shown, kept across selections like the sub-tabs. */
-let shown = 'face';
-
-export function retouchTab(view) {
+export function retouchTab(view, state = {}) {
   const segs = tabSet({
     label: 'Retouch',
     className: 'retouch-segs',
+    more: true,
     items: SEGMENTS,
-    value: shown,
+    value: state.retouchSub || 'face',
     onChange: (id) => {
-      shown = id;
+      state.retouchSub = id;
       show(id);
     },
   });
@@ -585,5 +583,8 @@ export function retouchTab(view) {
     mark();
   };
   show(segs.current);
-  return h('div.retouch-tab', segs.list, segs.panel);
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => (segs.el.isConnected ? segs.fit() : ro.disconnect())) : null;
+  ro?.observe(segs.el);
+  queueMicrotask(() => segs.el.isConnected && segs.fit());
+  return h('div.retouch-tab', segs.el, segs.panel);
 }

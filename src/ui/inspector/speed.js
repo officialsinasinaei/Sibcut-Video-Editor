@@ -11,6 +11,7 @@
 import { h, announce } from '../../lib/dom.js';
 import { propSection, uidFor, secs, tabSet, note } from './common.js';
 import { switchField, segmented, parseNumber } from '../controls.js';
+import { icon } from '../../lib/icons.js';
 import { hasCurve, sourceSpan } from '../../model/speed-curve.js';
 import { SMOOTH_SLOW_MODES, normalizeSmoothSlow, slowsDown } from '../../model/slow-motion.js';
 import { speedCurvePanel } from './speed-curve.js';
@@ -157,6 +158,12 @@ function constantPanel(view) {
   // keeps the footage it had when the drag began.
   let dragging = false;
   let span;
+  const labelEl = h('label.field-label', { for: id }, 'Speed');
+  const resetBtn = h('button.icon-btn.small.reset-btn', { type: 'button', 'aria-label': 'Reset Speed', 'data-tip': 'Reset to 1.0x' }, icon('rotateLeft', 12));
+  const field = h('div.field.slider-field.speed-field',
+    labelEl,
+    h('div.slider-row', range, num, h('span.num-unit', { 'aria-hidden': 'true' }, 'x'), resetBtn),
+  );
   const paint = (s) => {
     if (!dragging) {
       range.value = String(speedToPos(s));
@@ -165,7 +172,20 @@ function constantPanel(view) {
     }
     if (document.activeElement !== num) num.value = fmt(s);
     presetBtns.forEach((b, i) => b.setAttribute('aria-pressed', String(Math.abs(PRESETS[i] - s) < 1e-6)));
+    const mod = Math.abs(s - 1) > 1e-6;
+    field.classList.toggle('is-modified', mod);
+    resetBtn.disabled = !mod;
+    resetBtn.setAttribute('aria-hidden', String(!mod));
+    resetBtn.tabIndex = mod ? 0 : -1;
   };
+  const resetSpeed = () => {
+    const c = view.clip;
+    if (!c || (Math.abs(c.speed - 1) <= 1e-6 && !hasCurve(c))) return;
+    commit(1, true);
+  };
+  resetBtn.addEventListener('click', resetSpeed);
+  range.addEventListener('dblclick', resetSpeed);
+  labelEl.addEventListener('dblclick', resetSpeed);
   const commit = (s, final) => {
     const c = view.clip;
     if (!c) return;
@@ -202,6 +222,12 @@ function constantPanel(view) {
     dragging = false;
     commit(posToSpeed(Number(range.value)), !keyRun);
   });
+  const releaseDrag = () => {
+    dragging = false;
+  };
+  range.addEventListener('pointerup', releaseDrag);
+  range.addEventListener('pointercancel', releaseDrag);
+  range.addEventListener('lostpointercapture', releaseDrag);
   const commitNum = () => {
     const raw = parseNumber(num.value);
     if (!Number.isFinite(raw) || raw <= 0) {
@@ -231,10 +257,6 @@ function constantPanel(view) {
   render();
   view.bind(render);
 
-  const field = h('div.field.slider-field.speed-field',
-    h('label.field-label', { for: id }, 'Speed'),
-    h('div.slider-row', range, num, h('span.num-unit', { 'aria-hidden': 'true' }, 'x')),
-  );
   const presets = h('div.chip-row', { role: 'group', 'aria-label': 'Speed presets' }, presetBtns);
   const info = h('dl.insp-kv', h('dt', 'Duration'), h('dd', durNow), h('dt', 'At 1x'), h('dd', durSrc));
   // A curved clip shows its mean speed here; setting a speed replaces the curve.

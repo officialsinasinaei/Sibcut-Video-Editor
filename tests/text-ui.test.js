@@ -363,3 +363,52 @@ describe('uploaded fonts', () => {
     Object.defineProperty(document, 'fonts', { configurable: true, value: fonts });
   });
 });
+
+describe('Wave 2 text regressions', () => {
+  it('Basic reset preserves Fill, Layout, decorations, and color keyframes', () => {
+    env.store.seek(2 * US);
+    button('Add keyframe for color').click();
+    env.store.update('Decorate', (p) => {
+      const c = T.findClip(p, env.text.id).clip;
+      Object.assign(c.style, {
+        size: 96,
+        italic: true,
+        fillType: 'linear',
+        grad1: '#ff0000',
+        strokeWidth: 6,
+        glowStrength: 40,
+        letterSpacing: 12,
+      });
+    }, { structural: false });
+    button('Reset Basic').click();
+    const s = clip().style;
+    expect(s.italic).toBe(false);
+    expect(s.fillType).toBe('linear');
+    expect(s.grad1).toBe('#ff0000');
+    expect(s.strokeWidth).toBe(6);
+    expect(s.glowStrength).toBe(40);
+    expect(s.letterSpacing).toBe(12);
+    expect(clip().keyframes[COLOR_KEYS[0]]).toHaveLength(1);
+  });
+
+  it('auto-enables a text decoration when tweaking a color while it is off', () => {
+    expect(clip().style.strokeWidth).toBe(0);
+    const strokeHex = field('Stroke color').querySelector('.hex-input');
+    strokeHex.value = '#ff0000';
+    strokeHex.dispatchEvent(new Event('change'));
+    expect(clip().style.strokeColor).toBe('#ff0000');
+    expect(clip().style.strokeWidth).toBeGreaterThan(0);
+    expect(button('Show stroke').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('shows a notice when Highlight words truncates past 120 words', () => {
+    const words = Array.from({ length: 135 }, (_, i) => `w${i}`).join(' ');
+    env.store.update('Long text', (p) => {
+      T.findClip(p, env.text.id).clip.text = words;
+    }, { structural: false });
+    const notice = env.el.querySelector('.mark-truncated');
+    expect(notice).toBeTruthy();
+    expect(notice.hidden).toBe(false);
+    expect(notice.textContent).toBe('Showing first 120 of 135 words.');
+  });
+});

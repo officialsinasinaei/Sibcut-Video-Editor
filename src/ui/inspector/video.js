@@ -30,6 +30,7 @@ export function cropSection(view) {
     min: 0,
     max: 95,
     unit: '%',
+    resetTo: 0,
     get: (c) => Math.round((c.crop?.[s.key] || 0) * 100),
     set: (v, final) => view.edit('Crop', (c) => {
       c.crop ||= { l: 0, t: 0, r: 0, b: 0 };
@@ -65,6 +66,7 @@ export function videoTab(view, state) {
   const subs = tabSet({
     label: 'Video settings',
     className: 'subtabs',
+    more: true,
     items: SUBS,
     value: state.videoSub || 'basic',
     onChange: (id) => {
@@ -74,10 +76,13 @@ export function videoTab(view, state) {
   });
   const show = (id) => {
     view.resetScope();
-    subs.panel.replaceChildren(SUBS.find((s) => s.id === id).make(view));
+    subs.panel.replaceChildren(SUBS.find((s) => s.id === id).make(view, state));
     maskEdit.refresh();
     removeEdit.refresh();
   };
   show(subs.current);
-  return h('div.video-tab', subs.list, subs.panel);
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => (subs.el.isConnected ? subs.fit() : ro.disconnect())) : null;
+  ro?.observe(subs.el);
+  queueMicrotask(() => subs.el.isConnected && subs.fit());
+  return h('div.video-tab', subs.el, subs.panel);
 }

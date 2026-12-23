@@ -11,24 +11,32 @@ import { ADJUST_SECTIONS, adjustProp, ADJUST_PREFIX } from '../../model/color.js
 import { matchReferences } from '../../model/color-match.js';
 import { clipLabel } from '../../model/timeline.js';
 import { lutFailed } from '../../engine/luts.js';
-import { sliderField, segmented } from '../controls.js';
+import { sliderField, segmented, parseNumber } from '../controls.js';
 import { ready } from '../../media/segmenter.js';
 import { slider, row, uidFor, note, propSection, restoreFocus } from './common.js';
-import { gradeSection, editGrade } from './color-common.js';
+import { gradeSection, editGrade, isOff } from './color-common.js';
 import { autoAdjust, chooseLutFiles, applyLut, savePreset, matchColor } from '../color-tools.js';
 import { promptDialog, toast } from '../dialog.js';
 import { prefs, setPref } from '../prefs.js';
 
-function adjustSlider(view, { key, label, min = -100, track }) {
+function adjustSlider(view, sectionId, { key, label, min = -100, track }) {
   const prop = adjustProp(key);
   return slider(view, {
     label,
     min,
     max: 100,
     prop,
+    resetTo: 0,
     className: [min < 0 ? 'centered' : '', track ? `track-${track}` : ''].filter(Boolean).join(' '),
     get: () => Math.round(view.valueOf(prop)),
-    set: (v, final) => view.animate(prop, v, { label: `Adjust ${label.toLowerCase()}`, final }),
+    set: (v, final) => {
+      const c = view.clip;
+      if (c && isOff(c, sectionId)) {
+        const canApply = !c.keyframes?.[prop]?.length || (view.store.time >= c.start && view.store.time <= c.start + c.duration);
+        if (canApply) editGrade(view, `Adjust ${label.toLowerCase()}`, () => {}, { key: prop, final: false, enable: sectionId });
+      }
+      view.animate(prop, v, { label: `Adjust ${label.toLowerCase()}`, final });
+    },
   });
 }
 
@@ -84,16 +92,19 @@ function lutSection(view) {
       return;
     }
     applyLut(view.ctx, view.id, v ? entries.find((e) => e.id === v) || view.clip?.grade?.lut : null);
+    if (v && isOff(view.clip, 'lut')) editGrade(view, 'Turn on LUT', () => {}, { enable: 'lut' });
   });
   const intensity = slider(view, {
     label: 'Intensity',
     min: 0,
     max: 100,
+    unit: '%',
+    resetTo: 100,
     get: (c) => Math.round(c.grade?.lut?.intensity ?? 100),
     set: (v, final) => editGrade(view, 'LUT intensity', (g) => {
       if (!g.lut) return false;
       g.lut.intensity = v;
-    }, { key: 'lut-intensity', final }),
+    }, { key: 'lut-intensity', final, enable: 'lut' }),
   });
   const sync = () => {
     render();
@@ -153,6 +164,8 @@ function matchSection(view) {
     label: 'Strength',
     min: 0,
     max: 100,
+    unit: '%',
+    resetTo: 100,
     value: strength,
     onInput: (v, final) => {
       strength = v;
@@ -166,9 +179,11 @@ function matchSection(view) {
     try {
       await matchColor(view.ctx, view.id, sel.value, { strength });
     } finally {
-      go.disabled = false;
+      const hasRefs = matchReferences(store.project, view.id).all.length > 0;
+      sel.disabled = !hasRefs;
+      go.disabled = !hasRefs;
       go.removeAttribute('aria-busy');
-      restoreFocus(go);
+      if (hasRefs) restoreFocus(go);
     }
   });
   render();
@@ -226,7 +241,7 @@ export function colorBasicTab(view) {
   const sections = ADJUST_SECTIONS.map((s) => gradeSection(view, {
     id: s.id,
     title: s.title,
-    children: s.keys.map((k) => adjustSlider(view, k).el),
+    children: s.keys.map((k) => adjustSlider(view, s.id, k).el),
     onReset: () => {
       view.edit(`Reset ${s.title.toLowerCase()}`, (c) => resetKeys(c, s.keys.map((k) => k.key)));
       announce(`${s.title} reset`);

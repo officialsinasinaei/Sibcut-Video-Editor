@@ -366,6 +366,7 @@ export function speedCurvePanel(view) {
   };
   canvas.addEventListener('pointerup', finish);
   canvas.addEventListener('pointercancel', finish);
+  canvas.addEventListener('lostpointercapture', finish);
   canvas.addEventListener('dblclick', (e) => {
     const pts = current();
     if (!pts) return;
@@ -436,6 +437,7 @@ export function speedCurvePanel(view) {
 
   const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => (canvas.isConnected ? draw() : ro.disconnect())) : null;
   ro?.observe(canvas);
+  view.scope.onDispose(() => ro?.disconnect());
   paint();
   view.bind(paint);
   view.bind(() => {

@@ -9,14 +9,20 @@ import { icon } from '../../lib/icons.js';
 import { slider, color, toggle, propSection } from './common.js';
 
 const DEFAULT = { color: '#00ff00', strength: 40, spill: 0 };
+const MAX_REMEMBERED = 100;
 const remembered = new Map();
+function remember(id, value) {
+  remembered.delete(id);
+  remembered.set(id, value);
+  if (remembered.size > MAX_REMEMBERED) remembered.delete(remembered.keys().next().value);
+}
 
 export function chromaTab(view) {
   const ch = (c) => c.chroma || remembered.get(c.id) || DEFAULT;
   const setChroma = (label, key, fn, final) => view.edit(label, (c) => {
-    if (!c.chroma) return false;
+    if (!c.chroma) c.chroma = { ...ch(c) };
     fn(c.chroma);
-    remembered.set(c.id, { ...c.chroma });
+    remember(c.id, { ...c.chroma });
   }, { key: `chroma-${key}`, final });
 
   const enable = toggle(view, {
@@ -27,7 +33,7 @@ export function chromaTab(view) {
       view.edit(on ? 'Chroma key on' : 'Chroma key off', (c) => {
         if (on) c.chroma = { ...ch(c) };
         else {
-          if (c.chroma) remembered.set(c.id, { ...c.chroma });
+          if (c.chroma) remember(c.id, { ...c.chroma });
           delete c.chroma;
         }
       });
@@ -62,6 +68,7 @@ export function chromaTab(view) {
     label: 'Strength',
     min: 0,
     max: 100,
+    resetTo: DEFAULT.strength,
     get: (c) => Math.round(ch(c).strength),
     set: (v, final) => setChroma('Key strength', 'strength', (k) => (k.strength = v), final),
   });
@@ -69,6 +76,7 @@ export function chromaTab(view) {
     label: 'Spill removal',
     min: 0,
     max: 100,
+    resetTo: DEFAULT.spill,
     get: (c) => Math.round(ch(c).spill || 0),
     set: (v, final) => setChroma('Key spill', 'spill', (k) => (k.spill = v), final),
   });
@@ -76,11 +84,7 @@ export function chromaTab(view) {
   const render = () => {
     const c = view.clip;
     if (!c) return;
-    const on = Boolean(c.chroma);
-    params.classList.toggle('is-off', !on);
-    params.querySelectorAll('input, button').forEach((el) => {
-      if (el !== dropper || typeof window.EyeDropper === 'function') el.disabled = !on;
-    });
+    params.classList.toggle('is-off', !c.chroma);
   };
   render();
   view.bind(render);

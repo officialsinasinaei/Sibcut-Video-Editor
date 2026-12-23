@@ -131,7 +131,7 @@ export function createInspector(ctx) {
     headTabs.replaceChildren();
     const v = projectView(ctx);
     body.replaceChildren(v.el);
-    return { update: () => v.scope.update(), tick() {} };
+    return { update: () => v.scope.update(), dispose: () => v.scope.dispose(), tick() {} };
   }
 
   function buildMulti() {
@@ -139,15 +139,21 @@ export function createInspector(ctx) {
     headTabs.replaceChildren();
     const v = multiView(ctx);
     body.replaceChildren(v.el);
-    return { update: () => v.scope.update(), tick() {} };
+    return { update: () => v.scope.update(), dispose: () => v.scope.dispose(), tick() {} };
   }
 
   function buildTransition(clipId) {
     setTitle('Transition');
     headTabs.replaceChildren();
     const view = createClipView(ctx, clipId);
-    body.replaceChildren(transitionView(view));
-    return { update: () => view.scope.update(), tick() {} };
+    const lockNote = note('This track is locked. Unlock it on the timeline to edit the transition.', 'lock');
+    body.replaceChildren(lockNote, transitionView(view));
+    const update = () => {
+      lockNote.hidden = !view.found?.track.locked;
+      view.scope.update();
+    };
+    update();
+    return { update, dispose: () => view.scope.dispose(), tick() {} };
   }
 
   function buildClip(found) {
@@ -232,7 +238,8 @@ export function createInspector(ctx) {
   sync();
   // Top tabs that don't fit the panel go into a More menu.
   const fit = () => current?.fit?.();
-  if (typeof ResizeObserver === 'function') new ResizeObserver(fit).observe(headTabs);
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(fit) : null;
+  ro?.observe(headTabs);
   // Label widths change once the UI font has loaded.
   document.fonts?.ready?.then(fit);
   const offs = [
@@ -271,6 +278,7 @@ export function createInspector(ctx) {
       return true;
     },
     dispose() {
+      ro?.disconnect();
       current?.dispose?.();
       offs.forEach((f) => f());
     },

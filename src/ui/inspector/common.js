@@ -162,14 +162,16 @@ function addUnit(field, unit) {
  *  get(clip) -> display value; set(value, final) writes it
  *  prop: keyframable prop name (adds the diamond and prev/next buttons)
  */
-export function slider(view, { label, min, max, step = 1, unit = '', decimals, get, set, prop = null, hardMin, hardMax, time = false, className = '' }) {
+export function slider(view, { label, min, max, step = 1, unit = '', decimals, get, set, prop = null, hardMin, hardMax, time = false, resetTo, className = '' }) {
   const c = view.clip;
   const field = sliderField({
     label,
     min,
     max,
     step,
+    unit,
     decimals,
+    resetTo,
     value: get(c),
     onInput: (v, final) => set(v, final),
     read: () => (view.clip ? get(view.clip) : undefined),
@@ -187,7 +189,7 @@ export function slider(view, { label, min, max, step = 1, unit = '', decimals, g
       }
       : undefined,
   });
-  addUnit(field, unit);
+  if (!unit) addUnit(field, '');
   if (className) field.el.classList.add(...className.split(' '));
   if (hardMin !== undefined || hardMax !== undefined) field.setLimits(hardMin ?? min, hardMax ?? max);
   // field.set() leaves a focused slider alone. A slider that merely has
@@ -201,6 +203,7 @@ export function slider(view, { label, min, max, step = 1, unit = '', decimals, g
   const release = () => (dragging = false);
   range.addEventListener('pointerup', release);
   range.addEventListener('pointercancel', release);
+  range.addEventListener('lostpointercapture', release);
   range.addEventListener('change', release);
   const write = (v) => {
     field.set(v);
@@ -371,7 +374,8 @@ export function tabSet({ label, items, value, onChange, className = '', more = f
   if (!more) return set;
 
   const moreBtn = h('button.insp-tabs-more', { type: 'button', 'aria-label': 'More tabs', 'data-tip': 'More tabs', hidden: true }, icon('more', 16));
-  const bar = h('div.insp-tabs-bar', list, moreBtn);
+  const barClasses = className ? className.split(/\s+/).filter(Boolean).map((c) => `.${c}-bar`).join('') : '';
+  const bar = h(`div.insp-tabs-bar${barClasses}`, list, moreBtn);
   let overflow = [];
   menuButton(moreBtn, () => overflow.map((it) => ({ label: it.label, onSelect: () => {
     btns[items.indexOf(it)].click();

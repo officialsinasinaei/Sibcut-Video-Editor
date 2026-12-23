@@ -30,6 +30,13 @@ function pct(input) {
   input.style.setProperty('--pct', `${((v - min) / (max - min || 1)) * 100}%`);
 }
 
+function normalizeHex(v) {
+  let s = String(v ?? '').trim();
+  if (!s.startsWith('#')) s = `#${s}`;
+  if (/^#[0-9a-f]{3}$/i.test(s)) s = `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
+  return /^#[0-9a-f]{6}$/i.test(s) ? s.toLowerCase() : null;
+}
+
 /**
  * Slider + number box.
  *  onInput(value, final)  final is true on change/commit (end of drag, Enter)
@@ -38,21 +45,46 @@ function pct(input) {
  *  unchanged(v) -> true when committing v would change nothing, so a typed
  *    or stepped value is skipped (no undo step); without it, always commits
  *  keyframe: { onToggle, onPrev, onNext } shows the diamond button group
+ *  resetTo: default value; shows a compact reset button when modified and
+ *    resets on double-click of the slider or label
  * The number box keeps to the slider's range unless setLimits() widens it.
  */
 export function sliderField({ label, min = 0, max = 100, step = 1, value = 0, unit = '', decimals, onInput, read, unchanged, keyframe, resetTo, wide = false }) {
   const id = nextId('sl');
   const dec = decimals ?? (step < 1 ? Math.max(0, -Math.floor(Math.log10(step))) : 0);
+  const labelEl = h('label.field-label', { for: id }, label);
   const range = h('input', { type: 'range', id, min, max, step, value, 'aria-label': label });
   const num = h('input.num-input', { type: 'text', inputMode: 'decimal', value: Number(value).toFixed(dec), 'aria-label': `${label} value`, spellcheck: false });
+  const unitEl = unit ? h('span.num-unit', { 'aria-hidden': 'true' }, unit) : null;
   const fmt = (v) => Number(v).toFixed(dec);
   pct(range);
   let last = Number(value);
+  let mixed = false;
+  let el = null;
+  const reset = resetTo !== undefined ? h('button.icon-btn.small.reset-btn', { type: 'button', 'aria-label': `Reset ${label}`, 'data-tip': `Reset to ${fmt(resetTo)}${unit}` }, icon('rotateLeft', 12)) : null;
+  const syncModified = (v = last) => {
+    if (resetTo === undefined) return;
+    const mod = mixed || Math.abs(Number(v) - Number(resetTo)) > 1e-6;
+    el?.classList.toggle('is-modified', mod);
+    if (reset) {
+      reset.disabled = !mod;
+      reset.setAttribute('aria-hidden', String(!mod));
+      reset.tabIndex = mod ? 0 : -1;
+    }
+  };
+  const clearMixed = () => {
+    if (!mixed) return;
+    mixed = false;
+    el?.classList.remove('is-mixed');
+    num.placeholder = '';
+  };
   const emit = (v, final) => {
     last = v;
+    syncModified(v);
     onInput?.(v, final);
   };
   range.addEventListener('input', () => {
+    clearMixed();
     num.value = fmt(range.value);
     pct(range);
     keyMoved = keyRun;
@@ -84,13 +116,15 @@ export function sliderField({ label, min = 0, max = 100, step = 1, value = 0, un
     num.value = fmt(v);
     range.value = String(v);
     pct(range);
+    syncModified(v);
   };
   /**
    * Commit a value from the number box, then show what was stored. A value
    * that changes nothing (Enter again, an arrow at the end of the range) is no edit.
    */
   const commit = (v, final = true) => {
-    const change = !unchanged?.(v);
+    const change = mixed || !unchanged?.(v);
+    clearMixed();
     if (change) emit(v, final);
     const stored = read?.();
     if (Number.isFinite(stored)) last = stored;
@@ -107,7 +141,8 @@ export function sliderField({ label, min = 0, max = 100, step = 1, value = 0, un
   const commitNum = () => {
     const raw = parseNumber(num.value);
     if (!Number.isFinite(raw)) {
-      num.value = fmt(last);
+      if (mixed) num.value = '';
+      else num.value = fmt(last);
       return;
     }
     commit(limit(raw));
@@ -139,24 +174,53 @@ export function sliderField({ label, min = 0, max = 100, step = 1, value = 0, un
     next.addEventListener('click', () => keyframe.onNext?.());
     kf = h('div.kf-group', prev, kfBtn, next);
   }
-  const reset = resetTo !== undefined ? h('button.icon-btn.small.reset-btn', { type: 'button', 'aria-label': `Reset ${label}`, 'data-tip': 'Reset' }, icon('rotateLeft', 12)) : null;
-  reset?.addEventListener('click', () => {
-    range.value = String(resetTo);
-    num.value = fmt(resetTo);
-    pct(range);
-    emit(resetTo, true);
-  });
-  const el = h(`div.field.slider-field${wide ? '.wide' : ''}`, h('label.field-label', { for: id }, label), h('div.slider-row', range, num, reset, kf));
+  const resetToDefault = () => {
+    if (resetTo === undefined) return;
+    const target = Number(resetTo);
+    const alreadyDefault = !mixed && Math.abs(last - target) <= 1e-6;
+    if (alreadyDefault && (!unchanged || unchanged(target))) return;
+    if (!mixed && unchanged?.(target)) return;
+    clearMixed();
+    emit(target, true);
+    const stored = read?.();
+    if (Number.isFinite(stored)) last = stored;
+    show(last);
+  };
+  reset?.addEventListener('click', resetToDefault);
+  if (resetTo !== undefined) {
+    range.addEventListener('dblclick', resetToDefault);
+    labelEl.addEventListener('dblclick', resetToDefault);
+  }
+  el = h(`div.field.slider-field${wide ? '.wide' : ''}`, labelEl, h('div.slider-row', range, num, unitEl, reset, kf));
+  syncModified(last);
   return {
     el,
     input: range,
     /** Show a stored value; a focused control keeps its text but steps from v. */
     set(v) {
       last = Number(v);
+      syncModified(last);
       if (document.activeElement === range || document.activeElement === num) return;
       range.value = String(v);
-      num.value = fmt(v);
+      if (!mixed) num.value = fmt(v);
       pct(range);
+    },
+    /** Mark the field as representing differing values across a multi-selection. */
+    setMixed(on) {
+      mixed = Boolean(on);
+      el.classList.toggle('is-mixed', mixed);
+      if (document.activeElement !== num) {
+        if (mixed) {
+          num.placeholder = 'Mixed';
+          num.value = '';
+        } else {
+          num.placeholder = '';
+          num.value = fmt(last);
+        }
+      } else {
+        num.placeholder = mixed ? 'Mixed' : '';
+      }
+      syncModified(last);
     },
     setKeyframe(state) {
       if (!kfBtn) return;
@@ -174,33 +238,47 @@ export function sliderField({ label, min = 0, max = 100, step = 1, value = 0, un
 
 export function colorField({ label, value = '#ffffff', onInput }) {
   const id = nextId('col');
-  const swatch = h('input.color-swatch', { type: 'color', id, value, 'aria-label': label });
-  const hex = h('input.input.hex-input', { type: 'text', value: value.toUpperCase(), maxLength: 7, 'aria-label': `${label} hex value`, spellcheck: false });
+  const init = normalizeHex(value) || '#ffffff';
+  const swatch = h('input.color-swatch', { type: 'color', id, value: init, 'aria-label': label });
+  const hex = h('input.input.hex-input', { type: 'text', value: init.toUpperCase(), maxLength: 7, 'aria-label': `${label} hex value`, spellcheck: false });
+  const mixedBadge = h('span.mixed-badge', { hidden: true }, 'Mixed');
+  let el = null;
+  const clearMixed = () => {
+    mixedBadge.hidden = true;
+    el?.classList.remove('is-mixed');
+  };
   swatch.addEventListener('input', () => {
+    clearMixed();
     hex.value = swatch.value.toUpperCase();
     onInput?.(swatch.value, false);
   });
   swatch.addEventListener('change', () => onInput?.(swatch.value, true));
   hex.addEventListener('change', () => {
-    let v = hex.value.trim();
-    if (!v.startsWith('#')) v = `#${v}`;
-    if (/^#[0-9a-f]{3}$/i.test(v)) v = `#${v[1]}${v[1]}${v[2]}${v[2]}${v[3]}${v[3]}`;
-    if (!/^#[0-9a-f]{6}$/i.test(v)) {
+    const norm = normalizeHex(hex.value);
+    if (!norm) {
       hex.value = swatch.value.toUpperCase();
       return;
     }
-    swatch.value = v.toLowerCase();
-    hex.value = v.toUpperCase();
+    clearMixed();
+    swatch.value = norm;
+    hex.value = norm.toUpperCase();
     onInput?.(swatch.value, true);
   });
-  const el = h('div.field.color-field', h('label.field-label', { for: id }, label), h('div.color-row', swatch, hex));
+  el = h('div.field.color-field', h('label.field-label', { for: id }, label), h('div.color-row', swatch, hex, mixedBadge));
   return {
     el,
     /** Show v; force also replaces what is being typed in the hex box. */
     set(v, force = false) {
       if (document.activeElement === hex && !force) return;
-      swatch.value = v;
-      hex.value = v.toUpperCase();
+      const norm = normalizeHex(v);
+      if (!norm) return;
+      swatch.value = norm;
+      hex.value = norm.toUpperCase();
+    },
+    setMixed(on) {
+      const m = Boolean(on);
+      mixedBadge.hidden = !m;
+      el.classList.toggle('is-mixed', m);
     },
   };
 }

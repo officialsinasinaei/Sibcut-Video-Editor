@@ -317,6 +317,7 @@ export function denoiseSection(view) {
   };
   let statusEl = null;
   let jobsRef = null;
+  let denoiseToken = 0;
   const runDenoise = async (signal, requireSource, { force = false } = {}) => {
     const c = view.clip;
     const asset = c && view.project.assets[c.assetId];
@@ -325,6 +326,7 @@ export function denoiseSection(view) {
     if (!force && c.audioFx?.denoise?.ready && c.audioFx.denoise.cacheKey === cacheKey && getMemoryCachedDenoised(cacheKey)) {
       return { cacheKey, ready: true };
     }
+    const token = ++denoiseToken;
     if (statusEl) statusEl.textContent = 'Removing noise… 0%';
     cancelBtn.hidden = false;
     try {
@@ -333,7 +335,7 @@ export function denoiseSection(view) {
         signal,
         decode: ({ signal: decSignal }) => decodeAsset(asset, decSignal, requireSource),
         onProgress: ({ progress, message }) => {
-          if (signal.aborted || !statusEl) return;
+          if (signal.aborted || token !== denoiseToken || !statusEl) return;
           const pct = Math.round(Math.min(1, Math.max(0, progress || 0)) * 100);
           statusEl.textContent = message && pct === 0 ? message : `Removing noise… ${pct}%`;
         },
@@ -342,7 +344,7 @@ export function denoiseSection(view) {
       requireSource();
       return { cacheKey: res.cacheKey || cacheKey, ready: true };
     } finally {
-      cancelBtn.hidden = true;
+      if (token === denoiseToken) cancelBtn.hidden = true;
     }
   };
   const sec = fxSection(view, {

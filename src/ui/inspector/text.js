@@ -85,6 +85,7 @@ function textBox(view) {
  */
 function highlightSection(view) {
   const chips = h('div.mark-chips', { role: 'group', 'aria-label': 'Words to highlight' });
+  const truncatedNote = h('p.insp-empty.mark-truncated', { hidden: true });
   const setMarks = (label, fn) => view.edit(label, (c) => {
     const next = fn(c);
     if (next.length) c.marks = next;
@@ -116,6 +117,8 @@ function highlightSection(view) {
     if (next === sig) return;
     sig = next;
     const shown = words.slice(0, 120);
+    truncatedNote.hidden = words.length <= 120;
+    truncatedNote.textContent = words.length > 120 ? `Showing first 120 of ${words.length} words.` : '';
     chips.replaceChildren(...shown.map((w, i) => {
       const b = h('button.mark-chip', { type: 'button', 'aria-pressed': String(marks.has(i)) }, w);
       b.addEventListener('click', () => keepFocus(() => {
@@ -131,7 +134,7 @@ function highlightSection(view) {
   };
   sync();
   view.bind(sync);
-  return propSection('Highlight words', [chips, h('div.mark-actions', pick, clear), tint.el], {
+  return propSection('Highlight words', [chips, truncatedNote, h('div.mark-actions', pick, clear), tint.el], {
     open: Boolean(view.clip.marks?.length || view.clip.caption),
     onReset: () => setMarks('Clear highlights', () => []),
   });
@@ -207,7 +210,7 @@ export function fontPicker(view) {
  * Section whose header switch turns a text decoration on or off, with a
  * reset that puts its settings back to the defaults.
  */
-function toggledSection(view, title, { isOn, turnOn, turnOff, keys }, children) {
+function toggledSection(view, title, { isOn, turnOn, turnOff, keys, toggleKey }, makeChildren) {
   const sw = h('button.switch', { type: 'button', role: 'switch', 'aria-label': `Show ${title.toLowerCase()}`, 'aria-checked': String(isOn(view.clip)) });
   sw.addEventListener('click', () => {
     const on = sw.getAttribute('aria-checked') !== 'true';
@@ -223,6 +226,14 @@ function toggledSection(view, title, { isOn, turnOn, turnOff, keys }, children) 
     });
     announce(`${title} reset`);
   });
+  const set = (label, key, map = (v) => v) => (v, final) => view.edit(label, (c) => {
+    const next = map(v);
+    c.style[key] = next;
+    // Auto-enable when tweaking a control while the decoration is off
+    // (unless the user explicitly set the section's toggle value to 0).
+    if (!isOn(c) && key !== toggleKey) turnOn(c.style);
+  }, { key: `style-${key}`, final });
+  const children = typeof makeChildren === 'function' ? makeChildren(set) : makeChildren;
   const body = h('div.toggled-body', children);
   const sec = section(title, body, { open: isOn(view.clip), actions: h('div.section-actions', reset, sw) });
   const paint = () => {
@@ -238,10 +249,14 @@ function toggledSection(view, title, { isOn, turnOn, turnOff, keys }, children) 
 }
 
 // Remembers per clip what a decoration looked like before it was switched off.
+const MAX_LAST_ON = 100;
 const lastOn = new Map();
 function memo(id) {
   let m = lastOn.get(id);
-  if (!m) lastOn.set(id, (m = {}));
+  if (!m) {
+    lastOn.set(id, (m = {}));
+    if (lastOn.size > MAX_LAST_ON) lastOn.delete(lastOn.keys().next().value);
+  }
   return m;
 }
 
@@ -556,10 +571,11 @@ function basicPanel(view) {
     row('Case', caseSeg.el),
     captionAll,
   ], {
-    onReset: () => view.edit('Reset text style', (x) => {
+    onReset: () => view.edit('Reset text basic style', (x) => {
       const preset = TEXT_PRESETS.find((p) => p.id === x.preset);
-      x.style = { ...DEFAULT_TEXT_STYLE, ...(preset?.style || {}) };
-      dropColorKeys(x);
+      const base = { ...DEFAULT_TEXT_STYLE, ...(preset?.style || {}) };
+      for (const k of ['font', 'weight', 'size', 'bold', 'italic', 'underline', 'case']) x.style[k] = base[k];
+      delete x.style.uppercase;
     }),
   });
   const fill = propSection('Fill', [row('Type', fillType.el), solid.el, g1.el, g2.el, thirdRow, g3.el, angle.el, fillOpacity.el], {
@@ -575,94 +591,101 @@ function basicPanel(view) {
 
   const stroke = toggledSection(view, 'Stroke', {
     keys: ['strokeColor', 'strokeWidth'],
+    toggleKey: 'strokeWidth',
     isOn: (x) => x.style.strokeWidth > 0,
     turnOn: (s) => (s.strokeWidth = mem.strokeWidth || 4),
     turnOff: (s) => {
       mem.strokeWidth = s.strokeWidth;
       s.strokeWidth = 0;
     },
-  }, [
-    color(view, { label: 'Stroke color', get: (x) => x.style.strokeColor, set: styleSetter(view, 'Stroke color', 'strokeColor'), favorites: true }).el,
-    slider(view, { label: 'Width', min: 0, max: 40, get: (x) => Math.round(x.style.strokeWidth), set: styleSetter(view, 'Stroke width', 'strokeWidth') }).el,
+  }, (set) => [
+    color(view, { label: 'Stroke color', get: (x) => x.style.strokeColor, set: set('Stroke color', 'strokeColor'), favorites: true }).el,
+    slider(view, { label: 'Width', min: 0, max: 40, get: (x) => Math.round(x.style.strokeWidth), set: set('Stroke width', 'strokeWidth') }).el,
   ]);
   const stroke2 = toggledSection(view, 'Outer stroke', {
     keys: ['stroke2Color', 'stroke2Width'],
+    toggleKey: 'stroke2Width',
     isOn: (x) => x.style.stroke2Width > 0,
     turnOn: (s) => (s.stroke2Width = mem.stroke2Width || 4),
     turnOff: (s) => {
       mem.stroke2Width = s.stroke2Width;
       s.stroke2Width = 0;
     },
-  }, [
-    color(view, { label: 'Outer color', get: (x) => x.style.stroke2Color, set: styleSetter(view, 'Outer stroke color', 'stroke2Color'), favorites: true }).el,
-    slider(view, { label: 'Width', min: 0, max: 40, get: (x) => Math.round(x.style.stroke2Width), set: styleSetter(view, 'Outer stroke width', 'stroke2Width') }).el,
+  }, (set) => [
+    color(view, { label: 'Outer color', get: (x) => x.style.stroke2Color, set: set('Outer stroke color', 'stroke2Color'), favorites: true }).el,
+    slider(view, { label: 'Width', min: 0, max: 40, get: (x) => Math.round(x.style.stroke2Width), set: set('Outer stroke width', 'stroke2Width') }).el,
   ]);
   const background = toggledSection(view, 'Background', {
     keys: ['bgColor', 'bgOpacity', 'bgRadius'],
+    toggleKey: 'bgOpacity',
     isOn: (x) => x.style.bgOpacity > 0,
     turnOn: (s) => (s.bgOpacity = mem.bgOpacity || 1),
     turnOff: (s) => {
       mem.bgOpacity = s.bgOpacity;
       s.bgOpacity = 0;
     },
-  }, [
-    color(view, { label: 'Background color', get: (x) => x.style.bgColor, set: styleSetter(view, 'Background color', 'bgColor'), favorites: true }).el,
-    slider(view, { label: 'Opacity', min: 0, max: 100, unit: '%', get: (x) => Math.round(x.style.bgOpacity * 100), set: styleSetter(view, 'Background opacity', 'bgOpacity', (v) => v / 100) }).el,
-    slider(view, { label: 'Corner radius', min: 0, max: 100, hardMax: 200, get: (x) => Math.round(x.style.bgRadius), set: styleSetter(view, 'Corner radius', 'bgRadius') }).el,
+  }, (set) => [
+    color(view, { label: 'Background color', get: (x) => x.style.bgColor, set: set('Background color', 'bgColor'), favorites: true }).el,
+    slider(view, { label: 'Opacity', min: 0, max: 100, unit: '%', get: (x) => Math.round(x.style.bgOpacity * 100), set: set('Background opacity', 'bgOpacity', (v) => v / 100) }).el,
+    slider(view, { label: 'Corner radius', min: 0, max: 100, hardMax: 200, get: (x) => Math.round(x.style.bgRadius), set: set('Corner radius', 'bgRadius') }).el,
   ]);
   const glow = toggledSection(view, 'Glow', {
     keys: ['glowColor', 'glowStrength', 'glowRadius'],
+    toggleKey: 'glowStrength',
     isOn: (x) => x.style.glowStrength > 0,
     turnOn: (s) => (s.glowStrength = mem.glowStrength || 50),
     turnOff: (s) => {
       mem.glowStrength = s.glowStrength;
       s.glowStrength = 0;
     },
-  }, [
-    color(view, { label: 'Glow color', get: (x) => x.style.glowColor, set: styleSetter(view, 'Glow color', 'glowColor'), favorites: true }).el,
-    slider(view, { label: 'Strength', min: 0, max: 100, get: (x) => Math.round(x.style.glowStrength), set: styleSetter(view, 'Glow strength', 'glowStrength') }).el,
-    slider(view, { label: 'Radius', min: 0, max: 100, get: (x) => Math.round(x.style.glowRadius), set: styleSetter(view, 'Glow radius', 'glowRadius') }).el,
+  }, (set) => [
+    color(view, { label: 'Glow color', get: (x) => x.style.glowColor, set: set('Glow color', 'glowColor'), favorites: true }).el,
+    slider(view, { label: 'Strength', min: 0, max: 100, get: (x) => Math.round(x.style.glowStrength), set: set('Glow strength', 'glowStrength') }).el,
+    slider(view, { label: 'Radius', min: 0, max: 100, get: (x) => Math.round(x.style.glowRadius), set: set('Glow radius', 'glowRadius') }).el,
   ]);
   const shadow = toggledSection(view, 'Shadow', {
     keys: ['shadowColor', 'shadowOpacity', 'shadowBlur', 'shadowDistance', 'shadowAngle'],
+    toggleKey: 'shadowOpacity',
     isOn: (x) => x.style.shadowOpacity > 0,
     turnOn: (s) => (s.shadowOpacity = mem.shadowOpacity || 0.6),
     turnOff: (s) => {
       mem.shadowOpacity = s.shadowOpacity;
       s.shadowOpacity = 0;
     },
-  }, [
-    color(view, { label: 'Shadow color', get: (x) => x.style.shadowColor, set: styleSetter(view, 'Shadow color', 'shadowColor'), favorites: true }).el,
-    slider(view, { label: 'Opacity', min: 0, max: 100, unit: '%', get: (x) => Math.round(x.style.shadowOpacity * 100), set: styleSetter(view, 'Shadow opacity', 'shadowOpacity', (v) => v / 100) }).el,
-    slider(view, { label: 'Blur', min: 0, max: 100, get: (x) => Math.round(x.style.shadowBlur), set: styleSetter(view, 'Shadow blur', 'shadowBlur') }).el,
-    slider(view, { label: 'Distance', min: 0, max: 100, get: (x) => Math.round(x.style.shadowDistance), set: styleSetter(view, 'Shadow distance', 'shadowDistance') }).el,
-    slider(view, { label: 'Angle', min: -180, max: 180, hardMin: -360, hardMax: 360, unit: '°', get: (x) => Math.round(((x.style.shadowAngle + 180) % 360 + 360) % 360 - 180), set: styleSetter(view, 'Shadow angle', 'shadowAngle') }).el,
+  }, (set) => [
+    color(view, { label: 'Shadow color', get: (x) => x.style.shadowColor, set: set('Shadow color', 'shadowColor'), favorites: true }).el,
+    slider(view, { label: 'Opacity', min: 0, max: 100, unit: '%', get: (x) => Math.round(x.style.shadowOpacity * 100), set: set('Shadow opacity', 'shadowOpacity', (v) => v / 100) }).el,
+    slider(view, { label: 'Blur', min: 0, max: 100, get: (x) => Math.round(x.style.shadowBlur), set: set('Shadow blur', 'shadowBlur') }).el,
+    slider(view, { label: 'Distance', min: 0, max: 100, get: (x) => Math.round(x.style.shadowDistance), set: set('Shadow distance', 'shadowDistance') }).el,
+    slider(view, { label: 'Angle', min: -180, max: 180, hardMin: -360, hardMax: 360, unit: '°', get: (x) => Math.round(((x.style.shadowAngle + 180) % 360 + 360) % 360 - 180), set: set('Shadow angle', 'shadowAngle') }).el,
   ]);
   const depth = toggledSection(view, '3D depth', {
     keys: ['extrudeColor', 'extrudeDepth', 'extrudeAngle'],
+    toggleKey: 'extrudeDepth',
     isOn: (x) => x.style.extrudeDepth > 0,
     turnOn: (s) => (s.extrudeDepth = mem.extrudeDepth || 8),
     turnOff: (s) => {
       mem.extrudeDepth = s.extrudeDepth;
       s.extrudeDepth = 0;
     },
-  }, [
-    color(view, { label: 'Depth color', get: (x) => x.style.extrudeColor, set: styleSetter(view, 'Depth color', 'extrudeColor'), favorites: true }).el,
-    slider(view, { label: 'Depth', min: 0, max: 60, get: (x) => Math.round(x.style.extrudeDepth), set: styleSetter(view, 'Depth', 'extrudeDepth') }).el,
-    slider(view, { label: 'Angle', min: -180, max: 180, hardMin: -360, hardMax: 360, unit: '°', get: (x) => Math.round(((x.style.extrudeAngle + 180) % 360 + 360) % 360 - 180), set: styleSetter(view, 'Depth angle', 'extrudeAngle') }).el,
+  }, (set) => [
+    color(view, { label: 'Depth color', get: (x) => x.style.extrudeColor, set: set('Depth color', 'extrudeColor'), favorites: true }).el,
+    slider(view, { label: 'Depth', min: 0, max: 60, get: (x) => Math.round(x.style.extrudeDepth), set: set('Depth', 'extrudeDepth') }).el,
+    slider(view, { label: 'Angle', min: -180, max: 180, hardMin: -360, hardMax: 360, unit: '°', get: (x) => Math.round(((x.style.extrudeAngle + 180) % 360 + 360) % 360 - 180), set: set('Depth angle', 'extrudeAngle') }).el,
   ]);
   const split = toggledSection(view, 'Color split', {
     keys: ['glitch', 'glitchColorA', 'glitchColorB'],
+    toggleKey: 'glitch',
     isOn: (x) => x.style.glitch > 0,
     turnOn: (s) => (s.glitch = mem.glitch || 4),
     turnOff: (s) => {
       mem.glitch = s.glitch;
       s.glitch = 0;
     },
-  }, [
-    slider(view, { label: 'Offset', min: 0, max: 40, get: (x) => Math.round(x.style.glitch), set: styleSetter(view, 'Color split', 'glitch') }).el,
-    color(view, { label: 'Left color', get: (x) => x.style.glitchColorA, set: styleSetter(view, 'Split color', 'glitchColorA'), favorites: true }).el,
-    color(view, { label: 'Right color', get: (x) => x.style.glitchColorB, set: styleSetter(view, 'Split color', 'glitchColorB'), favorites: true }).el,
+  }, (set) => [
+    slider(view, { label: 'Offset', min: 0, max: 40, get: (x) => Math.round(x.style.glitch), set: set('Color split', 'glitch') }).el,
+    color(view, { label: 'Left color', get: (x) => x.style.glitchColorA, set: set('Split color', 'glitchColorA'), favorites: true }).el,
+    color(view, { label: 'Right color', get: (x) => x.style.glitchColorB, set: set('Split color', 'glitchColorB'), favorites: true }).el,
   ]);
 
   return h('div.text-basic',

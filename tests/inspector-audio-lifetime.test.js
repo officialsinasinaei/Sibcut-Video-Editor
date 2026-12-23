@@ -102,3 +102,33 @@ it('does not enable cached normalization after its panel closes', async () => {
   btn.click(); x.inspector.dispose(); await vi.waitFor(() => expect(btn.disabled).toBe(false));
   expect(JSON.stringify(x.store.projectForSave())).toBe(before); expect(work.reads).toBe(0); expect(x.store.history.undoStack).toHaveLength(0);
 });
+
+it('keeps denoise Cancel button visible when an older job finishes after a newer job starts', async () => {
+  const x = setup();
+  const reprocess = control(x, 'Process again');
+  const cancelBtn = control(x, 'Cancel');
+  const sw = control(x, 'Reduce noise');
+
+  // Start job A via switch
+  sw.click();
+  await vi.waitFor(() => expect(work.finish).toBeTypeOf('function'));
+  const finishA = work.finish;
+  expect(cancelBtn.hidden).toBe(false);
+
+  // Supersede job A with job B via Process again
+  work.finish = null;
+  reprocess.click();
+  await vi.waitFor(() => expect(work.finish).toBeTypeOf('function'));
+  const finishB = work.finish;
+  expect(cancelBtn.hidden).toBe(false);
+
+  // Job A resolves/finishes late -> Cancel MUST stay visible for job B
+  finishA({ sampleRate: 8000, channels: [new Float32Array(8000).fill(0.1)] });
+  await tick();
+  await tick();
+  expect(cancelBtn.hidden).toBe(false);
+
+  // Job B finishes -> Cancel hides
+  finishB({ sampleRate: 8000, channels: [new Float32Array(8000).fill(0.1)] });
+  await vi.waitFor(() => expect(cancelBtn.hidden).toBe(true));
+});

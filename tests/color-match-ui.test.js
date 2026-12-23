@@ -108,4 +108,20 @@ describe('Match color', () => {
   it('refuses to match a clip to itself', async () => {
     expect(await matchColor(env.ctx, env.plain.id, env.plain.id)).toBe(null);
   });
+
+  it('shows % unit on Strength and keeps Match disabled if references disappear mid-flight', async () => {
+    env.store.select(env.plain.id);
+    tab('Color').click();
+    const strengthField = [...env.el.querySelectorAll('.field')].find((f) => f.querySelector('.field-label')?.textContent === 'Strength');
+    expect(strengthField.querySelector('.num-unit')?.textContent).toBe('%');
+    const go = button('Match');
+    go.click();
+    // Remove all reference clips while matching is in flight.
+    env.store.update('Remove warm', (p) => {
+      const tr = T.mainTrack(p);
+      tr.clips = tr.clips.filter((c) => c.id !== env.warm.id);
+    });
+    await until(() => !go.hasAttribute('aria-busy'));
+    expect(go.disabled).toBe(true);
+  });
 });

@@ -155,6 +155,48 @@
   color: var(--text);
 }
 
+/* Sub-tab bars with a More overflow button */
+.insp-tabs-bar.subtabs-bar,
+.insp-tabs-bar.retouch-segs-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.insp-tabs-bar.subtabs-bar .insp-tabs.subtabs,
+.insp-tabs-bar.retouch-segs-bar .insp-tabs {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  overflow: hidden;
+}
+
+.insp-tabs-bar.subtabs-bar .insp-tab[hidden],
+.insp-tabs-bar.retouch-segs-bar .insp-tab[hidden] {
+  display: none;
+}
+
+.insp-tabs-bar.subtabs-bar .insp-tabs-more,
+.insp-tabs-bar.retouch-segs-bar .insp-tabs-more {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+}
+
+.insp-tabs-bar.subtabs-bar .insp-tabs-more:hover,
+.insp-tabs-bar.retouch-segs-bar .insp-tabs-more:hover {
+  background: var(--bg-hover);
+}
+
 .insp-tabpanel:focus {
   outline: none;
 }
@@ -220,6 +262,86 @@
   margin-left: -3px;
   font-size: 11px;
   color: var(--text-3);
+}
+
+/* Per-control reset button (visible when value differs from default) */
+.inspector .reset-btn {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-left: -2px;
+  padding: 0;
+  color: var(--text-3);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-fast), color var(--t-fast);
+}
+
+.inspector .slider-field.is-modified .reset-btn,
+.inspector .speed-field.is-modified .reset-btn,
+.inspector .reset-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.inspector .reset-btn:hover {
+  color: var(--accent-text);
+}
+
+/* Multi-select mixed value indicator */
+.mixed-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  font-style: italic;
+  color: var(--text-3);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.mixed-badge[hidden] {
+  display: none;
+}
+
+.inspector .slider-field.is-mixed .num-input::placeholder {
+  color: var(--text-3);
+  font-style: italic;
+  font-size: 10.5px;
+}
+
+.inspector .slider-field.is-mixed input[type='range']::-webkit-slider-runnable-track {
+  opacity: 0.45;
+}
+
+.inspector .slider-field.is-mixed input[type='range']::-moz-range-track {
+  opacity: 0.45;
+}
+
+.inspector .color-field.is-mixed .color-swatch {
+  opacity: 0.6;
+}
+
+/* Wheel brightness slider + numeric box */
+.wheel-level-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 150px;
+}
+
+.wheel-level-row .wheel-level {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+}
+
+.wheel-level-row .wheel-level-num {
+  width: 40px;
+  height: 22px;
+  font-size: 11px;
 }
 
 /* Two-way sliders fill from the middle. */

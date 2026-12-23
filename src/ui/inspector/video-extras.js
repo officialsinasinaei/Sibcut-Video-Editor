@@ -34,12 +34,12 @@ export function clipBoxSize(view) {
 /** Uniform scale switch plus Scale X / Scale Y sliders shown when it is off. */
 export function scaleFields(view) {
   const sx = slider(view, {
-    label: 'Scale X', min: 1, max: 500, hardMax: 5000, unit: '%', prop: 'sx',
+    label: 'Scale X', min: 1, max: 500, hardMax: 5000, unit: '%', prop: 'sx', resetTo: 100,
     get: () => Math.round(view.valueOf('sx') * 100),
     set: (v, final) => view.animate('sx', Math.max(0.01, v / 100), { label: 'Scale X', final }),
   });
   const sy = slider(view, {
-    label: 'Scale Y', min: 1, max: 500, hardMax: 5000, unit: '%', prop: 'sy',
+    label: 'Scale Y', min: 1, max: 500, hardMax: 5000, unit: '%', prop: 'sy', resetTo: 100,
     get: () => Math.round(view.valueOf('sy') * 100),
     set: (v, final) => view.animate('sy', Math.max(0.01, v / 100), { label: 'Scale Y', final }),
   });
@@ -166,10 +166,10 @@ function extraSection(view, { key, title, children, hint, actions = null }) {
   return el;
 }
 
-/** Edit one value of clip[key], creating the settings (on) when missing. */
+/** Edit one value of clip[key], creating or turning on the settings when missing/off. */
 function setExtra(view, key, label, field, value, final) {
   return view.edit(label, (c) => {
-    c[key] = { ...EXTRA_DEFAULTS[key], ...c[key], [field]: value };
+    c[key] = { ...EXTRA_DEFAULTS[key], ...c[key], [field]: value, on: true };
   }, { key: `${key}-${field}`, final });
 }
 
@@ -203,7 +203,7 @@ export function enhanceSection(view) {
     label: 'Strength', min: 0, max: 100, prop: 'enhance.strength',
     get: () => Math.round(view.clip?.enhance ? view.valueOf('enhance.strength') : EXTRA_DEFAULTS.enhance.strength),
     set: (v, final) => {
-      if (!view.clip?.enhance) setExtra(view, 'enhance', 'Enhance quality', 'strength', v, final);
+      if (!view.clip?.enhance || !view.clip.enhance.on) setExtra(view, 'enhance', 'Enhance quality', 'strength', v, final);
       // Same undo key as setExtra: a drag that turns the section on stays one step.
       else view.animate('enhance.strength', v, { label: 'Enhance quality', final, key: 'enhance-strength' });
     },
@@ -235,7 +235,7 @@ function relightSlider(view, field, opts) {
     prop,
     get: () => Math.round(view.clip?.relight ? view.valueOf(prop) : EXTRA_DEFAULTS.relight[field]),
     set: (v, final) => {
-      if (!view.clip?.relight) setExtra(view, 'relight', 'Relight', field, v, final);
+      if (!view.clip?.relight || !view.clip.relight.on) setExtra(view, 'relight', 'Relight', field, v, final);
       // Same undo key as setExtra: a drag that turns the section on stays one step.
       else view.animate(prop, v, { label: 'Relight', final, key: `relight-${field}` });
     },

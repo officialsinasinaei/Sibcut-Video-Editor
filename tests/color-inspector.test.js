@@ -474,3 +474,56 @@ describe('reset buttons and keyboard focus', () => {
     expect(document.activeElement).toBe(canvas);
   });
 });
+
+describe('Wave 2 color regressions', () => {
+  it('auto-enables a disabled gradeSection when tweaking a control inside it', () => {
+    const lightBox = [...env.el.querySelectorAll('.section-check')][2];
+    lightBox.checked = false;
+    lightBox.dispatchEvent(new Event('change'));
+    expect(clip(env.v1.id).grade.off.light).toBe(true);
+    drag(range('Whites'), [35]);
+    expect(clip(env.v1.id).adjust.whites).toBe(35);
+    expect(clip(env.v1.id).grade.off.light).toBeUndefined();
+    expect(lightBox.checked).toBe(true);
+  });
+
+  it('auto-enables disabled HSL and Wheels sections on edit', () => {
+    tab('HSL').click();
+    const hslBox = env.el.querySelector('.section-check');
+    hslBox.checked = false;
+    hslBox.dispatchEvent(new Event('change'));
+    expect(clip(env.v1.id).grade.off.hsl).toBe(true);
+    drag(range('Saturation'), [25]);
+    expect(clip(env.v1.id).grade.off.hsl).toBeUndefined();
+    expect(hslBox.checked).toBe(true);
+
+    tab('Wheels').click();
+    const wBox = env.el.querySelector('.section-check');
+    wBox.checked = false;
+    wBox.dispatchEvent(new Event('change'));
+    expect(clip(env.v1.id).grade.off.wheels).toBe(true);
+    drag(range('Intensity'), [80]);
+    expect(clip(env.v1.id).grade.off.wheels).toBeUndefined();
+    expect(wBox.checked).toBe(true);
+  });
+
+  it('shows numeric readout for wheel brightness and does not seal on unrelated keyup', () => {
+    tab('Wheels').click();
+    const num = env.el.querySelectorAll('.wheel-level-num')[0];
+    expect(num.value).toBe('0');
+    num.value = '25';
+    num.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(clip(env.v1.id).grade.wheels.shadows.l).toBe(25);
+    expect(env.el.querySelectorAll('.wheel-level')[0].value).toBe('25');
+
+    // Unrelated keyup (Tab / Shift / Escape) does not seal an open wheel edit.
+    const [shadows] = env.el.querySelectorAll('.wheel-disk');
+    const before = env.store.history.undoStack.length;
+    key(shadows, 'ArrowRight', { shiftKey: true });
+    shadows.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', bubbles: true }));
+    shadows.dispatchEvent(new KeyboardEvent('keyup', { key: 'Tab', bubbles: true }));
+    key(shadows, 'ArrowRight', { shiftKey: true });
+    shadows.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight', bubbles: true }));
+    expect(env.store.history.undoStack.length).toBe(before + 1);
+  });
+});

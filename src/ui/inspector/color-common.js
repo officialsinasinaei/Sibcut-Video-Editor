@@ -9,8 +9,15 @@ import { propSection, uidFor } from './common.js';
 export const isOff = (clip, id) => Boolean(clip?.grade?.off?.[id]);
 
 /** Edit clip.grade (created on first use). fn(grade, clip) mutates; return false to cancel. */
-export function editGrade(view, label, fn, opts) {
-  return view.edit(label, (c) => fn(ensureGrade(c), c), opts);
+export function editGrade(view, label, fn, opts = {}) {
+  const { enable, ...rest } = opts;
+  return view.edit(label, (c) => {
+    const g = ensureGrade(c);
+    const r = fn(g, c);
+    if (r === false) return false;
+    if (enable && g.off?.[enable]) delete g.off[enable];
+    return r;
+  }, rest);
 }
 
 /**

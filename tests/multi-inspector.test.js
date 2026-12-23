@@ -265,3 +265,30 @@ describe('multi-inspector Effects', () => {
     expect(t1.effects).toBeUndefined();
   });
 });
+
+describe('multi-inspector Mixed indicators and consistent limits', () => {
+  it('shows Mixed when selected clips disagree and aligns font size bounds with single-clip', () => {
+    const t1 = clip('text', 0, 2, { text: 'One', opacity: 0.4, style: { font: 'Poppins', size: 8, color: '#ffffff' } });
+    const t2 = clip('text', 2, 2, { text: 'Two', opacity: 0.9, style: { font: 'Inter', size: 250, color: '#00ff00' } });
+    const { view } = setupMulti([t1, t2]);
+    const field = (label) => [...view.el.querySelectorAll('.field')].find((f) => f.querySelector('.field-label')?.textContent === label);
+
+    expect(field('Opacity').classList.contains('is-mixed')).toBe(true);
+    expect(field('Opacity').querySelector('.num-input').placeholder).toBe('Mixed');
+    expect(field('Font size').classList.contains('is-mixed')).toBe(true);
+    expect(field('Fill color').classList.contains('is-mixed')).toBe(true);
+    expect(field('Fill color').querySelector('.mixed-badge').hidden).toBe(false);
+
+    const sizeRange = field('Font size').querySelector('input[type=range]');
+    expect(sizeRange.min).toBe('4');
+    expect(sizeRange.max).toBe('300');
+    expect(sizeRange.dataset.hardMax).toBe('600');
+
+    const sizeNum = field('Font size').querySelector('.num-input');
+    sizeNum.value = '400';
+    sizeNum.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(t1.style.size).toBe(400);
+    expect(t2.style.size).toBe(400);
+    expect(field('Font size').classList.contains('is-mixed')).toBe(false);
+  });
+});

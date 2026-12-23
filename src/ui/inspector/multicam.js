@@ -86,6 +86,11 @@ export function multicamTab(view) {
       else offThumb?.();
     }, SETTLE_MS);
   }
+  view.scope.onDispose(() => {
+    clearTimeout(timer);
+    timer = 0;
+    offThumb?.();
+  });
 
   function markActive() {
     const c = view.clip;

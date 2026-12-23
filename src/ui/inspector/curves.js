@@ -155,7 +155,7 @@ export function curvesTab(view, state = {}) {
       // Extra points on the diagonal stay (the user is about to drag them).
       if (pts.length <= 2 && isIdentityCurve(pts)) delete g.curves[ch];
       else g.curves[ch] = pts.map((p) => [Math.round(p[0] * 10000) / 10000, Math.round(p[1] * 10000) / 10000]);
-    }, { key: `curve-${ch}`, final });
+    }, { key: `curve-${ch}`, final, enable: 'curves' });
   }
 
   /** Move point i to (x, y), kept between its neighbors. */
@@ -242,6 +242,7 @@ export function curvesTab(view, state = {}) {
   };
   canvas.addEventListener('pointerup', end);
   canvas.addEventListener('pointercancel', end);
+  canvas.addEventListener('lostpointercapture', end);
   canvas.addEventListener('dblclick', (e) => {
     const [px, py] = local(e);
     const i = nearest(px, py);
@@ -308,6 +309,7 @@ export function curvesTab(view, state = {}) {
 
   const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => (canvas.isConnected ? draw() : ro.disconnect())) : null;
   ro?.observe(canvas);
+  view.scope.onDispose(() => ro?.disconnect());
   paint();
   view.bind(paint);
   return h('div.curves-tab', gradeSection(view, {
