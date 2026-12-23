@@ -11,6 +11,10 @@ import {
 import { maskSignature, maskResolution, blurAlpha, featherSigma } from '../src/engine/mask-raster.js';
 import { baseValue, setBaseValue } from '../src/model/keyframes.js';
 import { createProject, makeClip, normalizeClip, normalizeProject } from '../src/model/project.js';
+import { createCompound } from '../src/model/compound.js';
+import { EditorStore } from '../src/model/store.js';
+import { createMaskOverlay } from '../src/ui/mask-overlay.js';
+import { maskEdit } from '../src/ui/mask-edit-state.js';
 import { evaluate } from '../src/engine/scene.js';
 import * as T from '../src/model/timeline.js';
 import { sliceProject } from '../src/model/slice.js';
@@ -415,5 +419,71 @@ describe('mask raster helpers', () => {
     expect(alpha[19]).toBeGreaterThan(60);
     expect(alpha[20]).toBeLessThan(200);
     expect(near(alpha.reduce((s, v) => s + v, 0), sum, 1)).toBe(true);
+  });
+});
+
+describe('mask overlay on nested compound clips', () => {
+  it('supports editing, closing a pen path, and deleting a point on a clip inside a compound clip', () => {
+    const p = createProject();
+    p.assets.a1 = { id: 'a1', kind: 'video', duration: 10 * US, width: 1920, height: 1080, hasAudio: false, hasVideo: true };
+    const pen = {
+      ...defaultMask('pen'),
+      path: [
+        { x: -0.2, y: -0.2, ix: 0, iy: 0, ox: 0, oy: 0 },
+        { x: 0.2, y: -0.2, ix: 0, iy: 0, ox: 0, oy: 0 },
+        { x: 0.0, y: 0.2, ix: 0, iy: 0, ox: 0, oy: 0 },
+      ],
+    };
+    const child = makeClip('video', { assetId: 'a1', start: 0, duration: 4 * US, masks: [pen] });
+    T.mainTrack(p).clips.push(child);
+    const comp = createCompound(p, [child.id], { ripple: false });
+    const store = new EditorStore(p);
+    const actions = {
+      editClip: (id, label, fn, opts) => store.update(label, (proj) => {
+        const f = T.findClip(proj, id);
+        if (!f || f.track.locked) return false;
+        return fn(f.clip, f.track, proj);
+      }, { structural: false, ...opts }),
+    };
+    const stage = document.createElement('div');
+    document.body.append(stage);
+    const overlay = createMaskOverlay({ store, actions, stage });
+    stage.append(overlay.el);
+    overlay.el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 360, right: 640, bottom: 360 });
+    stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 360, right: 640, bottom: 360 });
+    maskEdit.set({ open: true, index: 0, drawing: true, point: 1 });
+
+    const layer = evaluate(store.project, US)[0];
+    expect(layer.clip.parent?.id).toBe(comp.id);
+    overlay.draw(layer, { cx: 960, cy: 540, w: 1920, h: 1080 }, 640 / 1920, 640, 360);
+
+    // Delete selected pen point via keyboard on nested clip.
+    stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+    const nestedAfterDelete = store.project.tracks[0].clips[0].sequence.tracks[0].clips[0];
+    expect(nestedAfterDelete.masks[0].path).toHaveLength(2);
+
+    // Pointerdown on the drawing canvas adds a point to the nested clip instead of aborting.
+    const catchEl = overlay.el.querySelector('[data-mh="place"]');
+    expect(catchEl).toBeTruthy();
+    catchEl.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 320, clientY: 180, bubbles: true, cancelable: true }));
+    const nestedAfterPlace = store.project.tracks[0].clips[0].sequence.tracks[0].clips[0];
+    expect(nestedAfterPlace.masks[0].path).toHaveLength(3);
+
+    // Escape closes the path and fits its box on the nested clip.
+    maskEdit.set({ drawing: true, point: -1 });
+    stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const nestedAfterClose = store.project.tracks[0].clips[0].sequence.tracks[0].clips[0];
+    expect(nestedAfterClose.masks[0].w).toBeLessThan(1);
+
+    // Locked outer track prevents edits on the nested clip.
+    store.project.tracks[0].locked = true;
+    const countBeforeLock = nestedAfterClose.masks[0].path.length;
+    maskEdit.set({ drawing: true, point: 0 });
+    stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+    expect(store.project.tracks[0].clips[0].sequence.tracks[0].clips[0].masks[0].path).toHaveLength(countBeforeLock);
+
+    overlay.dispose();
+    stage.remove();
+    maskEdit.set({ open: false, drawing: false, point: -1 });
   });
 });

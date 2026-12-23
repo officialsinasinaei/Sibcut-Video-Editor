@@ -46,10 +46,45 @@ export function createMaskOverlay({ store, actions, stage }) {
     return c ? Math.round(store.time - c.start) : 0;
   };
   const tol = () => Math.round(US / store.fps / 2);
-  const clipNow = () => {
-    const id = cur?.layer.clip.id;
-    for (const t of store.project.tracks) for (const c of t.clips) if (c.id === id) return c;
+  const clipRef = (clip) => {
+    if (!clip) return null;
+    const rawId = clip.id;
+    const targetId = clip.sourceId || rawId;
+    const parents = [];
+    for (let p = clip.parent; p; p = p.parent) parents.push(p.sourceId || p.id);
+    return { rawId, targetId, parents };
+  };
+  const findClipInTracks = (tracks, ref, parentIds = [], locked = false) => {
+    if (!ref) return null;
+    const nested = parentIds.length > 0;
+    const matchesParents = !ref.parents.length
+      || (ref.parents.length === parentIds.length
+        && ref.parents.every((pid, idx) => pid === parentIds[parentIds.length - 1 - idx]));
+    for (const t of tracks || []) {
+      const trackLocked = locked || Boolean(t.locked);
+      for (const c of t.clips || []) {
+        if (c.id === ref.rawId || (c.id === ref.targetId && matchesParents)) {
+          return { clip: c, track: t, locked: trackLocked, nested };
+        }
+        if (c.type === 'compound') {
+          const hit = findClipInTracks(c.sequence?.tracks, ref, [...parentIds, c.id], trackLocked);
+          if (hit) return hit;
+        }
+      }
+    }
     return null;
+  };
+  const clipNow = () => findClipInTracks(store.project.tracks, clipRef(cur?.layer.clip))?.clip || null;
+  const editTarget = (label, fn, opts) => {
+    const ref = clipRef(cur?.layer.clip);
+    const found = findClipInTracks(store.project.tracks, ref);
+    if (!found || found.locked) return false;
+    if (!found.nested) return actions.editClip(found.clip.id, label, fn, opts);
+    return store.update(label, (p) => {
+      const f = findClipInTracks(p.tracks, ref);
+      if (!f || f.locked) return false;
+      return fn(f.clip, f.track, p);
+    }, { structural: false, ...opts });
   };
 
   /** Mapping helpers for the current draw. */
@@ -68,7 +103,7 @@ export function createMaskOverlay({ store, actions, stage }) {
   function edit(label, patch, coalesce) {
     const i = cur.i;
     const t = local();
-    actions.editClip(cur.layer.clip.id, label, (c) => setMaskValues(c, i, patch, t, tol()), coalesce ? { coalesce } : {});
+    editTarget(label, (c) => setMaskValues(c, i, patch, t, tol()), coalesce ? { coalesce } : {});
   }
 
   /** End pen drawing; an unkeyed path gets its box fitted to it. */
@@ -79,7 +114,7 @@ export function createMaskOverlay({ store, actions, stage }) {
     if (!raw || raw.type !== 'pen' || raw.path.length < 3) return;
     if (MASK_KEYED.some((k) => c.keyframes?.[maskProp(cur.i, k)]?.length)) return;
     const fit = fitPathBox(raw, cur.SW, cur.SH);
-    actions.editClip(c.id, 'Close mask path', (clip) => {
+    editTarget('Close mask path', (clip) => {
       if (clip.masks?.[cur.i]) Object.assign(clip.masks[cur.i], { x: fit.x, y: fit.y, w: fit.w, h: fit.h, path: fit.path });
     });
     store.seal();

@@ -144,10 +144,17 @@ export const WAV_TOO_LONG = 'A WAV file can hold at most about 6 hours of sound.
 export const CODEC_HOME = { avc: 'mp4', hevc: 'mp4', av1: 'mp4', vp9: 'webm', prores: 'mov', prores_hq: 'mov' };
 
 /** Rough compression efficiency relative to H.264 at equal visual quality. */
-const CODEC_EFFICIENCY = { avc: 1, hevc: 0.6, vp9: 0.65, av1: 0.5 };
+const CODEC_EFFICIENCY = { avc: 1, hevc: 0.6, vp9: 0.65, av1: 0.5, prores: 14.5, prores_hq: 22 };
+const LOSSLESS_EFFICIENCY = { avc: 1, hevc: 0.85, vp9: 0.85, av1: 0.75 };
 const LEVEL_FACTOR = { small: 0.5, balanced: 1, high: 2 };
 /** H.264 bits per pixel at 30 fps for the Balanced level (1080p30 is about 10 Mbps). */
 const BASE_BPP = 0.16;
+/** Rough H.264 lossless bits per pixel at 30 fps (1080p30 8-bit is about 100 Mbps). */
+const LOSSLESS_BPP = 1.6;
+/** Reference CRF value that matches the Balanced baseline bitrate (every -6 CRF ~2x bitrate). */
+const REF_CRF = 20;
+const PRO_AUDIO_PCM24_BPS = 48000 * 2 * 3 * 8;
+const FLAC_ESTIMATE_BPS = 48000 * 2 * 2 * 8 * 0.6;
 
 export const AUDIO_BITRATE = { aac: 192_000, opus: 160_000 };
 
@@ -184,11 +191,42 @@ export function outputSize(projW, projH, resolution) {
   return { width: even(projW * k), height: even(projH * k) };
 }
 
-/** Video bitrate in bits per second for a preset level (or custom Mbps). */
-export function videoBitrate({ width, height, fps, codec = 'avc', level = 'balanced', customMbps = 12 }) {
+/** Video bitrate in bits per second for a preset level, custom Mbps, CRF, lossless, or ProRes profile. */
+export function videoBitrate({
+  width,
+  height,
+  fps,
+  codec = 'avc',
+  level = 'balanced',
+  customMbps = 12,
+  qualityMode = 'bitrate',
+  crf = 20,
+  bitDepth = 8,
+}) {
+  const isProres = codec === 'prores' || codec === 'prores_hq';
+  if (isProres) {
+    // ProRes uses fixed intra-frame profiles independent of bitrate level, CRF, or custom target.
+    const bps = width * height * 30 * BASE_BPP * (fps / 30) * CODEC_EFFICIENCY[codec];
+    return Math.max(200_000, Math.round(bps / 1000) * 1000);
+  }
+  const tenBit = Number(bitDepth) === 10;
+  if (qualityMode === 'lossless') {
+    const bitDepthFactor = tenBit ? 1.25 : 1;
+    const bps = width * height * 30 * LOSSLESS_BPP * (fps / 30) * (LOSSLESS_EFFICIENCY[codec] ?? 1) * bitDepthFactor;
+    return Math.max(200_000, Math.round(bps / 1000) * 1000);
+  }
+  if (qualityMode === 'crf') {
+    const q = Math.min(63, Math.max(0, Number.isFinite(Number(crf)) ? Number(crf) : REF_CRF));
+    const crfFactor = 2 ** ((REF_CRF - q) / 6);
+    const fpsFactor = (fps / 30) ** 0.7;
+    const bitDepthFactor = tenBit ? 1.15 : 1;
+    const bps = width * height * 30 * BASE_BPP * fpsFactor * (CODEC_EFFICIENCY[codec] ?? 1) * crfFactor * bitDepthFactor;
+    return Math.max(200_000, Math.round(bps / 1000) * 1000);
+  }
   if (level === 'custom') return Math.max(100_000, Math.round(customMbps * 1e6));
   const fpsFactor = (fps / 30) ** 0.7;
-  const bps = width * height * 30 * BASE_BPP * fpsFactor * (CODEC_EFFICIENCY[codec] ?? 1) * (LEVEL_FACTOR[level] ?? 1);
+  const bitDepthFactor = tenBit ? 1.15 : 1;
+  const bps = width * height * 30 * BASE_BPP * fpsFactor * (CODEC_EFFICIENCY[codec] ?? 1) * (LEVEL_FACTOR[level] ?? 1) * bitDepthFactor;
   return Math.max(200_000, Math.round(bps / 1000) * 1000);
 }
 
@@ -212,15 +250,33 @@ export function estimateSize(settings, durationUs, { projW = 1920, projH = 1080 
   let bytes = 0;
   if (settings.video) {
     const { width, height } = outputSize(projW, projH, settings.resolution);
-    const v = videoBitrate({ width, height, fps: settings.fps, codec: settings.codec, level: settings.bitrate, customMbps: settings.customMbps });
-    const a = settings.includeAudio ? AUDIO_BITRATE[audioCodecFor(settings.format)] || 0 : 0;
+    const mode = settings.qualityMode || 'bitrate';
+    const isProres = settings.codec === 'prores' || settings.codec === 'prores_hq';
+    const v = videoBitrate({
+      width,
+      height,
+      fps: settings.fps,
+      codec: settings.codec,
+      level: settings.bitrate,
+      customMbps: settings.customMbps,
+      qualityMode: mode,
+      crf: settings.crf,
+      bitDepth: settings.bitDepth,
+    });
+    let a = 0;
+    if (settings.includeAudio) {
+      if (isProres) a = PRO_AUDIO_PCM24_BPS;
+      else if (settings.format === 'mkv' && mode === 'lossless') a = FLAC_ESTIMATE_BPS;
+      else a = AUDIO_BITRATE[audioCodecFor(settings.format)] || 0;
+    }
     // Variable bitrate lands a little under target on most footage; container overhead adds about 1%.
-    bytes += ((v * 0.95 + a) * sec) / 8 * 1.01;
+    const vbrFactor = !isProres && mode === 'bitrate' ? 0.95 : 1;
+    bytes += ((v * vbrFactor + a) * sec) / 8 * 1.01;
   }
   if (settings.audio) {
     const f = AUDIO_FORMATS[settings.audioFormat];
     if (!f?.codec) bytes += 44 + Math.round(sec * 48000) * 2 * 2;
-    else if (f.codec === 'flac') bytes += sec * 48000 * 2 * 2 * 0.6;
+    else if (f.codec === 'flac') bytes += (FLAC_ESTIMATE_BPS * sec) / 8;
     else bytes += (AUDIO_BITRATE[f.codec] * sec) / 8 * 1.02;
   }
   return Math.round(bytes);

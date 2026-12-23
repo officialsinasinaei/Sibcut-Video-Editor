@@ -281,4 +281,45 @@ describe('pro formats, quality modes, and bit depth reconciliation', () => {
       bitDepth: 8,
     });
   });
+
+  it('estimates realistic bitrates and sizes for ProRes, CRF, lossless, and 10-bit', () => {
+    const base = { width: 1920, height: 1080, fps: 30 };
+    const prores = videoBitrate({ ...base, codec: 'prores' });
+    const proresHq = videoBitrate({ ...base, codec: 'prores_hq' });
+    // Apple ProRes 422 ~147 Mbps and HQ ~220 Mbps at 1080p30.
+    expect(prores).toBeGreaterThan(135e6);
+    expect(prores).toBeLessThan(155e6);
+    expect(proresHq).toBeGreaterThan(205e6);
+    expect(proresHq).toBeLessThan(230e6);
+    // ProRes ignores bitrate level, customMbps, qualityMode, and crf; scales linearly with fps.
+    expect(videoBitrate({ ...base, codec: 'prores', level: 'small', qualityMode: 'crf', crf: 35 })).toBe(prores);
+    expect(videoBitrate({ ...base, codec: 'prores', level: 'custom', customMbps: 5 })).toBe(prores);
+    expect(videoBitrate({ ...base, codec: 'prores', fps: 60 })).toBeCloseTo(prores * 2, -4);
+
+    // CRF scaling: lower CRF => higher bitrate (~2x per 6 CRF steps).
+    const crf20 = videoBitrate({ ...base, codec: 'avc', qualityMode: 'crf', crf: 20 });
+    const crf14 = videoBitrate({ ...base, codec: 'avc', qualityMode: 'crf', crf: 14 });
+    const crf26 = videoBitrate({ ...base, codec: 'avc', qualityMode: 'crf', crf: 26 });
+    expect(crf14).toBeCloseTo(crf20 * 2, -4);
+    expect(crf26).toBeCloseTo(crf20 * 0.5, -4);
+
+    // Lossless and 10-bit increase size estimates accordingly.
+    const lossless = videoBitrate({ ...base, codec: 'avc', qualityMode: 'lossless', bitDepth: 8 });
+    const lossless10 = videoBitrate({ ...base, codec: 'avc', qualityMode: 'lossless', bitDepth: 10 });
+    expect(lossless).toBeGreaterThan(80e6);
+    expect(lossless10).toBeGreaterThan(lossless);
+    expect(videoBitrate({ ...base, codec: 'hevc', qualityMode: 'crf', crf: 18, bitDepth: 10 }))
+      .toBeGreaterThan(videoBitrate({ ...base, codec: 'hevc', qualityMode: 'crf', crf: 18, bitDepth: 8 }));
+
+    const dur = 60 * US;
+    const sBitrate = { ...DEFAULT_SETTINGS, video: true, audio: false, includeAudio: false, format: 'mp4', codec: 'avc', qualityMode: 'bitrate', bitrate: 'small' };
+    const sCrf16 = { ...sBitrate, qualityMode: 'crf', crf: 16 };
+    const sCrf28 = { ...sBitrate, qualityMode: 'crf', crf: 28 };
+    const sLossless = { ...sBitrate, format: 'mkv', qualityMode: 'lossless' };
+    const sProres = { ...sBitrate, format: 'mov', codec: 'prores', includeAudio: true, bitDepth: 10 };
+    expect(estimateSize(sCrf16, dur)).toBeGreaterThan(estimateSize(sCrf28, dur) * 3);
+    expect(estimateSize(sLossless, dur)).toBeGreaterThan(estimateSize(sCrf16, dur) * 4);
+    expect(estimateSize(sProres, dur)).toBeGreaterThan(1_000e6);
+    expect(estimateSize({ ...sLossless, includeAudio: true }, dur)).toBeGreaterThan(estimateSize(sLossless, dur) + 5e6);
+  });
 });

@@ -297,9 +297,9 @@ export class AudioGraph {
     const ctx = this.pool.audioCtx;
     if (!ctx || !entry.src || !entry.gain || this._disposed) return;
     const settings = chainSettings(clip);
-    if (settings && !this.loaded) {
+    const wantFx = Boolean(settings && !this.failed);
+    if (wantFx && !this.loaded) {
       this.prepare();
-      return;
     }
     const dn = clip?.audioFx?.denoise;
     const wantWet = Boolean(dn?.on && dn.amount > 0 && dn.cacheKey);
@@ -307,25 +307,31 @@ export class AudioGraph {
     if (wetBuf) wetBuf._dpdfnetKey = dn.cacheKey;
 
     const fx = entry.fx;
-    if (!settings && !wetBuf) {
+    const canUseFx = Boolean(wantFx && this.loaded);
+    if (!canUseFx && !wetBuf) {
       if (fx?.routed || entry.wet?.routed) this._direct(entry);
       return;
     }
 
     let fxNode = null;
-    if (settings) {
+    if (canUseFx) {
       if (!fx) {
         const key = this._settingsKey(settings, null);
-        const node = new AudioWorkletNode(ctx, FX_PROCESSOR, {
-          numberOfInputs: 1,
-          numberOfOutputs: 1,
-          outputChannelCount: [2],
-          channelCount: 2,
-          channelCountMode: 'explicit',
-          channelInterpretation: 'speakers',
-          processorOptions: { settings },
-        });
-        entry.fx = { node, key, settings, clipId: clip.id, routed: false };
+        try {
+          const node = new AudioWorkletNode(ctx, FX_PROCESSOR, {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [2],
+            channelCount: 2,
+            channelCountMode: 'explicit',
+            channelInterpretation: 'speakers',
+            processorOptions: { settings },
+          });
+          entry.fx = { node, key, settings, clipId: clip.id, routed: false };
+        } catch (err) {
+          this.failed = true;
+          console.warn('Audio effects preview unavailable', err);
+        }
       } else {
         const sameSettings = settingsEqual(fx.settings, settings);
         if (!sameSettings || fx.clipId !== clip.id) {
@@ -336,7 +342,7 @@ export class AudioGraph {
           fx.clipId = clip.id;
         }
       }
-      fxNode = entry.fx.node;
+      fxNode = entry.fx?.node || null;
     } else if (fx?.routed) {
       try {
         fx.node.disconnect();
@@ -403,6 +409,9 @@ export class AudioGraph {
       entry.src.connect(fxNode);
       fxNode.connect(entry.gain);
       entry.fx.routed = true;
+    } else if (!fxNode) {
+      // Ensure source stays routed directly if wet routing was just torn down and FX node creation failed.
+      entry.src.connect(entry.gain);
     }
   }
 

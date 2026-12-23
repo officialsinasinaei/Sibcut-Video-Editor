@@ -12,6 +12,7 @@ export class TimelineClock {
     this.timeStart = 0;
     this.clockStart = 0;
     this.audioStartSec = null;
+    this._lastUs = 0;
     this._anchorTimeStart = 0;
     this._anchorClockStart = 0;
     this._manualOverride = false;
@@ -21,6 +22,7 @@ export class TimelineClock {
     this.running = true;
     this.timeStart = atUs;
     this.clockStart = nowMs;
+    this._lastUs = atUs;
     this._anchorTimeStart = atUs;
     this._anchorClockStart = nowMs;
     this._manualOverride = false;
@@ -37,6 +39,7 @@ export class TimelineClock {
 
   setAnchorTime(timeStart) {
     this.timeStart = timeStart;
+    this._lastUs = timeStart;
     this.audioStartSec = null;
     this._manualOverride = true;
   }
@@ -52,11 +55,21 @@ export class TimelineClock {
     if (timeStart !== this._anchorTimeStart || clockStart !== this._anchorClockStart) {
       this.timeStart = timeStart;
       this.clockStart = clockStart;
+      this._lastUs = timeStart;
       this._anchorTimeStart = timeStart;
       this._anchorClockStart = clockStart;
       this.audioStartSec = null;
       this._manualOverride = true;
     }
+  }
+
+  _reanchor(atUs, nowMs, audioStartSec) {
+    this.timeStart = atUs;
+    this.clockStart = nowMs;
+    this._anchorTimeStart = atUs;
+    this._anchorClockStart = nowMs;
+    this._lastUs = atUs;
+    this.audioStartSec = audioStartSec;
   }
 
   currentUs(nowMs = performance.now(), audioCtx = null) {
@@ -68,12 +81,23 @@ export class TimelineClock {
     );
     if (hasAudioClock) {
       if (this.audioStartSec == null) {
-        const elapsedSec = Math.max(0, (nowMs - this.clockStart) / 1000);
-        this.audioStartSec = Math.max(0, audioCtx.currentTime - elapsedSec);
+        // Lazily resumed audio clock: anchor smoothly at current monotonic position.
+        const currentPosUs = this.timeStart + Math.max(0, nowMs - this.clockStart) * 1000;
+        this._reanchor(currentPosUs, nowMs, audioCtx.currentTime);
+        return currentPosUs;
       }
-      return this.timeStart + Math.max(0, audioCtx.currentTime - this.audioStartSec) * US;
+      const nextUs = this.timeStart + Math.max(0, audioCtx.currentTime - this.audioStartSec) * US;
+      this._lastUs = nextUs;
+      return nextUs;
     }
-    return this.timeStart + Math.max(0, nowMs - this.clockStart) * 1000;
+    if (this.audioStartSec != null) {
+      // Audio clock suspended mid-playback: anchor wall-clock fallback at last audio position.
+      this._reanchor(this._lastUs, nowMs, null);
+      return this._lastUs;
+    }
+    const nextUs = this.timeStart + Math.max(0, nowMs - this.clockStart) * 1000;
+    this._lastUs = nextUs;
+    return nextUs;
   }
 
   quantize(tUs, fps = 30) {

@@ -805,6 +805,8 @@ export function createPlayerView(ctx) {
       }
     }
     if (!layer) return;
+    const b = player.boxFor(layer);
+    if (!b) return;
     player.pause();
     e.preventDefault();
     overlay.setPointerCapture(e.pointerId);
@@ -812,7 +814,6 @@ export function createPlayerView(ctx) {
     const k = s.width / cssW;
     const id = layer.clip.id;
     const start = { x: layer.x, y: layer.y, scale: layer.scale, rotation: layer.rotation, sx: layer.sx ?? 1, sy: layer.sy ?? 1 };
-    const b = player.boxFor(layer);
     const c = toCss(b);
     const center = { x: c.cx, y: c.cy };
     const local = store.time - store.selected.clip.start;

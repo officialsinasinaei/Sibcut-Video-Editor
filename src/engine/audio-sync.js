@@ -30,6 +30,7 @@ export class AudioSyncController {
     this.getProject = getProject;
     this.getState = getState;
     this.previewAsset = previewAsset;
+    this._activeEntries = new Map();
   }
 
   /** Claim and sync audible media elements at timeline time `t`; returns clipId -> entry. */
@@ -52,15 +53,17 @@ export class AudioSyncController {
       map.set(clip.id, entry);
       this.drive(entry, clip, sec, t);
       this.audioGraph.apply(entry, clip);
-      if (entry.gain && playing) {
+      if (entry.gain && playing && pool.audioCtx) {
         const g = track.muted ? 0 : gainAt(clip, t);
         entry.gain.gain.setTargetAtTime(g, pool.audioCtx.currentTime, 0.015);
       }
     }
 
-    for (const [id, entry] of map) {
-      if (entry.gain && !heard.has(id)) entry.gain.gain.value = 0;
+    const activeEntries = new Set(map.values());
+    for (const [id, entry] of this._activeEntries) {
+      if (entry.gain && !heard.has(id) && !activeEntries.has(entry)) entry.gain.gain.value = 0;
     }
+    this._activeEntries = map;
     pool.endFrame();
     return map;
   }

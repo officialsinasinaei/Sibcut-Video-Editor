@@ -103,5 +103,22 @@ describe('arrow keys on the preview', () => {
     overlay.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 320, clientY: 180, bubbles: true, cancelable: true }));
     expect(store.selectedIds).toEqual([]);
   });
+
+  it('ignores overlay pointerdown cleanly when boxFor returns null (e.g. WebGL context lost)', () => {
+    const { store, player, playerView } = editor.ctx;
+    store.select(v.id);
+    const pauseSpy = vi.spyOn(player, 'pause');
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, x: 0, y: 0, width: 640, height: 360, right: 640, bottom: 360 });
+    vi.spyOn(player, 'layout').mockReturnValue({ cssW: 640, cssH: 360 });
+    vi.spyOn(player, 'boxFor').mockReturnValue(null);
+    playerView.relayout();
+
+    const handle = document.createElement('div');
+    handle.dataset.handle = 'nw';
+    const overlay = stage.querySelector('.player-overlay');
+    overlay.append(handle);
+    expect(() => handle.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 100, clientY: 100, bubbles: true, cancelable: true }))).not.toThrow();
+    expect(pauseSpy).not.toHaveBeenCalled();
+  });
 });
 

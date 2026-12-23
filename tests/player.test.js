@@ -9,6 +9,8 @@ import { Compositor, CacheRegistry } from '../src/engine/compositor.js';
 import { setCutoutProgress, clearCutoutProgress } from '../src/engine/cutout.js';
 import { sweepClipFx } from '../src/engine/fx-render.js';
 import { continuesInto } from '../src/engine/audio-sync.js';
+import { AudioGraph } from '../src/engine/audio-graph.js';
+import { setMemoryCachedDenoised, clearDenoisedCache } from '../src/media/dpdfnet.js';
 import { addClip } from '../src/model/timeline.js';
 import { fixture, clip, onMain, s } from './helpers.js';
 
@@ -868,5 +870,142 @@ describe('cutout cache playback guard', () => {
     player.scheduler._activeBakeKey = 'active-key';
     player.scheduler.ensureBgPreanalyze(0);
     expect(cancelBg).not.toHaveBeenCalled();
+  });
+});
+
+describe('Wave 1 engine regressions', () => {
+  afterEach(() => {
+    clearDenoisedCache();
+    vi.unstubAllGlobals();
+  });
+
+  it('silences previously active entries when out of range and guards missing audioCtx', () => {
+    const p = fixture();
+    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 4, 2));
+    const { player, entries, frame } = setup(p);
+    frame(s(1));
+    const entryA = entries.get(a.id);
+    expect(entryA.gain.gain.value).toBe(1);
+
+    // Move into gap where clip a is no longer heard; endFrame is a no-op in setup().
+    frame(s(3));
+    expect(entryA.gain.gain.value).toBe(0);
+
+    // Reusing the same entry object for a newly active clip must not zero its gain.
+    const shared = { el: entryA.el, clipId: a.id, gain: { gain: { value: 0, setTargetAtTime(v) { this.value = v; } } } };
+    player.pool.claim = (c) => { shared.clipId = c.id; return shared; };
+    frame(s(1));
+    expect(shared.gain.gain.value).toBe(1);
+    frame(s(4.5));
+    expect(shared.gain.gain.value).toBe(1);
+
+    // Missing audioCtx must not throw when syncing an audible clip.
+    player.pool.audioCtx = null;
+    expect(() => frame(s(4.6))).not.toThrow();
+    expect(entries.has(b.id)).toBe(false);
+  });
+
+  it('anchors TimelineClock smoothly across lazy resume and mid-playback suspend', () => {
+    const clock = new TimelineClock();
+    const audioCtx = { state: 'suspended', currentTime: 0.05 };
+    clock.start(0, 1000, audioCtx);
+    expect(clock.currentUs(1500, audioCtx)).toBe(500_000);
+
+    // Audio context lazily starts with currentTime < elapsedSec (0.05 < 0.6).
+    audioCtx.state = 'running';
+    expect(clock.currentUs(1600, audioCtx)).toBe(600_000);
+    audioCtx.currentTime = 0.15;
+    expect(clock.currentUs(1700, audioCtx)).toBe(700_000);
+
+    // Audio context drifts/lags slightly behind wall clock, then suspends.
+    audioCtx.currentTime = 0.25;
+    expect(clock.currentUs(2200, audioCtx)).toBe(800_000);
+    audioCtx.state = 'suspended';
+    expect(clock.currentUs(2250, audioCtx)).toBe(800_000);
+    expect(clock.currentUs(2350, audioCtx)).toBe(900_000);
+
+    // Resuming again stays continuous from the wall-clock position.
+    audioCtx.state = 'running';
+    audioCtx.currentTime = 0.3;
+    expect(clock.currentUs(2450, audioCtx)).toBe(1_000_000);
+    audioCtx.currentTime = 0.4;
+    expect(clock.currentUs(2550, audioCtx)).toBe(1_100_000);
+  });
+
+  it('keeps wet denoise preview working when AudioWorklet fails or throws on construction', () => {
+    const makeNode = () => ({
+      gain: { value: 0 },
+      playbackRate: { value: 1 },
+      buffer: null,
+      connected: [],
+      connect(dest) { this.connected.push(dest); return dest; },
+      disconnect() { this.connected = []; },
+      start() {},
+      stop() {},
+    });
+    const ctx = {
+      currentTime: 0,
+      createGain: makeNode,
+      createBuffer: (nch, frames, sr) => ({
+        numberOfChannels: nch,
+        length: frames,
+        duration: frames / sr,
+        sampleRate: sr,
+        copyToChannel() {},
+      }),
+      createBufferSource: makeNode,
+      audioWorklet: { addModule: vi.fn(() => Promise.reject(new Error('worklet blocked'))) },
+    };
+    const entry = {
+      id: 1,
+      clipId: 'c1',
+      el: { paused: false, ended: false, currentTime: 0, playbackRate: 1 },
+      src: makeNode(),
+      gain: makeNode(),
+    };
+    const pool = { audioCtx: ctx, elements: [entry] };
+    const graph = new AudioGraph(pool);
+    const cacheKey = 'dpdfnet-test-key';
+    setMemoryCachedDenoised(cacheKey, { pcm: new Float32Array(128).fill(0.2), channels: 1, sampleRate: 48000 });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // Case 1: worklet already failed, clip has both Enhance (FX chain) and denoise.
+    graph.failed = true;
+    const fxAndDenoiseClip = {
+      id: 'c1',
+      audioFx: {
+        enhance: { on: true, amount: 60 },
+        denoise: { on: true, amount: 100, cacheKey, ready: true },
+      },
+    };
+    expect(() => graph.apply(entry, fxAndDenoiseClip)).not.toThrow();
+    expect(entry.wet?.routed).toBe(true);
+    expect(entry.wet?.bus.connected).toContain(entry.gain);
+    expect(entry.wet?.toFx).toBe(false);
+
+    // Case 2: worklet claims loaded, but AudioWorkletNode constructor throws.
+    vi.stubGlobal('AudioWorkletNode', class {
+      constructor() { throw new Error('AudioWorkletNode boom'); }
+    });
+    graph.failed = false;
+    graph.loaded = true;
+    const wetOnlyClip = { id: 'c1', audioFx: { denoise: { on: true, amount: 100, cacheKey, ready: true } } };
+    graph.apply(entry, wetOnlyClip);
+    expect(entry.wet?.routed).toBe(true);
+    expect(() => graph.apply(entry, fxAndDenoiseClip)).not.toThrow();
+    expect(graph.failed).toBe(true);
+    expect(entry.wet?.routed).toBe(true);
+    expect(entry.wet?.bus.connected).toContain(entry.gain);
+    expect(warnSpy).toHaveBeenCalled();
+
+    // Case 3: if wet is removed and FX constructor throws, src reconnects directly to gain.
+    const graph2 = new AudioGraph(pool);
+    graph2.loaded = true;
+    graph2.apply(entry, wetOnlyClip);
+    expect(entry.wet?.routed).toBe(true);
+    expect(() => graph2.apply(entry, { id: 'c1', audioFx: { enhance: { on: true, amount: 60 } } })).not.toThrow();
+    expect(entry.src.connected).toContain(entry.gain);
+    graph.dispose();
+    graph2.dispose();
   });
 });
