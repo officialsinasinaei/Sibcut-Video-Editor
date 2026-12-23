@@ -809,14 +809,14 @@
   --border-strong: #44444a;
   --text: #ececee;
   --text-2: #a9a9b1;
-  --text-3: #8d8d96;
+  --text-3: #9898a1;
   --accent: #4f8ff7;
   --accent-hover: #6ea3fa;
   --accent-soft: rgba(79, 143, 247, 0.18);
   --accent-text: #8fb6fb;
   --on-accent: #04122b;
   --focus: #8fb6fb;
-  --danger: #f46a6a;
+  --danger: #f57272;
   --success: #3fbf7f;
   --warning: #f2a93b;
   color: var(--text);
