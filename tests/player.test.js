@@ -1009,3 +1009,76 @@ describe('Wave 1 engine regressions', () => {
     graph2.dispose();
   });
 });
+
+describe('Wave 2 context-loss, buffering, and stall recovery', () => {
+  it('pauses on webglcontextlost, emits buffering transitions, blocks play until restored, and resumes cleanly', () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 5));
+    const { player } = setup(p);
+    player.playing = false;
+    player.compositor = makeMockComp();
+    player.scheduler.startVideoProducer = vi.fn();
+
+    const events = [];
+    player.on('buffering', (e) => events.push(['buffering', e.buffering]));
+    player.on('webglcontextlost', () => events.push(['lost']));
+    player.on('webglcontextrestored', () => events.push(['restored']));
+
+    player.play();
+    expect(player.state).toBe('buffering');
+    expect(player.buffering).toBe(true);
+    expect(events).toEqual([['buffering', true]]);
+
+    // Context loss pauses, clears buffering, and emits webglcontextlost.
+    const ev = new Event('webglcontextlost', { cancelable: true });
+    player.canvas.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
+    expect(player.contextLost).toBe(true);
+    expect(player.compositor.lost).toBe(true);
+    expect(player.state).toBe('paused');
+    expect(player.buffering).toBe(false);
+    expect(events).toEqual([['buffering', true], ['buffering', false], ['lost']]);
+
+    // play() is ignored while context is lost.
+    player.play();
+    expect(player.playing).toBe(false);
+
+    // Restoring clears lost state and emits webglcontextrestored.
+    const invalidate = vi.spyOn(player, 'invalidate').mockImplementation(() => {});
+    player.canvas.dispatchEvent(new Event('webglcontextrestored'));
+    expect(player.contextLost).toBe(false);
+    expect(player.compositor.lost).toBe(false);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(events.at(-1)).toEqual(['restored']);
+  });
+
+  it('warns instead of silently forcing playback when buffering stalls past timeout', async () => {
+    const p = fixture();
+    onMain(p, clip('video', 0, 5));
+    const { player } = setup(p);
+    player.playing = false;
+    player.compositor = makeMockComp();
+    player.frames.isFailed = () => false;
+    player.frames.openStream = async () => null;
+    player.frames.decodeExact = async () => null;
+
+    let fakeNow = 1000;
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      player.play();
+      expect(player.state).toBe('buffering');
+      // Advance past MAX_BUFFERING_WAIT_MS (2500ms) while decoder keeps returning null.
+      fakeNow = 4000;
+      await new Promise((r) => setTimeout(r, 40));
+      expect(player.state).toBe('playing');
+      expect(player.buffering).toBe(false);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0][0]).toMatch(/Buffering stalled/i);
+    } finally {
+      player.pause();
+      dateSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+});

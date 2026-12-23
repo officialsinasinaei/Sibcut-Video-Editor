@@ -152,6 +152,8 @@ export class Player extends Emitter {
     this._decode = new Map();
     this.canvas = canvas;
     this.state = 'idle'; // 'idle' | 'paused' | 'buffering' | 'playing' | 'scrubbing'
+    this.buffering = false;
+    this.contextLost = false;
     this.waitingForCutout = false;
     this._waitingCutoutOpts = null;
     this._waitingClipIds = null;
@@ -272,9 +274,28 @@ export class Player extends Emitter {
       }),
     ];
 
-    const onRestored = () => this.invalidate();
+    const onContextLost = (e) => {
+      e?.preventDefault?.();
+      if (this.disposed || this.contextLost) return;
+      this.contextLost = true;
+      if (this.compositor) this.compositor.lost = true;
+      if (this.playing || this.state === 'scrubbing' || this.waitingForCutout) this.pause();
+      this._setBuffering(false);
+      this.emit('webglcontextlost', { lost: true });
+    };
+    const onRestored = () => {
+      if (this.disposed) return;
+      this.contextLost = false;
+      if (this.compositor) this.compositor.lost = false;
+      this.emit('webglcontextrestored', { lost: false });
+      this.invalidate();
+    };
+    canvas.addEventListener?.('webglcontextlost', onContextLost);
     canvas.addEventListener?.('webglcontextrestored', onRestored);
-    this.offs.push(() => canvas.removeEventListener?.('webglcontextrestored', onRestored));
+    this.offs.push(
+      () => canvas.removeEventListener?.('webglcontextlost', onContextLost),
+      () => canvas.removeEventListener?.('webglcontextrestored', onRestored),
+    );
     if (proxies) {
       this.offs.push(proxies.on('change', ({ hash, removed } = {}) => {
         if (removed) this._forgetProxies(hash);
@@ -416,6 +437,14 @@ export class Player extends Emitter {
 
   set playing(v) {
     this.state = v ? 'playing' : 'paused';
+    if (!v && this.buffering) this._setBuffering(false);
+  }
+
+  _setBuffering(on) {
+    const next = Boolean(on);
+    if (this.buffering === next) return;
+    this.buffering = next;
+    if (!this.disposed) this.emit('buffering', { buffering: next });
   }
 
   get supported() {
@@ -590,6 +619,7 @@ export class Player extends Emitter {
   _enterPlaying(epoch) {
     if (this.disposed || this._epoch !== epoch || this.state === 'playing') return;
     this.state = 'playing';
+    this._setBuffering(false);
     this.proxies?.setPlaybackActive?.(true);
     this.clock.start(this.store.time, performance.now(), this.pool.audioCtx);
     this.renderFrame(this.store.time);
@@ -665,7 +695,7 @@ export class Player extends Emitter {
   }
 
   play({ range, loop, force } = {}) {
-    if (this.playing || this.disposed) return;
+    if (this.playing || this.disposed || this.contextLost) return;
     if (range !== undefined) this.playRange = Boolean(range);
     this._loopOverride = loop == null ? null : Boolean(loop);
     const end = this._stopAt();
@@ -714,10 +744,12 @@ export class Player extends Emitter {
     if (this.state === 'buffering') {
       this.pool.pauseAll();
       this.clock.stop();
+      this._setBuffering(true);
       this.emit('play', { playing: true });
       this.scheduler.startVideoProducer(epoch);
       return;
     }
+    this._setBuffering(false);
     this.clock.start(startTime, performance.now(), this.pool.audioCtx);
     this.proxies?.setPlaybackActive?.(true);
     this.emit('play', { playing: true });
@@ -735,6 +767,7 @@ export class Player extends Emitter {
     this.raf = 0;
     this.dirty = false;
     this.state = 'paused';
+    this._setBuffering(false);
     this.playRange = false;
     this._loopOverride = null;
     this.clock.stop();
@@ -1037,6 +1070,7 @@ export class Player extends Emitter {
     this._epoch++;
     this.scheduler.dispose();
     this.state = 'paused';
+    this.buffering = false;
     this.clock.stop();
     cancelAnimationFrame(this.raf);
     this.raf = 0;

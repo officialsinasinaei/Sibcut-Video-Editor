@@ -48,6 +48,48 @@ describe('Compositor', () => {
     expect(() => new Compositor(canvas, { resolve: () => null })).toThrow('WebGL2 is not available');
     expect(canvas.getContext).toHaveBeenCalledWith('webgl2', expect.any(Object));
   });
+
+  it('dedupes texture upload failure warnings per key/error', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const comp = Object.assign(Object.create(Compositor.prototype), {
+        gl: {
+          TEXTURE_2D: 1,
+          TEXTURE_MIN_FILTER: 2,
+          TEXTURE_MAG_FILTER: 3,
+          TEXTURE_WRAP_S: 4,
+          TEXTURE_WRAP_T: 5,
+          LINEAR: 6,
+          CLAMP_TO_EDGE: 7,
+          RGBA: 8,
+          UNSIGNED_BYTE: 9,
+          createTexture: () => ({}),
+          bindTexture() {},
+          texParameteri() {},
+          texImage2D() { throw new Error('tainted canvas'); },
+        },
+        textures: new Map(),
+        frame: 1,
+        _activeUnit: 0,
+        _bound2d: [],
+        _setActiveUnit() {},
+      });
+      const info = { key: 'img:bad', source: { width: 10, height: 10 }, width: 10, height: 10, version: 1 };
+      expect(comp._texture(info)).toBeNull();
+      info.version = 2;
+      expect(comp._texture(info)).toBeNull();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain('img:bad');
+
+      // Clearing errors (as on webglcontextrestored) allows logging a fresh occurrence once.
+      comp._uploadErrors.clear();
+      info.version = 3;
+      expect(comp._texture(info)).toBeNull();
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe('sizes in pixels', () => {

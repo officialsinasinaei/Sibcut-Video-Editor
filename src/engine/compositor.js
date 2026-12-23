@@ -124,15 +124,18 @@ export class Compositor {
    * @param canvas HTMLCanvasElement or OffscreenCanvas
    * @param resolve (layer) => { key, source, width, height, version?, dynamic?, natural?, between? } | null
    */
-  constructor(canvas, { resolve, preserveDrawingBuffer = false } = {}) {
+  constructor(canvas, { resolve, preserveDrawingBuffer = false, onContextLost = null, onContextRestored = null } = {}) {
     this.canvas = canvas;
     this.resolve = resolve;
+    this.onContextLost = onContextLost;
+    this.onContextRestored = onContextRestored;
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer, powerPreference: 'high-performance' });
     if (!gl) throw new Error('WebGL2 is not available');
     this.gl = gl;
     this.programs = new Map();
     this.textures = new Map();
     this.caches = new CacheRegistry();
+    this._uploadErrors = new Set();
     this.frame = 0;
     this.lost = false;
     this.width = 0;
@@ -161,19 +164,24 @@ export class Compositor {
     this._blendFunc = null;
     this._flipY = null;
     this._unpackAlign = null;
+    this._onContextLost = (e) => {
+      e.preventDefault();
+      this.lost = true;
+      this.onContextLost?.(e);
+    };
+    this._onContextRestored = (e) => {
+      this.lost = false;
+      this.programs.clear();
+      this.textures.clear();
+      this._uploadErrors?.clear();
+      this.targets = null;
+      freeClipFx(this, { lost: true });
+      this._init();
+      this.onContextRestored?.(e);
+    };
     if (canvas.addEventListener) {
-      canvas.addEventListener('webglcontextlost', (e) => {
-        e.preventDefault();
-        this.lost = true;
-      });
-      canvas.addEventListener('webglcontextrestored', () => {
-        this.lost = false;
-        this.programs.clear();
-        this.textures.clear();
-        this.targets = null;
-        freeClipFx(this, { lost: true });
-        this._init();
-      });
+      canvas.addEventListener('webglcontextlost', this._onContextLost);
+      canvas.addEventListener('webglcontextrestored', this._onContextRestored);
     }
     this._init();
   }
@@ -612,6 +620,12 @@ export class Compositor {
         entry.ok = true;
       } catch (err) {
         // A frame that is not ready yet (or a tainted source) keeps the last good upload.
+        const errors = this._uploadErrors || (this._uploadErrors = new Set());
+        const errKey = `${info.key}:${err?.name || 'Error'}:${err?.message || String(err)}`;
+        if (!errors.has(errKey)) {
+          errors.add(errKey);
+          console.warn(`[Compositor] Texture upload failed for "${info.key}":`, err?.message || err);
+        }
         if (!entry.ok) return null;
       }
     }
@@ -1086,6 +1100,10 @@ export class Compositor {
     this.textures.clear();
     for (const p of this.programs.values()) gl.deleteProgram(p.prog);
     this.programs.clear();
+    if (this.canvas?.removeEventListener) {
+      if (this._onContextLost) this.canvas.removeEventListener('webglcontextlost', this._onContextLost);
+      if (this._onContextRestored) this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored);
+    }
     gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
 }

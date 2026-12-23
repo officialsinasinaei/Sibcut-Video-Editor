@@ -592,7 +592,25 @@ export class PlaybackScheduler {
     const bufferingStartedAt = h.state === 'buffering' ? Date.now() : 0;
     const MAX_BUFFERING_WAIT_MS = 2500;
     const CUTOUT_RETRY_MS = 250;
+    let bufferTimeoutWarned = false;
     const isAlive = () => !h.disposed && h._epoch === epoch && h.playing && this._producerToken === token;
+    const maybeExitBuffering = () => {
+      if (h.state !== 'buffering') return false;
+      const leadReady = this.allVideoFramesReady(h.store.time, BUFFER_LEAD_FRAMES);
+      const segFailed = segmenterState() === 'failed';
+      const elapsedMs = bufferingStartedAt > 0 ? Date.now() - bufferingStartedAt : 0;
+      const bufferTimedOut = bufferingStartedAt > 0 && elapsedMs >= MAX_BUFFERING_WAIT_MS;
+      if (!leadReady && !segFailed && !bufferTimedOut) return false;
+      if (bufferTimedOut && !leadReady && !bufferTimeoutWarned) {
+        bufferTimeoutWarned = true;
+        console.warn(`[PlaybackScheduler] Buffering stalled after ${elapsedMs}ms; starting playback without a full lead buffer.`);
+      } else if (segFailed && !leadReady && !bufferTimeoutWarned) {
+        bufferTimeoutWarned = true;
+        console.warn('[PlaybackScheduler] Segmenter failed during buffering; starting playback without waiting for cutout mattes.');
+      }
+      h._enterPlaying(epoch);
+      return true;
+    };
 
     const kickDiskPrefetch = (activeMc, asset, mIdx, sec) => {
       if (!activeMc?.loadFromDisk) return;
@@ -687,13 +705,7 @@ export class PlaybackScheduler {
           if (!isAlive()) break;
 
           if (!picked) {
-            if (h.state === 'buffering') {
-              const leadReady = this.allVideoFramesReady(h.store.time, BUFFER_LEAD_FRAMES);
-              const bufferTimedOut = bufferingStartedAt > 0 && (Date.now() - bufferingStartedAt) >= MAX_BUFFERING_WAIT_MS;
-              if (leadReady || segmenterState() === 'failed' || bufferTimedOut) {
-                h._enterPlaying(epoch);
-              }
-            }
+            maybeExitBuffering();
             await this._waitProducer(6);
             continue;
           }
@@ -712,6 +724,10 @@ export class PlaybackScheduler {
               break;
             }
             if (!snap?.canvas) {
+              if (maybeExitBuffering()) {
+                await this._waitProducer(0);
+                continue;
+              }
               await this._waitProducer(16);
               continue;
             }
@@ -764,14 +780,7 @@ export class PlaybackScheduler {
           }
 
           if (!isAlive()) break;
-          if (h.state === 'buffering') {
-            const leadReady = this.allVideoFramesReady(h.store.time, BUFFER_LEAD_FRAMES);
-            const bufferTimedOut = bufferingStartedAt > 0 && (Date.now() - bufferingStartedAt) >= MAX_BUFFERING_WAIT_MS;
-            if (leadReady || segmenterState() === 'failed' || bufferTimedOut) {
-              h._enterPlaying(epoch);
-              progressed = true;
-            }
-          }
+          if (maybeExitBuffering()) progressed = true;
           if (!progressed) {
             await this._waitProducer(16);
           } else {

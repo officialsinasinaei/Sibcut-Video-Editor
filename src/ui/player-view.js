@@ -51,7 +51,8 @@ export function createPlayerView(ctx) {
   const cutoutMeta = h('span.cutout-pill-meta');
   const cutoutCancelBtn = h('button.btn.small.ghost.cutout-pill-btn', { type: 'button' }, 'Cancel');
   const cutoutPlayBtn = h('button.btn.small.primary.cutout-pill-btn', { type: 'button' }, 'Play anyway');
-  const cutoutActions = h('div.cutout-pill-actions', { hidden: true }, cutoutCancelBtn, cutoutPlayBtn);
+  const cutoutResumeBtn = h('button.btn.small.primary.cutout-pill-btn', { type: 'button', hidden: true }, 'Resume');
+  const cutoutActions = h('div.cutout-pill-actions', { hidden: true }, cutoutCancelBtn, cutoutPlayBtn, cutoutResumeBtn);
   const cutoutPill = h('div.player-cutout-pill', {
     hidden: true,
     role: 'status',
@@ -62,6 +63,7 @@ export function createPlayerView(ctx) {
     cutoutBar,
     cutoutActions,
   );
+  let activeCutoutAsset = null;
   cutoutCancelBtn.addEventListener('click', () => {
     player.cancelWaitingForCutout?.();
     announce('Canceled waiting for cutout cache');
@@ -70,6 +72,32 @@ export function createPlayerView(ctx) {
     player.playAnyway?.();
     announce('Playing before cutout cache is ready');
   });
+  cutoutResumeBtn.addEventListener('click', () => {
+    if (!activeCutoutAsset) return;
+    player.scheduler?.resumeClipBake?.(activeCutoutAsset);
+    announce('Resuming cutout cache');
+    syncCutoutPill(true);
+  });
+  const bufferingPill = h('div.player-buffering', {
+    hidden: true,
+    role: 'status',
+    'aria-live': 'polite',
+  },
+    h('span.player-spinner', { 'aria-hidden': 'true' }),
+    h('span.player-buffering-label', 'Buffering…'),
+  );
+  const contextLostReloadBtn = h('button.btn.small.primary', { type: 'button' }, 'Reload');
+  contextLostReloadBtn.addEventListener('click', () => globalThis.location?.reload?.());
+  const contextLostBanner = h('div.player-context-lost', {
+    hidden: true,
+    role: 'alert',
+    'aria-live': 'assertive',
+  },
+    icon('alert', 22),
+    h('p.player-context-lost-title', 'Graphics context lost'),
+    h('p.player-context-lost-hint', 'Playback was paused while your GPU resets. Recovery will happen automatically, or reload if the preview stays blank.'),
+    contextLostReloadBtn,
+  );
   // Guides sit above the transform overlay so they can be grabbed.
   const guidesHost = h('div.player-guides-host', guidesLayer);
   const stage = h('div.player-stage', {
@@ -80,7 +108,7 @@ export function createPlayerView(ctx) {
     // No data-own-arrows: arrows nudge a selected clip (the keydown handler below
     // stops them), and otherwise step frames as anywhere else.
     'data-space-plays': '',
-  }, frame, decor, overlay, guidesHost, rulerTop, rulerLeft, rulerCorner, zoomBadge, cutoutPill);
+  }, frame, decor, overlay, guidesHost, rulerTop, rulerLeft, rulerCorner, zoomBadge, bufferingPill, cutoutPill, contextLostBanner);
   const unsupported = player.supported ? null : h('div.player-unsupported', icon('alert', 24), h('p', 'Preview needs WebGL2, which this browser does not provide.'));
   if (unsupported) stage.append(unsupported);
 
@@ -151,22 +179,96 @@ export function createPlayerView(ctx) {
     tlBtn.setAttribute('aria-label', `Timeline: ${name}. Switch or add timelines`);
   };
   renderTimelineName();
-    // Compare proxies with the original files (shown while any media here has a ready proxy).
+  // Proxy status / compare toggle: shown when proxies are ready, building, queued, failed, or missing in 'on' mode.
   const proxyBtn = h('button.btn.small.ghost.proxy-toggle', { type: 'button', hidden: true, 'aria-pressed': 'true' }, icon('zap', 14), h('span.proxy-toggle-label', 'Proxy'));
   proxyBtn.addEventListener('click', () => {
+    if (proxyBtn.disabled) return;
     player.setShowOriginal?.(!player.showOriginal);
     announce(player.showOriginal ? 'Showing the original media' : 'Showing proxy media');
   });
   const syncProxyBtn = () => {
     const proxies = ctx.proxies;
     const p = store.project;
-    const any = Boolean(proxies) && proxyMode(p) !== 'off' && Object.values(p.assets).some((a) => canProxy(a) && proxies.isReady?.(a));
-    proxyBtn.hidden = !any;
-    const original = Boolean(player.showOriginal);
-    proxyBtn.setAttribute('aria-pressed', String(!original));
-    proxyBtn.querySelector('.proxy-toggle-label').textContent = original ? 'Original' : 'Proxy';
-    proxyBtn.dataset.tip = original ? 'Showing the original files. Click to use proxies' : 'Showing proxy media. Click to compare with the original files';
-    proxyBtn.setAttribute('aria-label', 'Use proxy media in the preview');
+    const mode = proxyMode(p);
+    const labelEl = proxyBtn.querySelector('.proxy-toggle-label');
+    if (!proxies || mode === 'off') {
+      proxyBtn.hidden = true;
+      return;
+    }
+    const assets = Object.values(p.assets || {}).filter((a) => canProxy(a));
+    let ready = 0;
+    let generating = 0;
+    let progressSum = 0;
+    let queued = 0;
+    let failed = 0;
+    let missing = 0;
+    let firstError = '';
+    for (const a of assets) {
+      const st = typeof proxies.status === 'function'
+        ? proxies.status(a)
+        : { state: proxies.isReady?.(a) ? 'ready' : 'none', progress: 0, error: null };
+      if (st.state === 'ready') ready++;
+      else if (st.state === 'generating') {
+        generating++;
+        progressSum += st.progress || 0;
+      } else if (st.state === 'queued') queued++;
+      else if (st.state === 'error') {
+        failed++;
+        if (!firstError && st.error) firstError = String(st.error);
+      } else missing++;
+    }
+    const hasActivity = ready > 0 || generating > 0 || queued > 0 || failed > 0;
+    if (!hasActivity && !(mode === 'on' && missing > 0)) {
+      proxyBtn.hidden = true;
+      return;
+    }
+    proxyBtn.hidden = false;
+    if (ready > 0) {
+      const original = Boolean(player.showOriginal);
+      proxyBtn.disabled = false;
+      proxyBtn.dataset.state = original ? 'original' : 'ready';
+      proxyBtn.setAttribute('aria-pressed', String(!original));
+      labelEl.textContent = original ? 'Original' : 'Proxy';
+      const pendingParts = [];
+      if (generating) pendingParts.push(`${generating} building`);
+      if (queued) pendingParts.push(`${queued} queued`);
+      if (failed) pendingParts.push(`${failed} failed`);
+      const suffix = pendingParts.length ? ` (${pendingParts.join(', ')})` : '';
+      proxyBtn.dataset.tip = (original
+        ? 'Showing the original files. Click to use proxies'
+        : 'Showing proxy media. Click to compare with the original files') + suffix;
+      proxyBtn.setAttribute('aria-label', original ? `Showing original media${suffix}. Use proxy media in the preview` : `Showing proxy media${suffix}. Compare with original media`);
+      return;
+    }
+    proxyBtn.disabled = true;
+    proxyBtn.setAttribute('aria-pressed', 'false');
+    if (generating > 0) {
+      const pct = Math.max(0, Math.min(100, Math.round((progressSum / generating) * 100)));
+      proxyBtn.dataset.state = 'generating';
+      labelEl.textContent = `Proxy ${pct}%`;
+      const extra = queued ? `, ${queued} queued` : '';
+      const tip = `Building ${generating} ${generating === 1 ? 'proxy' : 'proxies'} (${pct}%${extra}). Playing original media until ready.`;
+      proxyBtn.dataset.tip = tip;
+      proxyBtn.setAttribute('aria-label', tip);
+    } else if (queued > 0) {
+      proxyBtn.dataset.state = 'queued';
+      labelEl.textContent = 'Proxy queued';
+      const tip = `${queued} ${queued === 1 ? 'proxy' : 'proxies'} queued. Playing original media until ready.`;
+      proxyBtn.dataset.tip = tip;
+      proxyBtn.setAttribute('aria-label', tip);
+    } else if (failed > 0) {
+      proxyBtn.dataset.state = 'error';
+      labelEl.textContent = 'Proxy failed';
+      const tip = `${failed} ${failed === 1 ? 'proxy' : 'proxies'} failed${firstError ? `: ${firstError}` : ''}. Playing original media.`;
+      proxyBtn.dataset.tip = tip;
+      proxyBtn.setAttribute('aria-label', tip);
+    } else {
+      proxyBtn.dataset.state = 'missing';
+      labelEl.textContent = 'No proxy';
+      const tip = `${missing} ${missing === 1 ? 'video is' : 'videos are'} missing proxies. Playing original media.`;
+      proxyBtn.dataset.tip = tip;
+      proxyBtn.setAttribute('aria-label', tip);
+    }
   };
   syncProxyBtn();
   const head = h('div.panel-head', h('h2.panel-title', 'Player'), tlBtn, h('span.spacer'), proxyBtn, menuBtn);
@@ -940,6 +1042,7 @@ export function createPlayerView(ctx) {
     const m = Math.floor(s / 60);
     return `~${m}m ${s % 60}s`;
   };
+  const inactiveBakeState = (state) => state === 'paused' || state === 'canceled' || state === 'failed';
   const activeCutoutProgress = () => {
     const fps = store.fps || 30;
     const assets = store.project?.assets || {};
@@ -947,20 +1050,31 @@ export function createPlayerView(ctx) {
     for (const item of atPlayhead) {
       const asset = player.previewAsset ? player.previewAsset(item.asset) : item.asset;
       const prog = getCutoutClipProgress(item.clip, asset, fps);
-      if (prog && prog.status !== 'ready' && (player.waitingForCutout || prog.status === 'analyzing' || prog.bakeState === 'baking')) {
-        return { key: `${item.clip.id}|${asset?.id || ''}`, prog };
+      if (prog && prog.status !== 'ready' && (
+        player.waitingForCutout
+        || prog.status === 'analyzing'
+        || prog.bakeState === 'baking'
+        || inactiveBakeState(prog.bakeState)
+      )) {
+        return { key: `${item.clip.id}|${asset?.id || ''}`, asset, prog };
       }
     }
+    let fallbackInactive = null;
     const all = allClipsDeep({ tracks: store.project?.tracks || [] }, { includeDisabled: false });
     for (const c of all) {
       if (c.type !== 'video' || !clipNeedsPersonMatte(c) || !c.assetId || !assets[c.assetId]) continue;
       const asset = player.previewAsset ? player.previewAsset(assets[c.assetId]) : assets[c.assetId];
       const prog = getCutoutClipProgress(c, asset, fps);
-      if (prog && prog.status !== 'ready' && (prog.status === 'analyzing' || prog.bakeState === 'baking') && prog.bakeState !== 'canceled') {
-        return { key: `${c.id}|${asset?.id || ''}`, prog };
+      if (!prog || prog.status === 'ready') continue;
+      if (inactiveBakeState(prog.bakeState)) {
+        if (!fallbackInactive) fallbackInactive = { key: `${c.id}|${asset?.id || ''}`, asset, prog };
+        continue;
+      }
+      if (prog.status === 'analyzing' || prog.bakeState === 'baking') {
+        return { key: `${c.id}|${asset?.id || ''}`, asset, prog };
       }
     }
-    return null;
+    return fallbackInactive;
   };
   let cutoutPillVisible = false;
   let cutoutLastUpdate = 0;
@@ -968,7 +1082,7 @@ export function createPlayerView(ctx) {
   let cutoutLastLabel = '';
   let cutoutLastMeta = '';
   let cutoutLastPct = -1;
-  let cutoutLastActionsHidden = true;
+  let cutoutLastActionsKey = '';
 
   const syncCutoutPill = (force = false) => {
     const waiting = Boolean(player?.waitingForCutout);
@@ -976,6 +1090,7 @@ export function createPlayerView(ctx) {
       if (cutoutPillVisible) {
         cutoutPill.hidden = true;
         cutoutPillVisible = false;
+        activeCutoutAsset = null;
         etaState.key = '';
         etaState.rateEma = 0;
         etaState.etaSec = 0;
@@ -991,12 +1106,14 @@ export function createPlayerView(ctx) {
       if (cutoutPillVisible) {
         cutoutPill.hidden = true;
         cutoutPillVisible = false;
+        activeCutoutAsset = null;
         etaState.key = '';
         etaState.rateEma = 0;
         etaState.etaSec = 0;
       }
       return;
     }
+    activeCutoutAsset = active?.asset || null;
     const prog = active?.prog || { status: 'pending', done: 0, total: 0, fraction: 0, bakeState: 'baking' };
     const key = active?.key || '';
     const done = prog.done || 0;
@@ -1022,12 +1139,25 @@ export function createPlayerView(ctx) {
       cutoutPill.hidden = false;
       cutoutPillVisible = true;
     }
-    const mode = waiting ? 'waiting' : 'baking';
+    const mode = waiting
+      ? 'waiting'
+      : inactiveBakeState(prog.bakeState)
+        ? prog.bakeState
+        : 'baking';
     if (mode !== cutoutLastMode) {
       cutoutLastMode = mode;
       cutoutPill.dataset.mode = mode;
     }
-    const label = waiting ? 'Waiting for Cutout cache…' : 'Caching cutout…';
+    const isPlaying = Boolean(player?.playing);
+    const label = mode === 'waiting'
+      ? 'Waiting for Cutout cache…'
+      : mode === 'canceled'
+        ? 'Cutout cache canceled'
+        : mode === 'failed'
+          ? 'Cutout cache failed'
+          : mode === 'paused'
+            ? (isPlaying ? 'Cutout cache paused (playing)' : 'Cutout cache paused')
+            : 'Caching cutout…';
     if (label !== cutoutLastLabel) {
       cutoutLastLabel = label;
       cutoutLabel.textContent = label;
@@ -1037,7 +1167,9 @@ export function createPlayerView(ctx) {
     const etaSec = typeof prog.etaSec === 'number' && Number.isFinite(prog.etaSec) && prog.etaSec > 0
       ? prog.etaSec
       : etaState.etaSec;
-    if (etaSec > 0 && done > 0 && done < total) parts.push(formatEta(etaSec));
+    if (mode !== 'canceled' && mode !== 'failed' && mode !== 'paused' && etaSec > 0 && done > 0 && done < total) {
+      parts.push(formatEta(etaSec));
+    }
     const meta = parts.join(' · ');
     if (meta !== cutoutLastMeta) {
       cutoutLastMeta = meta;
@@ -1047,17 +1179,32 @@ export function createPlayerView(ctx) {
       cutoutLastPct = pct;
       cutoutFill.style.width = `${pct}%`;
     }
-    const actionsHidden = !waiting;
-    if (actionsHidden !== cutoutLastActionsHidden) {
-      cutoutLastActionsHidden = actionsHidden;
-      cutoutActions.hidden = actionsHidden;
+    const showWaitActions = mode === 'waiting';
+    const showResumeAction = (mode === 'canceled' || mode === 'failed' || (mode === 'paused' && !isPlaying)) && Boolean(activeCutoutAsset);
+    const actionsKey = `${showWaitActions ? 1 : 0}:${showResumeAction ? 1 : 0}:${mode === 'failed' ? 'Retry' : 'Resume'}`;
+    if (actionsKey !== cutoutLastActionsKey) {
+      cutoutLastActionsKey = actionsKey;
+      cutoutCancelBtn.hidden = !showWaitActions;
+      cutoutPlayBtn.hidden = !showWaitActions;
+      cutoutResumeBtn.hidden = !showResumeAction;
+      cutoutResumeBtn.textContent = mode === 'failed' ? 'Retry' : 'Resume';
+      cutoutActions.hidden = !showWaitActions && !showResumeAction;
     }
+  };
+  const syncBuffering = (on = Boolean(player.buffering || player.state === 'buffering')) => {
+    bufferingPill.hidden = !on || !contextLostBanner.hidden;
+  };
+  const syncContextLost = (lost = Boolean(player.contextLost || player.compositor?.lost)) => {
+    contextLostBanner.hidden = !lost;
+    if (lost) syncBuffering(false);
+    else syncBuffering();
   };
   const onPlay = ({ playing }) => {
     playBtn.replaceChildren(icon(playing ? 'pause' : 'play', 20));
     playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
     playBtn.setAttribute('data-tip', playing ? 'Pause' : 'Play');
     drawOverlay();
+    syncBuffering();
     syncCutoutPill(true);
   };
   const onFrame = () => {
@@ -1069,6 +1216,15 @@ export function createPlayerView(ctx) {
     ...(ctx.proxies ? [ctx.proxies.on?.('change', syncProxyBtn)] : []),
     store.on('change', syncProxyBtn),
     player.on?.('play', onPlay),
+    player.on?.('buffering', ({ buffering } = {}) => syncBuffering(Boolean(buffering))),
+    player.on?.('webglcontextlost', () => {
+      syncContextLost(true);
+      announce('Graphics context lost. Playback paused.');
+    }),
+    player.on?.('webglcontextrestored', () => {
+      syncContextLost(false);
+      announce('Graphics context restored.');
+    }),
     player.on?.('frame', onFrame),
     player.on?.('cutout-wait', () => syncCutoutPill(true)),
     onCutoutProgress(() => syncCutoutPill(true)),
@@ -1092,6 +1248,8 @@ export function createPlayerView(ctx) {
     }),
   ].filter((f) => typeof f === 'function');
   updateTime();
+  syncContextLost();
+  syncBuffering();
   syncCutoutPill(true);
 
   return {
@@ -1110,6 +1268,10 @@ export function createPlayerView(ctx) {
       maskOverlay.dispose();
       removalOverlay.dispose();
       ro.disconnect();
+      if (badgeTimer) {
+        clearTimeout(badgeTimer);
+        badgeTimer = 0;
+      }
       clearFsTimeout();
       if (fsRelayoutRaf) cancelAnimationFrame(fsRelayoutRaf);
       if (fsRelayoutTimer) clearTimeout(fsRelayoutTimer);
