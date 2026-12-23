@@ -73,8 +73,15 @@ export function mediaTab(ctx) {
   async function importFromDesktopPicker() {
     const desktopMedia = getDesktopMedia();
     if (!desktopMedia?.pickFiles) return;
-    const picked = await desktopMedia.pickFiles({ multiple: true });
-    if (picked?.canceled || !picked?.files?.length) return;
+    let picked;
+    try {
+      picked = await desktopMedia.pickFiles({ multiple: true });
+    } catch (err) {
+      console.error(err);
+      if (!disposed) toast(err?.message || "Couldn't open the file picker.", { kind: 'error' });
+      return;
+    }
+    if (disposed || picked?.canceled || !picked?.files?.length) return;
     const paths = picked.files.map((f) => (typeof f === 'string' ? f : f?.path)).filter(Boolean);
     if (!paths.length) return;
     importing += paths.length;
@@ -83,19 +90,18 @@ export function mediaTab(ctx) {
       await actions.importPaths(paths, { folder: currentFolder() });
     } finally {
       importing -= paths.length;
-      layout.refresh();
+      if (!disposed) layout.refresh();
     }
+  }
+
+  function openImport() {
+    if (getDesktopMedia()?.pickFiles) return importFromDesktopPicker();
+    fileInput.click();
   }
 
   /* Toolbar ------------------------------------------------------------------ */
   const importBtn = h('button.btn.primary.import-btn', { type: 'button' }, icon('import', 16), 'Import');
-  importBtn.addEventListener('click', () => {
-    if (getDesktopMedia()?.pickFiles) {
-      importFromDesktopPicker();
-      return;
-    }
-    fileInput.click();
-  });
+  importBtn.addEventListener('click', () => openImport());
   const recordBtn = h('button.btn.record-btn', { type: 'button' }, icon('record', 16), 'Record');
   menuButton(recordBtn, () => [
     { label: 'Camera', icon: 'camera', onSelect: () => openRecord('camera') },
@@ -300,7 +306,7 @@ export function mediaTab(ctx) {
       if (q) empty = emptyState('search', 'No matches', 'Try another name.');
       else if (!total) {
         const cta = h('button.btn.primary', { type: 'button' }, icon('import', 16), 'Import media');
-        cta.addEventListener('click', () => fileInput.click());
+        cta.addEventListener('click', () => openImport());
         empty = h('div.drop-zone', emptyState('import', 'Import your media', 'Drag videos, photos and audio here, or choose files. You can also record your camera or screen.', cta));
       } else if (folder) empty = emptyState('folderOpen', 'This folder is empty', 'Drag media here, or import while the folder is open.');
       else if (TYPE_CATS.has(cat)) empty = emptyState(KIND_ICON[cat], `No ${KIND_LABEL[cat].toLowerCase()} media`, 'Import some to see it here.');
@@ -447,7 +453,7 @@ export function mediaTab(ctx) {
 
   return {
     el: layout.el,
-    openImport: () => fileInput.click(),
+    openImport,
     openRecord,
     dispose() {
       disposed = true;

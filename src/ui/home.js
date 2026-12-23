@@ -239,18 +239,7 @@ export class Home {
     const fileCard = h('button.quick-card.wide', { type: 'button' },
       h('span.quick-icon', lucide(PackageOpen, 20)),
       h('span.quick-text', h('strong', 'Open project file'), h('span', isDesktop() ? 'Open a .sibcut project from this PC' : 'Restore a project exported from Video Studio')));
-    fileCard.addEventListener('click', async () => {
-      if (isDesktop() && getDesktopProjectFiles()?.openDialog) {
-        try {
-          const opened = await openSibcutProjectFile(this.library);
-          if (opened) this.onOpen(opened.project.id);
-        } catch (err) {
-          toast(err?.message || "Couldn't open the .sibcut project file.", { kind: 'error' });
-        }
-        return;
-      }
-      this.bundleInput.click();
-    });
+    fileCard.addEventListener('click', () => this.openProjectFile());
     const tplCard = h('button.quick-card.wide', { type: 'button' },
       h('span.quick-icon', lucide(LayoutTemplate, 20)),
       h('span.quick-text', h('strong', 'Browse templates'), h('span', `${TEMPLATES.length} ready-made projects to make your own`)));
@@ -302,7 +291,7 @@ export class Home {
     syncView();
     const moreBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'More project actions', 'data-tip': 'More' }, icon('more', 16));
     menuButton(moreBtn, () => [
-      { label: 'Open project file...', icon: 'folderOpen', onSelect: () => this.bundleInput.click() },
+      { label: 'Open project file...', icon: 'folderOpen', onSelect: () => this.openProjectFile() },
       { label: 'Import media...', icon: 'import', onSelect: () => this.importInput.click() },
       'separator',
       { label: `Trash${this.trash.length ? ` (${this.trash.length})` : ''}`, icon: 'trash', onSelect: () => this.show('trash') },
@@ -454,6 +443,19 @@ export class Home {
     await pv.ready();
     const blob = await new Promise((r) => (pv.canvas.toBlob ? pv.canvas.toBlob(r, 'image/jpeg', 0.85) : r(null)));
     if (blob) await this.library.saveCover(id, blob);
+  }
+
+  async openProjectFile() {
+    if (isDesktop() && getDesktopProjectFiles()?.openDialog) {
+      try {
+        const opened = await openSibcutProjectFile(this.library);
+        if (opened && !this.disposed) this.onOpen(opened.project.id);
+      } catch (err) {
+        toast(err?.message || "Couldn't open the .sibcut project file.", { kind: 'error' });
+      }
+      return;
+    }
+    this.bundleInput.click();
   }
 
   exportBundle(p) {

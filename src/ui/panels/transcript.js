@@ -44,6 +44,7 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
   let soft = Boolean(opts.softFillers);
   let abort = null;
   let sourceContext = null;
+  let jobToast = null;
   let disposed = false;
   const cutLifetime = new AbortController();
   const editingContext = () => JSON.stringify([store.project.id, store.project.timelineId, ...(store.nest || []).map((f) => f.id)]);
@@ -76,6 +77,8 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
     goBtn.disabled = false;
     cancelBtn.hidden = true;
     status.textContent = '';
+    jobToast?.remove();
+    jobToast = null;
   }
 
   function cancelTranscription() {
@@ -87,6 +90,11 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
 
   async function transcribe() {
     if (abort || disposed) return;
+    const fake = import.meta.env.DEV ? globalThis.__vsFakeTranscript : null;
+    if (!fake) {
+      toast('Automatic speech transcription is not available in this build.', { kind: 'error' });
+      return;
+    }
     if (!clipsForScope(store.project, opts.scope).length) {
       toast('There is no speech to transcribe. Add clips with sound first.', { kind: 'info' });
       return;
@@ -101,6 +109,13 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
     goBtn.disabled = true;
     cancelBtn.hidden = false;
     status.textContent = 'Preparing audio...';
+    if (words().length) {
+      jobToast = toast('Transcribing again...', {
+        kind: 'info',
+        duration: 60000,
+        action: { label: 'Cancel', onClick: () => cancelTranscription() },
+      });
+    }
     const snap = structuredClone(store.project);
     try {
       const mix = await mixdown(snap, ctx.library, { scope: opts.scope, signal, onProgress: (f) => {
@@ -108,8 +123,6 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
       } });
       if (!isCurrent()) return;
       status.textContent = 'Transcribing...';
-      const fake = import.meta.env.DEV ? globalThis.__vsFakeTranscript : null;
-      if (!fake) throw new Error('Automatic speech transcription is not available in this build.');
       const w = await fake(mix, STT_RATE);
       if (!isCurrent()) return;
       if (!w.length) {
@@ -217,10 +230,24 @@ export function transcriptPanel(ctx, opts, save, { onCaptions } = {}) {
     { label: 'Pause length', submenu: () => PAUSES.map((p) => ({ label: p.label, radio: true, checked: pauseMin === p.value, onSelect: () => { pauseMin = p.value; opts.pauseMin = p.value; save(); render(); } })) },
     'separator',
     { label: 'Make captions from transcript', icon: 'captions', onSelect: () => makeCaptions() },
-    { label: 'Copy text', icon: 'copy', onSelect: () => navigator.clipboard?.writeText(transcriptText(words())).then(() => toast('Transcript copied.', { kind: 'success' })) },
-    { label: 'Transcribe again', icon: 'reset', onSelect: () => { store.update('Clear transcript', (p) => void delete p.transcript, { structural: false }); transcribe(); } },
+    { label: 'Copy text', icon: 'copy', onSelect: () => copyText() },
+    { label: 'Transcribe again', icon: 'reset', onSelect: () => transcribe() },
     { label: 'Clear transcript', icon: 'trash', danger: true, onSelect: () => store.update('Clear transcript', (p) => void delete p.transcript, { structural: false }) },
   ], { label: 'Transcript options' }));
+
+  function copyText() {
+    const text = transcriptText(words());
+    if (!navigator.clipboard?.writeText) {
+      toast("Couldn't copy the transcript.", { kind: 'error' });
+      return;
+    }
+    navigator.clipboard.writeText(text)
+      .then(() => toast('Transcript copied.', { kind: 'success' }))
+      .catch((err) => {
+        console.error(err);
+        toast("Couldn't copy the transcript.", { kind: 'error' });
+      });
+  }
 
   function makeCaptions() {
     const cues = groupWords(words().map((w) => ({ text: w.text, start: w.start / US, end: w.end / US })), { maxWords: opts.maxWords || 5, maxChars: 42, maxGap: 0.8 });

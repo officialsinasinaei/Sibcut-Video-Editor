@@ -478,3 +478,37 @@ describe('home refresh ordering', () => {
     expect(h.mobileStorage.querySelector('.storage-usage').textContent).toBe(latest);
   });
 });
+
+describe('open project file routing', () => {
+  afterEach(() => {
+    delete window.sibcutDesktop;
+  });
+
+  it('routes More -> Open project file... through native desktop picker when available', async () => {
+    const lib = new Library(memoryBackend());
+    const saved = await lib.createProject({ name: 'From Disk' });
+    const openDialog = vi.fn().mockResolvedValue({
+      canceled: false,
+      filePath: 'C:\\Projects\\From Disk.sibcut',
+      content: JSON.stringify(saved),
+    });
+    window.sibcutDesktop = { isDesktop: true, projectFiles: { openDialog } };
+    const h = mount(lib);
+    await settle();
+    const bundleClick = vi.spyOn(h.bundleInput, 'click').mockImplementation(() => {});
+    root.querySelector('[aria-label="More project actions"]').click();
+    const item = [...document.querySelectorAll('.menu [role="menuitem"]')].find((b) => b.textContent.includes('Open project file'));
+    item.click();
+    await settle();
+    expect(openDialog).toHaveBeenCalledTimes(1);
+    expect(h.onOpen).toHaveBeenCalledWith(saved.id);
+    expect(bundleClick).not.toHaveBeenCalled();
+
+    // Web fallback uses bundleInput.click().
+    delete window.sibcutDesktop;
+    root.querySelector('[aria-label="More project actions"]').click();
+    const webItem = [...document.querySelectorAll('.menu [role="menuitem"]')].find((b) => b.textContent.includes('Open project file'));
+    webItem.click();
+    expect(bundleClick).toHaveBeenCalledTimes(1);
+  });
+});

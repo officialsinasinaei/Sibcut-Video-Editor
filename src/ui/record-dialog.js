@@ -47,6 +47,7 @@ export function openRecordDialog(ctx, { mode, folder = null } = {}) {
   let preparing = false;
   let opening = 0;
   let screenOpening = 0;
+  let closePrompt = null;
   const recorder = new VideoRecorder();
   // The camera or the shared screen went away mid-take (unplugged, sharing stopped): keep what was recorded.
   recorder.onInterrupted = () => {
@@ -149,9 +150,41 @@ export function openRecordDialog(ctx, { mode, folder = null } = {}) {
 
   const d = openDialog({ title: 'Record', body, className: 'record-dialog', wide: true, closeOnBackdrop: false, onClose: () => cleanup(), beforeClose: () => {
     if (state === 'saving') { announce('Please wait while the recording is saved.'); return false; }
+    if (state === 'recording' || state === 'paused') { confirmActiveClose(); return false; }
     return recovery.beforeClose(() => d.close());
   } });
   open = d;
+
+  function confirmActiveClose() {
+    if (closePrompt) return;
+    const keepBtn = h('button.btn', { type: 'button' }, 'Keep recording');
+    const discardBtn = h('button.btn.danger', { type: 'button' }, 'Discard');
+    const saveBtn = h('button.btn.primary', { type: 'button' }, 'Save recording');
+    const prompt = openDialog({
+      title: 'Recording in progress',
+      body: h('p.dialog-text', 'A recording is still running. Save what you have, discard it, or keep recording.'),
+      actions: [keepBtn, discardBtn, saveBtn],
+      labelledBody: true,
+      className: 'small',
+    });
+    closePrompt = prompt;
+    keepBtn.addEventListener('click', () => prompt.close('stay'));
+    discardBtn.addEventListener('click', () => prompt.close('discard'));
+    saveBtn.addEventListener('click', () => prompt.close('save'));
+    keepBtn.focus();
+    prompt.result.then((choice) => {
+      if (closePrompt === prompt) closePrompt = null;
+      if (open !== d || (state !== 'recording' && state !== 'paused')) return;
+      if (choice === 'save') {
+        stopRecording();
+      } else if (choice === 'discard') {
+        recorder.cancel();
+        setState('idle');
+        toast('Recording discarded.');
+        d.close();
+      }
+    });
+  }
 
   function sync() {
     const cam = opts.mode === 'camera';
@@ -350,6 +383,11 @@ export function openRecordDialog(ctx, { mode, folder = null } = {}) {
   function setState(next) {
     state = next;
     body.dataset.state = next;
+    if (next !== 'recording' && next !== 'paused' && closePrompt) {
+      const prompt = closePrompt;
+      closePrompt = null;
+      prompt.close('interrupted');
+    }
     prompter.follow(next);
     const busy = next !== 'idle';
     const label = next === 'recording' || next === 'paused' ? 'Stop recording' : next === 'countdown' ? 'Cancel countdown' : 'Start recording';
@@ -442,7 +480,14 @@ export function openRecordDialog(ctx, { mode, folder = null } = {}) {
       importFile: (take) => actions.importFiles([take], { folder, origin: 'record' }),
       onSaved: (asset) => {
         // Recorders often write no duration into the file; fall back to the measured length.
-        if (!asset.duration) asset.duration = Math.round(seconds * US);
+        const measured = Math.round(seconds * US);
+        if (!asset.duration && measured > 0) {
+          store.update('Set recording duration', (p) => {
+            const saved = p.assets[asset.id];
+            if (!saved || saved.duration) return false;
+            saved.duration = measured;
+          }, { structural: false });
+        }
         if (addToTimeline) actions.addAsset(asset, { start: at });
         const msg = addToTimeline ? `Added ${asset.name} to the timeline.` : `Saved ${asset.name} to your media.`;
         status.textContent = msg;
@@ -453,6 +498,11 @@ export function openRecordDialog(ctx, { mode, folder = null } = {}) {
 
   function cleanup() {
     open = null;
+    if (closePrompt) {
+      const prompt = closePrompt;
+      closePrompt = null;
+      prompt.close('closed');
+    }
     prompter.dispose();
     clearTimeout(countdownTimer);
     clearInterval(tick);

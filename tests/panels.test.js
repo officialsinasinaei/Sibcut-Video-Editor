@@ -349,6 +349,44 @@ describe('media tab', () => {
     expect(other.folder).toBeUndefined();
     void actions;
   });
+
+  it('routes toolbar button, empty-state CTA, and openImport through desktop picker and falls back on web', async () => {
+    const p = fixture();
+    p.assets = {};
+    mount(p);
+    tab.el.querySelector('[data-cat="project"]').click();
+    const input = tab.el.querySelector('input[type="file"]');
+    const inputClick = vi.spyOn(input, 'click').mockImplementation(() => {});
+    const importPaths = vi.spyOn(actions, 'importPaths').mockResolvedValue([]);
+    const pickFiles = vi.fn().mockResolvedValue({ canceled: false, files: [{ path: 'C:\\Media\\clip.mp4' }] });
+    window.sibcutDesktop = { isDesktop: true, media: { pickFiles } };
+    try {
+      tab.el.querySelector('.import-btn').click();
+      await flush();
+      expect(pickFiles).toHaveBeenCalledTimes(1);
+      expect(importPaths).toHaveBeenCalledWith(['C:\\Media\\clip.mp4'], { folder: null });
+
+      const emptyCta = [...tab.el.querySelectorAll('.empty-state .btn')].find((b) => b.textContent.includes('Import media'));
+      emptyCta.click();
+      await flush();
+      expect(pickFiles).toHaveBeenCalledTimes(2);
+
+      await tab.openImport();
+      expect(pickFiles).toHaveBeenCalledTimes(3);
+      expect(inputClick).not.toHaveBeenCalled();
+
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      pickFiles.mockRejectedValueOnce(new Error('Picker exploded'));
+      await tab.openImport();
+      expect([...document.querySelectorAll('.toast.error')].at(-1).textContent).toContain('Picker exploded');
+
+      delete window.sibcutDesktop;
+      tab.openImport();
+      expect(inputClick).toHaveBeenCalledTimes(1);
+    } finally {
+      delete window.sibcutDesktop;
+    }
+  });
 });
 
 describe('filters tab', () => {

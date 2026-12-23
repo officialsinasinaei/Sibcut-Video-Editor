@@ -41,6 +41,7 @@ export function openVoiceoverDialog(ctx) {
   let startAt = 0;
   let opening = 0; // newest microphone request; older ones are stopped when they arrive
   let closed = false;
+  let closePrompt = null;
   const recorder = new VoiceRecorder();
   // The microphone went away mid-take (unplugged, access revoked): keep what was recorded.
   recorder.onInterrupted = () => {
@@ -108,10 +109,43 @@ export function openVoiceoverDialog(ctx) {
     onClose: () => cleanup(),
     beforeClose: () => {
       if (state === 'saving') { announce('Please wait while the recording is saved.'); return false; }
+      if (state === 'recording' || state === 'paused') { confirmActiveClose(); return false; }
       return recovery.beforeClose(() => d.close());
     },
   });
   open = d;
+
+  function confirmActiveClose() {
+    if (closePrompt) return;
+    const keepBtn = h('button.btn', { type: 'button' }, 'Keep recording');
+    const discardBtn = h('button.btn.danger', { type: 'button' }, 'Discard');
+    const saveBtn = h('button.btn.primary', { type: 'button' }, 'Save recording');
+    const prompt = openDialog({
+      title: 'Recording in progress',
+      body: h('p.dialog-text', 'A recording is still running. Save what you have, discard it, or keep recording.'),
+      actions: [keepBtn, discardBtn, saveBtn],
+      labelledBody: true,
+      className: 'small',
+    });
+    closePrompt = prompt;
+    keepBtn.addEventListener('click', () => prompt.close('stay'));
+    discardBtn.addEventListener('click', () => prompt.close('discard'));
+    saveBtn.addEventListener('click', () => prompt.close('save'));
+    keepBtn.focus();
+    prompt.result.then((choice) => {
+      if (closePrompt === prompt) closePrompt = null;
+      if (closed || (state !== 'recording' && state !== 'paused')) return;
+      if (choice === 'save') {
+        stopRecording();
+      } else if (choice === 'discard') {
+        recorder.cancel();
+        player.pause();
+        setState('idle');
+        toast('Recording discarded.');
+        d.close();
+      }
+    });
+  }
 
   function setWhere() {
     where.textContent = `Recording starts at ${timecode(store.time, store.fps)} and plays your project so you can talk over it.`;
@@ -235,6 +269,11 @@ export function openVoiceoverDialog(ctx) {
   function setState(next) {
     state = next;
     body.dataset.state = next;
+    if (next !== 'recording' && next !== 'paused' && closePrompt) {
+      const prompt = closePrompt;
+      closePrompt = null;
+      prompt.close('interrupted');
+    }
     prompter.follow(next);
     const label = next === 'recording' ? 'Stop recording' : next === 'countdown' ? 'Cancel countdown' : 'Start recording';
     recBtn.setAttribute('aria-label', label);
@@ -309,7 +348,14 @@ export function openVoiceoverDialog(ctx) {
       importFile: (take) => actions.importFiles([take]),
       onSaved: (asset) => {
         // Some recorders write no duration into the file; fall back to the measured length.
-        if (!asset.duration) asset.duration = Math.round(seconds * US);
+        const measured = Math.round(seconds * US);
+        if (!asset.duration && measured > 0) {
+          store.update('Set recording duration', (p) => {
+            const saved = p.assets[asset.id];
+            if (!saved || saved.duration) return false;
+            saved.duration = measured;
+          }, { structural: false });
+        }
         actions.addAsset(asset, { start: at });
         status.textContent = `Added ${asset.name} to the timeline.`;
         announce(`Added ${asset.name} to the timeline`);
@@ -318,6 +364,11 @@ export function openVoiceoverDialog(ctx) {
   }
 
   function cleanup() {
+    if (closePrompt) {
+      const prompt = closePrompt;
+      closePrompt = null;
+      prompt.close('closed');
+    }
     prompter.dispose();
     open = null;
     closed = true;

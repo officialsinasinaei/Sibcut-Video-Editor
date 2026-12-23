@@ -235,3 +235,85 @@ it('keeps the take recoverable if starting its download fails', async () => {
   expect(unloadBlocked()).toBe(true);
   expect([...document.querySelectorAll('.toast.error')].at(-1).textContent).toContain('Download unavailable');
 });
+
+it.each([
+  ['camera', 'recording', 'escape'],
+  ['camera', 'paused', 'button'],
+  ['voiceover', 'recording', 'escape'],
+])('guards closing a %s dialog while %s (%s) with Keep recording / Discard / Save recording', async (mode, targetState, how) => {
+  const { actions } = await record(mode, { stop: false, fail: false });
+  if (targetState === 'paused') {
+    dialog.el.querySelector('[aria-label="Pause recording"]').click();
+    expect(dialog.el.querySelector('.rec-body').dataset.state).toBe('paused');
+  }
+  const triggerClose = () => {
+    if (how === 'button') dialog.el.querySelector('.dialog-close').click();
+    else dialog.el.dispatchEvent(new Event('cancel', { cancelable: true }));
+  };
+  triggerClose();
+  triggerClose(); // Single-flight prompt
+  expect(document.querySelectorAll('dialog')).toHaveLength(2);
+  let prompt = [...document.querySelectorAll('dialog')].at(-1);
+  expect(document.activeElement.textContent).toBe('Keep recording');
+
+  // Keep recording stays in dialog and keeps recording active.
+  button('Keep recording', prompt).click();
+  await settle();
+  expect(dialog.el.isConnected).toBe(true);
+  expect(actions.importFiles).toBeDefined();
+  expect(document.querySelectorAll('dialog')).toHaveLength(1);
+
+  // Save recording stops and saves the take.
+  const importSpy = vi.spyOn(actions, 'importFiles');
+  triggerClose();
+  prompt = [...document.querySelectorAll('dialog')].at(-1);
+  button('Save recording', prompt).click();
+  await settle();
+  expect(importSpy).toHaveBeenCalledTimes(1);
+  expect(dialog.el.isConnected).toBe(true);
+});
+
+it.each(['camera', 'voiceover'])('discards an active %s recording only after confirming Discard', async (mode) => {
+  const { library, player } = await record(mode, { stop: false, fail: false });
+  const pauseSpy = vi.spyOn(player, 'pause');
+  dialog.el.dispatchEvent(new Event('cancel', { cancelable: true }));
+  const prompt = [...document.querySelectorAll('dialog')].at(-1);
+  button('Discard', prompt).click();
+  await settle();
+  expect(dialog.el.isConnected).toBe(false);
+  expect(library.importFile).not.toHaveBeenCalled();
+  expect(stream.getTracks().every(t => t.readyState === 'ended')).toBe(true);
+  if (mode === 'voiceover') expect(pauseSpy).toHaveBeenCalled();
+});
+
+it.each(['camera', 'voiceover'])('closes an open close-confirm prompt if the %s recording is interrupted', async (mode) => {
+  await record(mode, { stop: false, fail: false });
+  dialog.el.dispatchEvent(new Event('cancel', { cancelable: true }));
+  expect(document.querySelectorAll('dialog')).toHaveLength(2);
+  if (mode === 'camera') stream.getVideoTracks()[0].endExternally();
+  else for (const track of stream.getTracks()) track.endExternally();
+  await settle();
+  expect(document.querySelectorAll('dialog')).toHaveLength(1);
+  expect(dialog.el.isConnected).toBe(true);
+});
+
+it('commits fallback asset.duration inside store.update() so dirty-tracking and undo work', async () => {
+  setPref('record', { mode: 'camera', countdown: false, addToTimeline: false });
+  const { store, asset } = await record('camera', { stop: true, fail: false });
+  expect(store.project.assets.take.duration).toBeGreaterThan(0);
+  expect(asset.duration).toBe(store.project.assets.take.duration);
+  expect(store.history.undoStack.at(-1)?.label).toBe('Set recording duration');
+  const revAfterSave = store.revision;
+  expect(revAfterSave).toBeGreaterThan(1);
+  store.undo();
+  expect(store.project.assets.take.duration).toBe(0);
+  store.redo();
+  expect(store.project.assets.take.duration).toBeGreaterThan(0);
+});
+
+it('commits fallback voiceover asset.duration inside store.update()', async () => {
+  const { store, asset } = await record('voiceover', { stop: true, fail: false });
+  expect(store.project.assets.take.duration).toBeGreaterThan(0);
+  expect(asset.duration).toBe(store.project.assets.take.duration);
+  expect(store.history.undoStack.map((e) => e.label)).toContain('Set recording duration');
+});
