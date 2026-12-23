@@ -20,6 +20,7 @@
     "fetch:cutout-model": "node tools/fetch-cutout-model.mjs",
     "fetch:tinyasr": "node tools/fetch-tinyasr.mjs",
     "fetch:dpdfnet": "node tools/fetch-dpdfnet.mjs",
+    "fetch:face-parse": "node tools/fetch-face-parse-model.mjs",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -106,6 +107,13 @@
         "to": "models/dpdfnet",
         "filter": [
           "dpdfnet2_48khz_hr.onnx"
+        ]
+      },
+      {
+        "from": "build/face-parse",
+        "to": "models/face-parse",
+        "filter": [
+          "resnet18_v2.onnx"
         ]
       }
     ],

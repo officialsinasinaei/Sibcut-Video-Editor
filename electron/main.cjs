@@ -9,6 +9,7 @@ const { registerFfmpegExportIpc } = require('./ffmpeg-export.cjs');
 const { registerExportStreamIpc } = require('./export-stream.cjs');
 const { registerUpdaterIpc } = require('./updater.cjs');
 const { registerCutoutIpc } = require('./cutout-ipc.cjs');
+const { registerFaceParseIpc } = require('./face-parse-ipc.cjs');
 const { registerDenoiseIpc } = require('./denoise-ipc.cjs');
 const { registerMatteCacheIpc } = require('./matte-cache-ipc.cjs');
 const { registerModelsIpc } = require('./models-ipc.cjs');
@@ -112,6 +113,7 @@ let mainWindow = null;
 let ffmpegExportManager = null;
 let exportStreamManager = null;
 let cutoutController = null;
+let faceParseController = null;
 let storageHandlers = null;
 let mediaHandlers = null;
 const activeFfmpegSessions = new Set();
@@ -567,6 +569,7 @@ function createMainWindow() {
     clearPendingReplies(closeState.pendingChecks);
     clearPendingReplies(closeState.pendingSaves);
     activeFfmpegSessions.clear();
+    faceParseController?.cancelForWindow?.(win);
     ffmpegExportManager?.cancelAllForWindow(win).catch(() => {});
     exportStreamManager?.abortAllForWindow(win).catch(() => {});
     storageHandlers?.abortAllStreams?.().catch(() => {});
@@ -759,6 +762,7 @@ function registerIpcHandlers() {
     }
   });
   registerDenoiseIpc({ ipcMain, app });
+  faceParseController = registerFaceParseIpc({ ipcMain, app });
   registerMatteCacheIpc({ ipcMain, app });
   registerModelsIpc({ ipcMain, app });
   const getCacheDir = () => storageHandlers?.getPaths?.().cacheDir;

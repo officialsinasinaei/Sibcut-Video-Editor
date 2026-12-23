@@ -154,6 +154,10 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     reset: (sessionId) => ipcRenderer.invoke('sibcut:cutout-reset', sessionId),
     run: (payload) => ipcRenderer.invoke('sibcut:cutout-run', payload),
   }),
+  faceParse: Object.freeze({
+    info: () => ipcRenderer.invoke('sibcut:face-parse-info'),
+    run: (payload) => ipcRenderer.invoke('sibcut:face-parse-run', payload),
+  }),
   denoise: Object.freeze({
     status: () => ipcRenderer.invoke('sibcut:denoise-status'),
     getCached: (cacheKey) => ipcRenderer.invoke('sibcut:denoise-get-cached', cacheKey),

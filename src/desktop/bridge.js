@@ -98,6 +98,12 @@ export function getDesktopDenoise() {
   return getDesktopBridge()?.denoise ?? null;
 }
 
+export function getDesktopFaceParse() {
+  const fp = getDesktopBridge()?.faceParse;
+  if (!fp || typeof fp.info !== 'function' || typeof fp.run !== 'function') return null;
+  return fp;
+}
+
 export async function getDesktopDiskFree(dirPath) {
   const bridge = getDesktopBridge();
   if (typeof bridge?.diskFree !== 'function') return null;
