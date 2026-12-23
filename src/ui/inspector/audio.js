@@ -39,6 +39,12 @@ export function volumeSlider(view) {
   });
 }
 
+const syncPct = (input) => {
+  const min = Number(input.min);
+  const max = Number(input.max);
+  input.style.setProperty('--pct', `${((Number(input.value) - min) / (max - min || 1)) * 100}%`);
+};
+
 function fadeSlider(view, which) {
   const key = which === 'in' ? 'fadeIn' : 'fadeOut';
   const field = slider(view, {
@@ -62,6 +68,7 @@ function fadeSlider(view, which) {
     const len = Math.max(0.1, Math.floor((c.duration / US) * 10) / 10);
     field.input.max = String(Math.min(10, len));
     field.setLimits(0, len);
+    syncPct(field.input);
   };
   fit();
   view.bind(fit);

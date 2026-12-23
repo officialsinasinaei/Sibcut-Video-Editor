@@ -27,6 +27,7 @@ export function removeTab(view) {
   let sub = createScope();
   view.bind(() => sub.update());
   view.bind(() => sub.tick(), { time: true });
+  view.scope.onDispose(() => sub.dispose());
   const sv = Object.create(view);
   sv.bind = (fn, opts) => sub.bind(fn, opts);
 
@@ -127,7 +128,10 @@ export function removeTab(view) {
     eye.setAttribute('aria-pressed', String(Boolean(r.hidden)));
     const del = btn('trash', 'Delete', 'delete', () => keepFocus(() => {
       const s = sel();
+      const deletedId = r.id;
       if (!view.edit('Delete removal region', (c) => removeRegion(c, i))) return;
+      if (tracking?.id === deletedId) tracking.ac.abort();
+      statusByRegion.delete(deletedId);
       // Another region stays selected; the deleted one hands over to the one above it.
       removeEdit.set({ index: s === i ? Math.max(0, i - 1) : s > i ? s - 1 : s });
       announce('Region deleted');
@@ -137,17 +141,20 @@ export function removeTab(view) {
   }
 
   // --- Selected region: position (keyframes) and follow motion ------------------------
-  let tracking = null; // { ac, index }
+  let tracking = null; // { ac, id, progress }
+  const statusByRegion = new Map();
   // Tracking stops with the tab: nothing is left on show to stop it or to say it finished.
   view.scope.onDispose(() => tracking?.ac.abort());
-  const progressBar = h('span');
-  const progress = h('div.progress', { hidden: true }, progressBar);
-  const trackStatus = h('p.asset-hint', { role: 'status' });
 
   function buildSettings(i) {
+    sub.dispose();
     sub = createScope();
     const r = regions()[i];
     if (!r) return null;
+    const regionId = r.id;
+    const progressBar = h('span');
+    const progress = h('div.progress', { hidden: true }, progressBar);
+    const trackStatus = h('p.asset-hint', { role: 'status' });
     const keyed = (key, opts) => slider(sv, {
       ...opts,
       prop: regionProp(i, key),
@@ -162,32 +169,50 @@ export function removeTab(view) {
     const stop = h('button.btn.small.ghost', { type: 'button', hidden: true }, 'Stop');
     const still = h('button.btn.small.ghost', { type: 'button' }, 'Keep still');
     const syncTrack = () => {
-      const busy = Boolean(tracking);
+      const busyHere = tracking?.id === regionId;
       const hasKeys = REGION_KEYED.some((k) => view.clip?.keyframes?.[regionProp(i, k)]?.length);
-      follow.disabled = busy || !isVideo();
-      stop.hidden = !busy;
-      still.hidden = busy || !hasKeys;
-      progress.hidden = !busy;
+      follow.disabled = Boolean(tracking) || !isVideo();
+      stop.hidden = !busyHere;
+      still.hidden = busyHere || !hasKeys;
+      progress.hidden = !busyHere;
+      if (busyHere) progressBar.style.width = `${Math.round((tracking.progress || 0) * 100)}%`;
+      const msg = busyHere ? 'Following the object...' : (statusByRegion.get(regionId) || '');
+      if (trackStatus.textContent !== msg) trackStatus.textContent = msg;
     };
     follow.addEventListener('click', async () => {
       if (tracking) return;
       const ac = new AbortController();
-      tracking = { ac, index: i };
-      progressBar.style.width = '0%';
-      trackStatus.textContent = 'Following the object...';
+      tracking = { ac, id: regionId, progress: 0 };
       // Follow motion turns off while it runs: focus goes to Stop.
       const keyboard = document.activeElement === follow;
       syncTrack();
       if (keyboard) stop.focus();
       try {
-        const n = await followRegion(view.ctx, view.id, i, { signal: ac.signal, onProgress: (p) => (progressBar.style.width = `${Math.round(p * 100)}%`) });
-        trackStatus.textContent = n ? 'The region now follows the object. Adjust its position at any frame to fix the path.' : '';
-        if (n) announce('Region follows the object');
+        const n = await followRegion(view.ctx, view.id, i, {
+          signal: ac.signal,
+          onProgress: (p) => {
+            if (tracking?.ac !== ac) return;
+            tracking.progress = p;
+            if (root.isConnected && regions()[sel()]?.id === regionId) {
+              const bar = settingsHost.querySelector('.progress > span');
+              if (bar) bar.style.width = `${Math.round(p * 100)}%`;
+            }
+          },
+        });
+        if (n) {
+          statusByRegion.set(regionId, 'The region now follows the object. Adjust its position at any frame to fix the path.');
+          announce('Region follows the object');
+        } else {
+          statusByRegion.delete(regionId);
+        }
       } catch (err) {
-        trackStatus.textContent = err?.name === 'AbortError' ? 'Stopped.' : '';
-        if (err?.name !== 'AbortError') toast(err?.message || 'Tracking failed.', { kind: 'error' });
+        if (err?.name === 'AbortError') statusByRegion.set(regionId, 'Stopped.');
+        else {
+          statusByRegion.delete(regionId);
+          toast(err?.message || 'Tracking failed.', { kind: 'error' });
+        }
       } finally {
-        tracking = null;
+        if (tracking?.ac === ac) tracking = null;
         // New keys may have rebuilt these settings: refresh whichever are on show.
         if (follow.isConnected) syncTrack();
         else if (root.isConnected) sub.update();
@@ -199,6 +224,7 @@ export function removeTab(view) {
     // The button hides once the region has no keys; focus goes to Follow motion or the region.
     still.addEventListener('click', () => keepFocus(() => {
       view.edit('Keep removal region still', (c) => clearRegionKeys(c, i));
+      statusByRegion.delete(regionId);
       trackStatus.textContent = '';
       announce('Region keeps still');
     }, () => settingsHost.querySelector('.removal-follow button'), control(i, 'pick')));
@@ -248,12 +274,17 @@ export function removeTab(view) {
     newBtn.disabled = list.length >= MAX_REGIONS;
     const settings = list.length ? buildSettings(sel()) : null;
     settingsHost.replaceChildren(...(settings ? [settings] : []));
-    if (!settings) sub = createScope();
+    if (!settings) {
+      sub.dispose();
+      sub = createScope();
+    }
   }
 
   root.append(
     propSection('Remove object', [enable.el, toolsBox, empty, listEl, full], {
       onReset: () => {
+        tracking?.ac.abort();
+        statusByRegion.clear();
         view.edit('Reset object removal', (c) => {
           if (!c.removal) return false;
           clearRegionKeys(c);
@@ -272,5 +303,6 @@ export function removeTab(view) {
   removeEdit.open(root, view.id);
   // Selecting a region on the preview updates the list.
   const off = removeEdit.on('change', () => (root.isConnected ? render() : off()));
+  view.scope.onDispose(off);
   return root;
 }

@@ -146,7 +146,7 @@ function wheelCard(view, def) {
     disk.setAttribute('aria-valuetext', amount ? `hue ${Math.round(wheelHue(w))} degrees, strength ${amount} percent` : 'neutral');
     if (!levelDrag) level.value = String(w.l);
     level.style.setProperty('--pct', `${(w.l + 100) / 2}%`);
-    const v = wheelVector(def.id, w, 100);
+    const v = wheelVector(def.id, w, view.clip?.grade?.wheels?.intensity ?? 100);
     vals.forEach((el, i) => (el.textContent = `${v[i] >= 0 ? '+' : ''}${v[i].toFixed(2)}`));
     reset.disabled = isNeutral(w);
     card.classList.toggle('changed', !isNeutral(w));

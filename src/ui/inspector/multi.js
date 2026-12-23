@@ -29,6 +29,12 @@ const ANIM_KINDS = [
 ];
 const effectLabel = (id) => EFFECTS.find((e) => e.id === id)?.label || id;
 
+const syncPct = (input) => {
+  const min = Number(input.min);
+  const max = Number(input.max);
+  input.style.setProperty('--pct', `${((Number(input.value) - min) / (max - min || 1)) * 100}%`);
+};
+
 export function multiView(ctx) {
   const { store, actions } = ctx;
   const scope = createScope();
@@ -187,6 +193,7 @@ export function multiView(ctx) {
         }
         const c = first((x) => x.transform);
         if (c) f.set(Math.round(sign * (c.transform[axis] || 0) * d));
+        if (range) syncPct(range);
       });
       fields.push(f.el);
     }
@@ -305,10 +312,14 @@ export function multiView(ctx) {
     dur.el.querySelector('.num-input')?.after(h('span.num-unit', { 'aria-hidden': 'true' }, 's'));
     const durRange = dur.el.querySelector('input[type=range]');
 
-    const populateOptions = () => {
+    let shownExtraId = '';
+    const populateOptions = (keepId = '') => {
       const opts = animOptionsFor(kind);
+      const extra = keepId && !opts.some((a) => a.id === keepId) ? ANIMATIONS[kind].find((a) => a.id === keepId) : null;
+      shownExtraId = extra ? extra.id : '';
       animSelect.replaceChildren(
         h('option', { value: '' }, 'None'),
+        ...(extra ? [h('option', { value: extra.id }, `${extra.label} (text only)`)] : []),
         ...opts.map((a) => h('option', { value: a.id }, a.label)),
       );
     };
@@ -319,7 +330,11 @@ export function multiView(ctx) {
       const active = compat.filter((c) => c[key]);
       const sample = active[0] || compat[0] || null;
       const sampleAnim = sample?.[key] || null;
-      animSelect.value = sampleAnim?.id || '';
+      const currentId = sampleAnim?.id || '';
+      const opts = animOptionsFor(kind);
+      const neededExtra = currentId && !opts.some((a) => a.id === currentId) ? currentId : '';
+      if (neededExtra !== shownExtraId) populateOptions(neededExtra);
+      animSelect.value = currentId;
       const def = ANIMATIONS[kind].find((a) => a.id === sampleAnim?.id);
       dur.el.hidden = !active.length || Boolean(def?.whole);
       if (active.length && durRange) {
@@ -331,6 +346,7 @@ export function multiView(ctx) {
         const shownUs = active.reduce((m, c) => Math.max(m, c[key].duration), 0);
         dur.set(Math.min(5, Math.max(0.1, Math.round((shownUs / US) * 10) / 10)));
       }
+      if (durRange) syncPct(durRange);
     };
 
     const tabs = tabSet({

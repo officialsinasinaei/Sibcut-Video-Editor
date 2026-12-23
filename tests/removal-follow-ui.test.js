@@ -87,4 +87,43 @@ describe('follow motion keyboard focus', () => {
     expect(document.activeElement).toBe(button('Follow motion'));
     expect(env.el.textContent).toMatch(/Stopped\./);
   });
+
+  it('scopes tracking status and progress to the tracked region when switching regions', async () => {
+    // Add a second region
+    button('New painted region').click();
+    const pickRegion = (idx) => env.el.querySelectorAll('.removal-list [data-act="pick"]')[idx];
+
+    // Start tracking region 2
+    button('Follow motion').click();
+    expect(env.el.querySelector('.removal-settings .section-title').textContent).toMatch(/^Region 2:/);
+    expect(env.el.querySelector('.removal-settings [role="status"]').textContent).toMatch(/Following the object/);
+    expect(env.el.querySelector('.removal-settings .progress').hidden).toBe(false);
+    expect(button('Stop')).toBeTruthy();
+
+    // Switch to region 1: must NOT show region 2's status, progress bar, or Stop button
+    pickRegion(0).click();
+    expect(env.el.querySelector('.removal-settings .section-title').textContent).toMatch(/^Region 1:/);
+    expect(env.el.querySelector('.removal-settings [role="status"]').textContent).toBe('');
+    expect(env.el.querySelector('.removal-settings .progress').hidden).toBe(true);
+    expect(button('Stop')).toBeUndefined();
+
+    // Finish tracking region 2 while viewing region 1: status must NOT leak onto region 1
+    track.settle(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(env.el.querySelector('.removal-settings .section-title').textContent).toMatch(/^Region 1:/);
+    expect(env.el.querySelector('.removal-settings [role="status"]').textContent).toBe('');
+
+    // Switching back to region 2 shows region 2's completed status
+    pickRegion(1).click();
+    expect(env.el.querySelector('.removal-settings .section-title').textContent).toMatch(/^Region 2:/);
+    expect(env.el.querySelector('.removal-settings [role="status"]').textContent).toMatch(/now follows the object/);
+  });
+
+  it('aborts tracking when the tracked region is deleted', async () => {
+    button('Follow motion').click();
+    expect(button('Stop')).toBeTruthy();
+    env.el.querySelector('[aria-label="Delete region 1"]').click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(button('Stop')).toBeUndefined();
+  });
 });

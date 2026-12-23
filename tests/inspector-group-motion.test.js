@@ -186,4 +186,55 @@ describe('retained group motion controls', () => {
     }
   });
 
+  it('rounds getters so Enter on unchanged values creates no spurious undo step', () => {
+    const { store } = setup();
+    store.update('Unaligned floats', () => {
+      const c = parent();
+      c.transform.x = 0.10000000000000002;
+      c.transform.scale = 0.5000000000000001;
+      c.transform.rotation = 12.34;
+      c.fadeIn = 1_040_000;
+      c.animIn = { id: 'fade-in', duration: 1_040_000 };
+    });
+    const steps = store.history.undoStack.length;
+    for (const label of ['Position X', 'Scale', 'Rotation', 'Fade in', 'In duration']) {
+      const num = field(label).querySelector('.num-input');
+      num.focus();
+      num.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    }
+    expect(store.history.undoStack.length).toBe(steps);
+  });
+
+  it('recomputes fade and animation max bounds dynamically and clamps durations in setters', () => {
+    const { store } = setup();
+    store.update('Set group media', () => {
+      const c = parent();
+      c.duration = 4 * 1e6;
+      c.fadeIn = 1 * 1e6;
+      c.fadeOut = 1 * 1e6;
+      c.animIn = { id: 'fade-in', duration: 1 * 1e6 };
+      c.animOut = { id: 'fade-out', duration: 1 * 1e6 };
+    });
+    const fadeInRange = field('Fade in').querySelector('input[type=range]');
+    const inDurRange = field('In duration').querySelector('input[type=range]');
+    expect(Number(fadeInRange.max)).toBe(3);
+    expect(Number(inDurRange.max)).toBe(3);
+    expect(parseFloat(inDurRange.style.getPropertyValue('--pct'))).toBeCloseTo(((1 - 0.1) / (3 - 0.1)) * 100, 1);
+
+    // Increasing fadeOut/animOut shrinks fadeIn/inDur max and updates --pct
+    change('Fade out', 2.5);
+    change('Out duration', 2.5);
+    expect(Number(fadeInRange.max)).toBe(1.5);
+    expect(Number(inDurRange.max)).toBe(1.5);
+    expect(parseFloat(fadeInRange.style.getPropertyValue('--pct'))).toBeCloseTo((1 / 1.5) * 100, 1);
+    expect(parseFloat(inDurRange.style.getPropertyValue('--pct'))).toBeCloseTo(((1 - 0.1) / (1.5 - 0.1)) * 100, 1);
+
+    // Clamping via setter prevents exceeding clip duration minus sibling
+    store.update('Try oversized fade', () => { parent().fadeIn = 0; });
+    change('Fade in', 10);
+    expect(parent().fadeIn).toBe(1.5 * 1e6);
+    change('In duration', 10);
+    expect(parent().animIn.duration).toBe(1.5 * 1e6);
+  });
+
 });

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EditorStore } from '../src/model/store.js';
 import { createProject, makeClip } from '../src/model/project.js';
 import { createActions } from '../src/ui/actions.js';
@@ -1086,5 +1086,144 @@ describe('keyboard focus survives list updates', () => {
     sw.click();
     expect(clip(env.aud.id).muted).toBeFalsy();
     expect(sw.getAttribute('aria-checked')).toBe('false');
+  });
+});
+
+describe('Wave 1 inspector regressions', () => {
+  it('updates keyframed clip effect slider and diamond on playhead scrub and disposes old scopes', async () => {
+    const { scopedView } = await import('../src/ui/inspector/clip-effects.js');
+    env.store.select(env.v1.id);
+    env.ctx.actions.addClipEffect(env.v1.id, 'blur');
+    tab('Effects').click();
+
+    const kf = field('Amount').querySelector('.kf-btn');
+    env.store.seek(1 * US);
+    kf.click();
+    env.store.seek(3 * US);
+    drag(range('Amount'), [80]);
+    const startAmt = clip(env.v1.id).keyframes['fx0.strength'][0].v;
+
+    env.store.seek(2 * US);
+    expect(Number(range('Amount').value)).toBeCloseTo((startAmt + 80) / 2, 0);
+    expect(kf.getAttribute('aria-pressed')).toBe('false');
+    expect(kf.classList.contains('has-keys')).toBe(true);
+
+    env.store.seek(3 * US);
+    expect(Number(range('Amount').value)).toBe(80);
+    expect(kf.getAttribute('aria-pressed')).toBe('true');
+
+    // Verify scopedView disposes its scope on reset() and parent dispose()
+    const parentCleanups = [];
+    let tickFn;
+    let updateFn;
+    const realParent = {
+      scope: { onDispose: (fn) => parentCleanups.push(fn) },
+      bind: (fn, opts) => { if (opts?.time) tickFn = fn; else updateFn = fn; },
+    };
+    const sv = scopedView(realParent);
+    expect(typeof tickFn).toBe('function');
+    expect(typeof updateFn).toBe('function');
+    let calls = 0;
+    sv.view.bind(() => { calls++; }, { time: true });
+    tickFn();
+    expect(calls).toBe(1);
+    sv.reset();
+    tickFn();
+    expect(calls).toBe(1);
+    sv.view.bind(() => { calls++; }, { time: true });
+    tickFn();
+    expect(calls).toBe(2);
+    parentCleanups.forEach((fn) => fn());
+    tickFn();
+    expect(calls).toBe(2);
+  });
+
+  it('recomputes --pct when dynamic slider bounds change in transform, audio, animation, and transition', () => {
+    // Transform position X/Y on canvas resize
+    env.store.select(env.v1.id);
+    drag(range('Position X'), [960]);
+    expect(range('Position X').style.getPropertyValue('--pct')).toBe('75%');
+    env.store.update('Resize canvas', (p) => { p.settings.width = 1280; }, { structural: false });
+    expect(Number(range('Position X').max)).toBe(1280);
+    expect(parseFloat(range('Position X').style.getPropertyValue('--pct'))).toBeCloseTo(75, 0);
+
+    // Audio fade on clip trim
+    env.store.select(env.aud.id);
+    drag(range('Fade in'), [2]);
+    expect(parseFloat(range('Fade in').style.getPropertyValue('--pct'))).toBeCloseTo(25, 0);
+    env.store.update('Trim audio', (p) => { T.findClip(p, env.aud.id).clip.duration = 4 * US; }, { structural: false });
+    expect(Number(range('Fade in').max)).toBe(4);
+    expect(parseFloat(range('Fade in').style.getPropertyValue('--pct'))).toBeCloseTo(50, 0);
+
+    // Animation duration on clip trim
+    env.store.select(env.v1.id);
+    env.ctx.actions.applyAnimation('in', 'fade-in', 1 * US);
+    tab('Animation').click();
+    env.store.update('Trim video', (p) => { T.findClip(p, env.v1.id).clip.duration = 2.1 * US; }, { structural: false });
+    expect(Number(range('Duration').max)).toBe(2.1);
+    expect(parseFloat(range('Duration').style.getPropertyValue('--pct'))).toBeCloseTo(((1 - 0.1) / (2.1 - 0.1)) * 100, 1);
+
+    // Transition duration on clip trim (keep v2 adjacent)
+    env.store.update('Restore video', (p) => { T.findClip(p, env.v1.id).clip.duration = 5 * US; }, { structural: false });
+    env.ctx.actions.applyTransition('mix', { clipId: env.v1.id, duration: 1 * US });
+    env.store.selectTransition(env.v1.id);
+    const maxBefore = Number(range('Duration').max);
+    expect(maxBefore).toBeGreaterThan(2);
+    env.store.update('Trim transition clip', (p) => {
+      T.findClip(p, env.v1.id).clip.duration = 2.1 * US;
+      T.findClip(p, env.v2.id).clip.start = 2.1 * US;
+    }, { structural: false });
+    const maxAfter = Number(range('Duration').max);
+    expect(maxAfter).toBeLessThan(maxBefore);
+    expect(maxAfter).toBeGreaterThan(0.1);
+    const val = Number(range('Duration').value);
+    const expectedPct = ((val - 0.1) / (maxAfter - 0.1)) * 100;
+    expect(parseFloat(range('Duration').style.getPropertyValue('--pct'))).toBeCloseTo(expectedPct, 1);
+  });
+
+  it('disposes mask sub-scope when switching masks, deleting all masks, and closing the tab', () => {
+    const unsubs = [];
+    const origOn = maskEdit.on.bind(maskEdit);
+    const spy = vi.spyOn(maskEdit, 'on').mockImplementation((event, fn) => {
+      const off = origOn(event, fn);
+      const wrapped = vi.fn(() => off());
+      unsubs.push(wrapped);
+      return wrapped;
+    });
+    try {
+      env.store.select(env.v1.id);
+      tab('Mask').click();
+      env.el.querySelector('.mask-tile[data-shape=pen]').click();
+      expect(unsubs.length).toBeGreaterThanOrEqual(1);
+      // Any superseded sub-scope from the add rebuild must already be disposed.
+      for (const u of unsubs.slice(0, -1)) expect(u).toHaveBeenCalledTimes(1);
+      expect(unsubs.at(-1)).not.toHaveBeenCalled();
+
+      // Switching away from pen disposes the active sub-scope immediately
+      env.el.querySelector('.mask-tile[data-shape=ellipse]').click();
+      for (const u of unsubs) expect(u).toHaveBeenCalledTimes(1);
+
+      // Deleting all masks after adding a pen mask disposes its sub-scope
+      const beforeDelete = unsubs.length;
+      env.el.querySelector('.mask-tile[data-shape=pen]').click();
+      expect(unsubs.length).toBeGreaterThan(beforeDelete);
+      for (const u of unsubs.slice(0, -1)) expect(u).toHaveBeenCalledTimes(1);
+      expect(unsubs.at(-1)).not.toHaveBeenCalled();
+      env.el.querySelector('[aria-label="Delete mask 3"]').click();
+      env.el.querySelector('[aria-label="Delete mask 2"]').click();
+      env.el.querySelector('[aria-label="Delete mask 1"]').click();
+      for (const u of unsubs) expect(u).toHaveBeenCalledTimes(1);
+
+      // Closing the tab disposes via view.scope.onDispose
+      const beforeClose = unsubs.length;
+      env.el.querySelector('.mask-tile[data-shape=pen]').click();
+      expect(unsubs.length).toBeGreaterThan(beforeClose);
+      for (const u of unsubs.slice(0, -1)) expect(u).toHaveBeenCalledTimes(1);
+      expect(unsubs.at(-1)).not.toHaveBeenCalled();
+      tab('Basic').click();
+      for (const u of unsubs) expect(u).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

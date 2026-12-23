@@ -43,6 +43,12 @@ export function transitionFragmentsTab(view) {
   return h('div.transition-view', h('p.insp-note', 'These transition fragments were kept when the group was flattened. Changing this clip’s picture affects its side of each transition.'), ...rows);
 }
 
+const syncPct = (input) => {
+  const min = Number(input.min);
+  const max = Number(input.max);
+  input.style.setProperty('--pct', `${((Number(input.value) - min) / (max - min || 1)) * 100}%`);
+};
+
 const MIN = 100_000;
 export const transitionLabel = (id) => TRANSITIONS.find((t) => t.id === id)?.label || 'Transition';
 
@@ -101,6 +107,7 @@ export function transitionView(view) {
     range.textContent = `Up to ${(max / US).toFixed(1)}s at this cut`;
     dur.input.max = String(Math.max(0.1, Math.floor((max / US) * 10) / 10));
     dur.setLimits(0.1, Math.max(0.1, max / US));
+    syncPct(dur.input);
     for (const g of groups) g.grid.set(c.transition.id);
   };
   render();

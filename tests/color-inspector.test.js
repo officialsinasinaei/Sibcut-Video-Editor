@@ -296,6 +296,9 @@ describe('Wheels', () => {
     expect(clip(env.v1.id).grade.wheels.shadows).toEqual({ x: 0, y: 0, l: 0 });
     drag(range('Intensity'), [50]);
     expect(clip(env.v1.id).grade.wheels.intensity).toBe(50);
+    expect(env.el.querySelectorAll('.wheel-val')[6].textContent).toBe('+0.05');
+    drag(range('Intensity'), [0]);
+    expect(env.el.querySelectorAll('.wheel-val')[6].textContent).toBe('+0.00');
   });
 });
 

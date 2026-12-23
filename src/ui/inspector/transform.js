@@ -13,6 +13,12 @@ import { scaleFields, alignRow } from './video-extras.js';
 
 const TRANSFORM_PROPS = ['x', 'y', 'scale', 'rotation', 'sx', 'sy'];
 
+const syncPct = (input) => {
+  const min = Number(input.min);
+  const max = Number(input.max);
+  input.style.setProperty('--pct', `${((Number(input.value) - min) / (max - min || 1)) * 100}%`);
+};
+
 export function transformSection(view) {
   const W = () => view.project.settings.width;
   const H = () => view.project.settings.height;
@@ -54,6 +60,8 @@ export function transformSection(view) {
     posX.input.max = String(W());
     posY.input.min = String(-H());
     posY.input.max = String(H());
+    syncPct(posX.input);
+    syncPct(posY.input);
   };
   fitRange();
   view.bind(fitRange);

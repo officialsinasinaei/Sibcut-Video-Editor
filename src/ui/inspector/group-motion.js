@@ -1,12 +1,20 @@
 /** Editable motion retained from compounds that have been broken apart. */
 import { h } from '../../lib/dom.js';
+import { US } from '../../lib/time.js';
 import { inheritedTime, inheritedLocal } from '../../model/inherited-motion.js';
 import { valueAt, baseValue, setBaseValue, setKey, keyIndexAt, removeKey } from '../../model/keyframes.js';
 import { ANIMATIONS } from '../../model/catalog.js';
 import { selectField } from '../controls.js';
 import { scaleFields } from './video-extras.js';
 import { volumeSlider } from './audio.js';
+import { maxAnimDuration } from './animation.js';
 import { slider, toggle, propSection, note } from './common.js';
+
+const syncPct = (input) => {
+  const min = Number(input.min);
+  const max = Number(input.max);
+  input.style.setProperty('--pct', `${((Number(input.value) - min) / (max - min || 1)) * 100}%`);
+};
 
 export function inheritedPaths(clip) {
   const paths = [];
@@ -110,20 +118,75 @@ export function groupMotionTab(view) {
       const { width, height } = view.project.settings;
       for (const [prop, label, min, max, unit, factor] of [['x', 'Position X', -width, width, 'px', width], ['y', 'Position Y', -height, height, 'px', -height], ['scale', 'Scale', 1, 500, '%', 100], ['rotation', 'Rotation', -360, 360, '°', 1], ['opacity', 'Opacity', 0, 100, '%', 100]]) {
         const limits = prop === 'scale' ? { hardMax: 5000 } : prop === 'rotation' ? { hardMin: -3600, hardMax: 3600 } : prop === 'x' || prop === 'y' ? { hardMin: -20000, hardMax: 20000 } : {};
-        fields.push(slider(group, { label, prop, min, max, ...limits, step: prop === 'rotation' ? 0.1 : 1, unit, get: () => group.valueOf(prop) * factor, set: (v, final) => group.animate(prop, v / factor, { label: `Group ${label.toLowerCase()}`, final }) }).el);
+        const step = prop === 'rotation' ? 0.1 : 1;
+        const round = step === 0.1 ? (v) => Math.round(v * 10) / 10 : Math.round;
+        fields.push(slider(group, { label, prop, min, max, ...limits, step, unit, get: () => round(group.valueOf(prop) * factor), set: (v, final) => group.animate(prop, v / factor, { label: `Group ${label.toLowerCase()}`, final }) }).el);
       }
       fields.push(...scaleFields(group));
       for (const [key, label] of [['flipH', 'Flip horizontal'], ['flipV', 'Flip vertical']]) fields.push(toggle(group, { label, get: c => c.transform[key], set: value => group.edit(label, c => { c.transform[key] = value; }) }).el);
     }
     if ('volume' in view.clip) {
       fields.push(volumeSlider(group).el);
-      for (const [key, label] of [['fadeIn', 'Fade in'], ['fadeOut', 'Fade out']]) fields.push(slider(group, { label, min: 0, max: group.clip.duration / 1e6, step: 0.1, unit: 's', get: c => c[key] / 1e6, set: (v, final) => group.edit(label, c => { c[key] = v * 1e6; }, { key, final }) }).el);
+      for (const [key, label] of [['fadeIn', 'Fade in'], ['fadeOut', 'Fade out']]) {
+        const otherKey = key === 'fadeIn' ? 'fadeOut' : 'fadeIn';
+        const maxFadeUs = (c) => Math.max(0, c.duration - (c[otherKey] || 0));
+        const fade = slider(group, {
+          label,
+          min: 0,
+          max: Math.max(0, Math.floor((maxFadeUs(group.clip) / US) * 10) / 10),
+          step: 0.1,
+          unit: 's',
+          get: (c) => Math.round(((c[key] || 0) / US) * 10) / 10,
+          set: (v, final) => group.edit(label, (c) => {
+            c[key] = Math.max(0, Math.min(Math.round(v * US), maxFadeUs(c)));
+          }, { key, final }),
+        });
+        const fitFade = () => {
+          const c = group.clip;
+          if (!c) return;
+          const maxSec = Math.max(0, Math.floor((maxFadeUs(c) / US) * 10) / 10);
+          fade.input.max = String(maxSec);
+          fade.setLimits(0, maxSec);
+          syncPct(fade.input);
+        };
+        fitFade();
+        group.bind(fitFade);
+        fields.push(fade.el);
+      }
     }
     if (view.clip.transform) for (const [kind, key, label] of [['in', 'animIn', 'Animate in'], ['out', 'animOut', 'Animate out'], ['loop', 'animLoop', 'Loop']]) {
-      const select = selectField({ label, options: [{ value: '', label: 'None' }, ...ANIMATIONS[kind].filter(a => !a.textOnly).map(a => ({ value: a.id, label: a.label }))], value: group.clip[key]?.id || '', onChange: id => group.edit(label, c => { c[key] = id ? { id, duration: c[key]?.duration || Math.min(1e6, c.duration) } : null; }) });
-      group.bind(() => select.set(group.clip[key]?.id || ''));
-      const duration = slider(group, { label: `${kind[0].toUpperCase()}${kind.slice(1)} duration`, min: 0.1, max: Math.max(0.1, group.clip.duration / 1e6), step: 0.1, unit: 's', get: c => (c[key]?.duration || 1e6) / 1e6, set: (v, final) => group.edit(label, c => { if (c[key]) c[key].duration = v * 1e6; }, { key, final }) });
-      const showDuration = () => { duration.el.hidden = !group.clip[key]; };
+      const select = selectField({
+        label,
+        options: [{ value: '', label: 'None' }, ...ANIMATIONS[kind].filter(a => !a.textOnly).map(a => ({ value: a.id, label: a.label }))],
+        value: group.clip[key]?.id || '',
+        onChange: id => group.edit(label, c => {
+          c[key] = id ? { id, duration: Math.round(Math.min(c[key]?.duration || US, maxAnimDuration(c, kind))) } : null;
+        }),
+      });
+      group.bind(() => {
+        if (group.clip) select.set(group.clip[key]?.id || '');
+      });
+      const duration = slider(group, {
+        label: `${kind[0].toUpperCase()}${kind.slice(1)} duration`,
+        min: 0.1,
+        max: Math.max(0.1, Math.floor((maxAnimDuration(group.clip, kind) / US) * 10) / 10),
+        step: 0.1,
+        unit: 's',
+        get: (c) => Math.round(((c[key]?.duration || US) / US) * 10) / 10,
+        set: (v, final) => group.edit(label, (c) => {
+          if (!c[key]) return false;
+          c[key].duration = Math.round(Math.max(100_000, Math.min(v * US, maxAnimDuration(c, kind))));
+        }, { key, final }),
+      });
+      const showDuration = () => {
+        const c = group.clip;
+        if (!c) return;
+        duration.el.hidden = !c[key];
+        const maxSec = Math.max(0.1, Math.floor((maxAnimDuration(c, kind) / US) * 10) / 10);
+        duration.input.max = String(maxSec);
+        duration.setLimits(0.1, maxSec);
+        syncPct(duration.input);
+      };
       showDuration(); group.bind(showDuration);
       fields.push(select.el, duration.el);
     }

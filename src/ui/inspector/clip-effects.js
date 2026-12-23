@@ -24,9 +24,12 @@ export function scopedView(view) {
     bind: { value: (fn, opts) => scope.bind(fn, opts) },
   });
   view.bind(() => scope.update());
+  view.bind(() => scope.tick(), { time: true });
+  view.scope.onDispose(() => scope.dispose());
   return {
     view: sub,
     reset() {
+      scope.dispose();
       scope = createScope();
     },
   };

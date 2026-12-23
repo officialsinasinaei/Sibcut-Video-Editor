@@ -23,6 +23,12 @@ const KINDS = [
 
 export const animKey = (kind) => KINDS.find((k) => k.id === kind).key;
 
+const syncPct = (input) => {
+  const min = Number(input.min);
+  const max = Number(input.max);
+  input.style.setProperty('--pct', `${((Number(input.value) - min) / (max - min || 1)) * 100}%`);
+};
+
 /** The longest this kind may run: in and out share the clip. */
 export function maxAnimDuration(clip, kind) {
   if (kind === 'loop') return clip.duration;
@@ -171,6 +177,7 @@ function kindPanel(view, kind, state) {
     durSection.hidden = !c[key] || whole(c);
     if (highlight) highlight.hidden = c[key]?.id !== 'karaoke';
     dur.input.max = String(Math.max(0.1, Math.floor((maxAnimDuration(c, kind) / US) * 10) / 10));
+    syncPct(dur.input);
   };
   render();
   view.bind(render);

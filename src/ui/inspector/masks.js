@@ -35,6 +35,7 @@ export function maskTab(view) {
   let sub = createScope();
   view.bind(() => sub.update());
   view.bind(() => sub.tick(), { time: true });
+  view.scope.onDispose(() => sub.dispose());
   const sv = Object.create(view);
   sv.bind = (fn, opts) => sub.bind(fn, opts);
 
@@ -140,6 +141,7 @@ export function maskTab(view) {
 
   // --- Settings of the selected mask -----------------------------------------
   function buildSettings(i) {
+    sub.dispose();
     sub = createScope();
     const m = masks()[i];
     if (!m) return null;
@@ -271,6 +273,7 @@ export function maskTab(view) {
       };
       sub.bind(syncPen);
       const off = maskEdit.on('change', () => (count.isConnected ? syncPen() : off()));
+      sub.onDispose(off);
       syncPen();
       rows.push(h('div.insp-tools.mask-pen-tools', draw), count);
     }
@@ -329,7 +332,10 @@ export function maskTab(view) {
     full.hidden = list.length < MAX_MASKS;
     const settings = list.length ? buildSettings(sel()) : null;
     settingsHost.replaceChildren(...(settings ? [settings] : []));
-    if (!settings) sub = createScope();
+    if (!settings) {
+      sub.dispose();
+      sub = createScope();
+    }
   }
 
   // Masks either cut the clip or only limit where its color applies.

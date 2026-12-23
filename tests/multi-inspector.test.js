@@ -129,6 +129,47 @@ describe('multi-inspector Animation', () => {
     expect(mixedOpts).toContain('fade-in');
   });
 
+  it('preserves and displays an applied textOnly animation in mixed text+video selections', () => {
+    const t = clip('text', 0, 2, { animIn: { id: 'typewriter', duration: 600_000 } });
+    const v = clip('video', 0, 2);
+    const { store, view } = setupMulti([v, t]);
+    const sec = sectionByTitle(view.el, 'Animation');
+    const select = sec.querySelector('select');
+    expect(select.value).toBe('typewriter');
+    expect(sec.querySelector('input[type=range][aria-label="Duration"]').closest('.field').hidden).toBe(false);
+
+    // Clearing removes the temporary textOnly option cleanly
+    select.value = '';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(select.value).toBe('');
+    expect([...select.options].map((o) => o.value)).not.toContain('typewriter');
+
+    // Undo restores it cleanly
+    store.undo();
+    expect(select.value).toBe('typewriter');
+  });
+
+  it('recomputes --pct when dynamic bounds change on position and animation duration sliders', () => {
+    const v1 = clip('video', 0, 4, { transform: { x: 0.5, y: 0, scale: 1, rotation: 0 }, animIn: { id: 'fade-in', duration: 1 * US } });
+    const v2 = clip('video', 4, 4, { transform: { x: 0.5, y: 0, scale: 1, rotation: 0 }, animIn: { id: 'fade-in', duration: 1 * US } });
+    const { store, view } = setupMulti([v1, v2]);
+
+    const posX = view.el.querySelector('input[type=range][aria-label="Position X"]');
+    expect(parseFloat(posX.style.getPropertyValue('--pct'))).toBeCloseTo(75, 0);
+    posX.focus();
+    store.update('Resize canvas', (p) => { p.settings.width = 1000; }, { structural: false });
+    expect(Number(posX.max)).toBe(1000);
+    expect(parseFloat(posX.style.getPropertyValue('--pct'))).toBeCloseTo(((Number(posX.value) + 1000) / 2000) * 100, 1);
+
+    const durRange = view.el.querySelector('input[type=range][aria-label="Duration"]');
+    store.update('Trim clips', (p) => {
+      T.findClip(p, v1.id).clip.duration = 2.1 * US;
+      T.findClip(p, v2.id).clip.duration = 2.1 * US;
+    }, { structural: false });
+    expect(Number(durRange.max)).toBe(2.1);
+    expect(parseFloat(durRange.style.getPropertyValue('--pct'))).toBeCloseTo(((1 - 0.1) / (2.1 - 0.1)) * 100, 1);
+  });
+
   it('applies animation clamped to each clip max duration, updates duration, and clears with None', () => {
     const shortClip = clip('video', 0, 0.3);
     const longClip = clip('video', 0.3, 4);
