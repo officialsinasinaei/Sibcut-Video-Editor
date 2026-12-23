@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { US } from '../src/lib/time.js';
 import {
-  outputSize, videoBitrate, frameCount, frameTime, estimateSize, reconcile, audioCodecFor, safeFileName, formatBytes,
+  outputSize, videoBitrate, frameCount, frameTime, estimateSize, reconcile, supportedQualityModes, audioCodecFor, safeFileName, formatBytes,
   describeError, CONTAINERS, DEFAULT_SETTINGS, encoderDelay, QUALITY_MODES, SPEED_PRESETS, BIT_DEPTHS, VIDEO_CODECS,
 } from '../src/engine/exporter.js';
 
@@ -321,5 +321,53 @@ describe('pro formats, quality modes, and bit depth reconciliation', () => {
     expect(estimateSize(sLossless, dur)).toBeGreaterThan(estimateSize(sCrf16, dur) * 4);
     expect(estimateSize(sProres, dur)).toBeGreaterThan(1_000e6);
     expect(estimateSize({ ...sLossless, includeAudio: true }, dur)).toBeGreaterThan(estimateSize(sLossless, dur) + 5e6);
+  });
+
+  it('downgrades qualityMode, bitDepth, and preset when reconciling against WebCodecs-only caps', () => {
+    const wcCaps = { video: ['avc', 'vp9'], audio: ['aac', 'opus'], audioFormats: ['wav', 'm4a', 'ogg'], qualityModes: ['bitrate'] };
+    expect(supportedQualityModes(wcCaps)).toEqual(['bitrate']);
+    expect(supportedQualityModes({ video: ['avc', 'vp9'] })).toEqual(['bitrate']);
+    expect(supportedQualityModes({ video: ['avc', 'hevc', 'prores'], tenBitCodecs: ['hevc', 'prores'] })).toBeNull();
+
+    expect(reconcile({
+      ...DEFAULT_SETTINGS,
+      preset: 'high_quality_4k',
+      format: 'mp4',
+      codec: 'hevc',
+      qualityMode: 'crf',
+      crf: 18,
+      bitDepth: 10,
+    }, wcCaps)).toMatchObject({
+      format: 'mp4',
+      codec: 'avc',
+      qualityMode: 'bitrate',
+      bitDepth: 8,
+      preset: 'custom',
+    });
+
+    expect(reconcile({
+      ...DEFAULT_SETTINGS,
+      preset: 'pro_master',
+      format: 'mov',
+      codec: 'prores',
+      qualityMode: 'crf',
+      bitDepth: 10,
+    }, wcCaps)).toMatchObject({
+      format: 'mov',
+      codec: 'avc',
+      qualityMode: 'bitrate',
+      bitDepth: 8,
+      preset: 'custom',
+    });
+
+    // Already-compatible presets stay highlighted.
+    expect(reconcile({
+      ...DEFAULT_SETTINGS,
+      preset: 'best_fastest',
+      format: 'mp4',
+      codec: 'avc',
+      qualityMode: 'bitrate',
+      bitDepth: 8,
+    }, wcCaps).preset).toBe('best_fastest');
   });
 });

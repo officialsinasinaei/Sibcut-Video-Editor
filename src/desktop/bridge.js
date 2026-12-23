@@ -50,6 +50,42 @@ export function getDesktopClipboard() {
   return getDesktopBridge()?.clipboard ?? null;
 }
 
+export function getDesktopShell() {
+  return getDesktopBridge()?.shell ?? null;
+}
+
+export async function showItemInFolder(filePath) {
+  const sh = getDesktopShell();
+  if (typeof sh?.showItemInFolder !== 'function' || !filePath) {
+    return { ok: false, error: 'Showing files in Explorer is unavailable.' };
+  }
+  try {
+    const res = await sh.showItemInFolder(filePath);
+    if (res && typeof res === 'object') {
+      return { ok: Boolean(res.ok), ...(res.error ? { error: String(res.error) } : {}) };
+    }
+    return { ok: Boolean(res) };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+export async function openPath(filePath) {
+  const sh = getDesktopShell();
+  if (typeof sh?.openPath !== 'function' || !filePath) {
+    return { ok: false, error: 'Opening files is unavailable.' };
+  }
+  try {
+    const res = await sh.openPath(filePath);
+    if (res && typeof res === 'object') {
+      return { ok: Boolean(res.ok), ...(res.error ? { error: String(res.error) } : {}) };
+    }
+    return { ok: Boolean(res) };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
 export function getDesktopModels() {
   return getDesktopBridge()?.models ?? null;
 }

@@ -289,6 +289,17 @@ export function audioCodecFor(format, encodableAudio) {
   return list.find((c) => encodableAudio.includes(c)) || null;
 }
 
+/** Quality modes supported by a capability object, or null when unrestricted. */
+export function supportedQualityModes(caps) {
+  if (!caps) return null;
+  if (Array.isArray(caps.qualityModes)) return caps.qualityModes;
+  const webcodecsOnly = !caps.encoders?.length
+    && !caps.tenBitCodecs
+    && !caps.video?.includes('prores')
+    && !caps.video?.includes('prores_hq');
+  return webcodecsOnly ? ['bitrate'] : null;
+}
+
 /**
  * Make codec and format agree and only use encodable codecs. changed says
  * which one the user just picked ('codec' or 'format'); the other one adapts.
@@ -296,6 +307,10 @@ export function audioCodecFor(format, encodableAudio) {
  */
 export function reconcile(settings, caps, changed = 'format') {
   const s = { ...settings };
+  const prevCodec = s.codec;
+  const prevFormat = s.format;
+  const prevQualityMode = s.qualityMode;
+  const prevBitDepth = s.bitDepth;
   const can = (c) => !caps || caps.video.includes(c);
   if (!CONTAINERS[s.format]) s.format = 'mp4';
   if (changed === 'codec' && can(s.codec) && !CONTAINERS[s.format].video.includes(s.codec)) {
@@ -317,13 +332,29 @@ export function reconcile(settings, caps, changed = 'format') {
     }
   }
   if (caps && !caps.audioFormats?.includes(s.audioFormat)) s.audioFormat = caps.audioFormats?.[0] || 'wav';
+  const allowedQualityModes = supportedQualityModes(caps);
+  if (allowedQualityModes && s.qualityMode && !allowedQualityModes.includes(s.qualityMode)) {
+    s.qualityMode = allowedQualityModes.includes('bitrate') ? 'bitrate' : (allowedQualityModes[0] || 'bitrate');
+  }
   if (s.codec === 'prores' || s.codec === 'prores_hq') {
     s.bitDepth = 10;
   } else if (s.bitDepth !== undefined) {
     s.bitDepth = Number(s.bitDepth) === 10 ? 10 : 8;
-    if (s.bitDepth === 10 && caps?.tenBitCodecs && !caps.tenBitCodecs.includes(s.codec)) {
+    const noTenBit = caps && (
+      Array.isArray(caps.tenBitCodecs)
+        ? !caps.tenBitCodecs.includes(s.codec)
+        : (allowedQualityModes ? !allowedQualityModes.includes('crf') : false)
+    );
+    if (s.bitDepth === 10 && noTenBit) {
       s.bitDepth = 8;
     }
+  }
+  if (
+    s.preset &&
+    s.preset !== 'custom' &&
+    (s.codec !== prevCodec || s.format !== prevFormat || s.qualityMode !== prevQualityMode || s.bitDepth !== prevBitDepth)
+  ) {
+    s.preset = 'custom';
   }
   return s;
 }
@@ -343,7 +374,12 @@ export async function detectCapabilities({ width = 1920, height = 1080, fps = 30
   }));
   const order = (list, ref) => ref.filter((c) => list.includes(c));
   const audioFormats = Object.entries(AUDIO_FORMATS).filter(([, f]) => !f.codec || audio.includes(f.codec)).map(([k]) => k);
-  return { video: order(video, VIDEO_CODECS.map((c) => c.value)), audio: order(audio, ['aac', 'opus', 'flac']), audioFormats };
+  return {
+    video: order(video, VIDEO_CODECS.map((c) => c.value)),
+    audio: order(audio, ['aac', 'opus', 'flac']),
+    audioFormats,
+    qualityModes: ['bitrate'],
+  };
 }
 
 /** File-system safe base name. */

@@ -65,12 +65,24 @@ function formatEncoderName(backend, res, settings) {
   return backend;
 }
 
+const NON_RETRYABLE_CODES = new Set([
+  'EACCES',
+  'ENOENT',
+  'EPERM',
+  'EROFS',
+  'ENOSPC',
+  'EISDIR',
+  'ENOTDIR',
+  'ENAMETOOLONG',
+]);
+
 const NON_RETRYABLE_RE =
-  /timeline is empty|offline|decodable audio|Output file path|Disk is full|Unknown format|cannot go in|WAV file can hold|People tools|WebGL2 is unavailable/i;
+  /timeline is empty|offline|decodable audio|Output file path|Disk is full|Unknown format|cannot go in|WAV file can hold|People tools|WebGL2 is unavailable|\b(EACCES|ENOENT|EPERM|EROFS|ENOSPC|EISDIR|ENOTDIR|ENAMETOOLONG)\b|read-only|permission denied|access is denied|no space left|does not exist|no such file or directory/i;
 
 function isFallbackEligible(err, signal, framesDone) {
   if (signal?.aborted || err?.name === 'AbortError') return false;
   if (framesDone > 0) return false;
+  if (err?.code && NON_RETRYABLE_CODES.has(String(err.code).toUpperCase())) return false;
   const msg = err?.message || String(err || '');
   return !NON_RETRYABLE_RE.test(msg);
 }

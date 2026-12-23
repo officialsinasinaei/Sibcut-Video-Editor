@@ -605,10 +605,12 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
   } finally {
     for (const st of active.values()) await closeState(st);
     active.clear();
+    denoisedAssets.clear();
     for (const s of sources.values()) {
       const src = await s.catch(() => null);
       src?.close?.();
     }
+    sources.clear();
   }
 }
 

@@ -43,6 +43,7 @@ export async function detectFfmpegCapabilities() {
     tenBitEncoders: caps.tenBitEncoders || [],
     tenBitCodecs: caps.tenBitCodecs || [],
     encoderBitDepths: caps.encoderBitDepths || {},
+    qualityModes: ['crf', 'bitrate', 'lossless'],
   };
 }
 
@@ -262,6 +263,35 @@ export async function exportProxyWithFfmpeg(project, library, { fileName = 'capt
   });
 }
 
+const AUDIO_PROGRESS_WEIGHT = 0.15;
+const VIDEO_PROGRESS_WEIGHT = 1 - AUDIO_PROGRESS_WEIGHT;
+
+function createUnifiedProgress(onProgress) {
+  if (!onProgress) return undefined;
+  let highWater = 0;
+  return (p) => {
+    if (!p) return;
+    const elapsed = Number(p.elapsed) || 0;
+    if (p.phase === 'finalizing') {
+      highWater = 1;
+      onProgress({ ...p, fraction: 1, remaining: 0 });
+      return;
+    }
+    const raw = Math.max(0, Math.min(1, Number(p.fraction) || 0));
+    const weighted = p.phase === 'audio'
+      ? raw * AUDIO_PROGRESS_WEIGHT
+      : AUDIO_PROGRESS_WEIGHT + raw * VIDEO_PROGRESS_WEIGHT;
+    const fraction = Math.max(highWater, Math.min(1, weighted));
+    highWater = fraction;
+    const remaining = fraction > 0.005 ? (elapsed / fraction) * (1 - fraction) : (Number(p.remaining) || 0);
+    onProgress({
+      ...p,
+      fraction,
+      remaining: Math.max(0, remaining),
+    });
+  };
+}
+
 async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outputPath, { onProgress, signal }) {
   const container = CONTAINERS[s.format];
   if (!container) throw new Error(`Unknown format ${s.format}`);
@@ -275,6 +305,7 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
   const channels = Number(s.channels) > 0 ? Math.round(Number(s.channels)) : 2;
   const hasAudio = Boolean(s.includeAudio && audibleClips(project).length);
   const bitDepth = (s.codec === 'prores' || s.codec === 'prores_hq' || Number(s.bitDepth) === 10) ? 10 : 8;
+  const reportProgress = hasAudio ? createUnifiedProgress(onProgress) : onProgress;
 
   const { res, elapsed, startResult } = await runFfmpegFrameSession({
     bridge,
@@ -317,7 +348,7 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
         channels,
         signal,
         started,
-        onProgress,
+        onProgress: reportProgress,
         onSkip: s.audioOptional ? () => {} : rejectSkippedAudio,
         yieldThrottleMs: 12,
         onChunk: async (chunk) => {
@@ -326,7 +357,7 @@ async function exportVideoWithFfmpeg(bridge, project, library, s, duration, outp
         },
       })
       : null,
-    onProgress,
+    onProgress: reportProgress,
     signal,
   });
 

@@ -200,6 +200,32 @@ describe('exportHybrid', () => {
     expect(onFallback).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { label: 'EACCES message', err: new Error('EACCES: permission denied, open out.mp4') },
+    { label: 'ENOENT message', err: new Error('ENOENT: no such file or directory') },
+    { label: 'EPERM message', err: new Error('EPERM: operation not permitted') },
+    { label: 'EROFS message', err: new Error('EROFS: read-only file system') },
+    { label: 'ENOSPC message', err: new Error('ENOSPC: no space left on device') },
+    { label: 'read-only message', err: new Error('Cannot write to read-only directory') },
+    { label: 'permission denied message', err: new Error('Permission denied writing output') },
+    { label: 'EACCES code only', err: Object.assign(new Error('open failed'), { code: 'EACCES' }) },
+    { label: 'ENOENT code only', err: Object.assign(new Error('missing parent'), { code: 'ENOENT' }) },
+  ])('does NOT fall back on $label', async ({ err }) => {
+    const onFallback = vi.fn();
+    mocks.exportProject.mockRejectedValue(err);
+
+    await expect(
+      exportHybrid({}, {}, { format: 'mp4', codec: 'avc', encoderBackend: 'auto' }, {
+        kind: 'video',
+        outputPath: 'C:/exports/out.mp4',
+        onFallback,
+      }),
+    ).rejects.toThrow(err.message);
+
+    expect(mocks.exportWithFfmpeg).not.toHaveBeenCalled();
+    expect(onFallback).not.toHaveBeenCalled();
+  });
+
   it('falls back ffmpeg_hw -> ffmpeg_sw when Auto routes pro/CRF export to ffmpeg_hw and init fails', async () => {
     const onFallback = vi.fn();
     mocks.exportWithFfmpeg

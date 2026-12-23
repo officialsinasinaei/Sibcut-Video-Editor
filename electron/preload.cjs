@@ -59,6 +59,10 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
   app: Object.freeze({
     getInfo: () => ipcRenderer.invoke('sibcut:app-info'),
   }),
+  shell: Object.freeze({
+    showItemInFolder: (filePath) => ipcRenderer.invoke('sibcut:shell-show-item-in-folder', filePath),
+    openPath: (filePath) => ipcRenderer.invoke('sibcut:shell-open-path', filePath),
+  }),
   clipboard: Object.freeze({
     copyFile: (opts) => ipcRenderer.invoke('sibcut:clipboard-copy-file', opts),
   }),

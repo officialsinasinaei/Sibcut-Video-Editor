@@ -12,7 +12,7 @@ import { audibleClips } from '../engine/scene.js';
 import {
   RESOLUTIONS, FRAME_RATES, BITRATE_LEVELS, QUALITY_MODES, SPEED_PRESETS, BIT_DEPTHS, ENCODER_BACKENDS, EXPORT_PRESETS,
   VIDEO_CODECS, CONTAINERS, AUDIO_FORMATS, DEFAULT_SETTINGS,
-  outputSize, videoBitrate, estimateSize, reconcile, audioCodecFor, detectCapabilities, renderStill,
+  outputSize, videoBitrate, estimateSize, reconcile, supportedQualityModes, audioCodecFor, detectCapabilities, renderStill,
   describeError, formatBytes, safeFileName, WAV_MAX_US, WAV_TOO_LONG,
 } from '../engine/exporter.js';
 import { isNativeFfmpegAvailable, detectFfmpegCapabilities } from '../engine/ffmpeg-exporter.js';
@@ -75,6 +75,13 @@ export function openExportDialog(ctx) {
   let results = [];
   let state = 'settings';
   const urls = [];
+
+  function releaseResources() {
+    for (const u of urls) URL.revokeObjectURL(u);
+    urls.length = 0;
+    for (const r of results) r.release?.();
+    results = [];
+  }
 
   /* Still frame ---------------------------------------------------------- */
   const stillController = new AbortController();
@@ -338,10 +345,7 @@ export function openExportDialog(ctx) {
     onClose: () => {
       stillController.abort();
       controller?.abort();
-      setTimeout(() => {
-        for (const u of urls) URL.revokeObjectURL(u);
-        for (const r of results) r.release?.();
-      }, 60_000);
+      releaseResources();
     },
   });
   const titleEl = dlg.el.querySelector('.dialog-title');
@@ -364,34 +368,60 @@ export function openExportDialog(ctx) {
     const formatList = Object.entries(CONTAINERS).filter(([, c]) => !caps || c.video.some((v) => caps.video.includes(v))).map(([k, c]) => ({ value: k, label: c.label }));
     const audioList = Object.entries(AUDIO_FORMATS).filter(([k]) => !caps || caps.audioFormats.includes(k)).map(([k, f]) => ({ value: k, label: f.label }));
     if (caps) s = reconcile(s, caps);
+    const allowedModes = supportedQualityModes(caps);
+    const qualityModeList = allowedModes
+      ? QUALITY_MODES.filter((m) => allowedModes.includes(m.value))
+      : QUALITY_MODES;
+    const isProres = s.codec === 'prores' || s.codec === 'prores_hq';
+    const mode = s.qualityMode || 'bitrate';
     codec.setOptions(codecList.length ? codecList : VIDEO_CODECS, s.codec);
     format.setOptions(formatList, s.format);
     audioFormat.setOptions(audioList, s.audioFormat);
+    qualityMode.setOptions(qualityModeList.length ? qualityModeList : QUALITY_MODES, s.qualityMode);
     res.set(s.resolution);
     fps.set(s.fps);
     qualityMode.set(s.qualityMode);
+    qualityMode.row.hidden = isProres;
     crfInput.value = String(s.crf ?? 20);
     setCrfPct();
     crfNum.textContent = `CRF ${s.crf ?? 20}`;
-    crfRow.hidden = s.qualityMode !== 'crf';
-    bitrate.row.hidden = s.qualityMode !== 'bitrate';
+    crfRow.hidden = isProres || mode !== 'crf';
+    bitrate.row.hidden = isProres || mode !== 'bitrate';
     bitrate.set(s.bitrate);
-    customRow.hidden = s.qualityMode !== 'bitrate' || s.bitrate !== 'custom';
+    customRow.hidden = isProres || mode !== 'bitrate' || s.bitrate !== 'custom';
     speedPreset.set(s.speedPreset);
     bitDepth.set(s.bitDepth);
+    bitDepth.el.disabled = isProres;
     encoderBackend.set(s.encoderBackend);
     presetButtons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.preset === s.preset)));
-    const bps = videoBitrate({ ...size, fps: s.fps, codec: s.codec, level: s.bitrate, customMbps: s.customMbps });
+    const bps = videoBitrate({
+      ...size,
+      fps: s.fps,
+      codec: s.codec,
+      level: s.bitrate,
+      customMbps: s.customMbps,
+      qualityMode: mode,
+      crf: s.crf,
+      bitDepth: s.bitDepth,
+    });
     customNum.textContent = `${s.customMbps} Mbps`;
     bitrate.el.title = `${(bps / 1e6).toFixed(1)} Mbps`;
     const codecLabel = VIDEO_CODECS.find((c) => c.value === s.codec)?.label;
+    const bitPrefix = Number(s.bitDepth) === 10 ? '10-bit, ' : '';
+    const rateLabel = isProres
+      ? `10-bit, about ${(bps / 1e6).toFixed(1)} Mbps`
+      : mode === 'lossless'
+        ? `${bitPrefix}lossless (~${(bps / 1e6).toFixed(1)} Mbps)`
+        : mode === 'crf'
+          ? `${bitPrefix}CRF ${s.crf ?? 20} (~${(bps / 1e6).toFixed(1)} Mbps)`
+          : `${bitPrefix}about ${(bps / 1e6).toFixed(1)} Mbps`;
     // The container's sound codecs may not be encodable here (MOV needs AAC).
     const sound = hasSound();
     const noSound = Boolean(s.video && s.includeAudio && sound && caps && !audioCodecFor(s.format, caps.audio));
     if (capsPending) codecNote.textContent = 'Checking video support for this resolution and frame rate...';
     else if (caps && !caps.video.length) codecNote.textContent = 'This browser cannot encode video. Audio export still works.';
     else if (noSound) codecNote.replaceChildren(icon('alert', 14), `This browser cannot encode sound for ${CONTAINERS[s.format].label}. Choose another format, or turn off Export audio.`);
-    else codecNote.textContent = `${size.width} x ${size.height}, ${codecLabel}, about ${(bps / 1e6).toFixed(1)} Mbps`;
+    else codecNote.textContent = `${size.width} x ${size.height}, ${codecLabel}, ${rateLabel}`;
     audioSwitch.disabled = !sound;
     audioRow.classList.toggle('disabled', !sound);
     capSection.el.hidden = !hasCaptions;
@@ -429,7 +459,7 @@ export function openExportDialog(ctx) {
     ]);
     if (id !== capsReq) return;
     wcCaps = detectedWc;
-    caps = nativeCaps || detectedWc || { video: ['avc'], audio: ['aac'], audioFormats: ['wav'] };
+    caps = nativeCaps || detectedWc || { video: ['avc'], audio: ['aac'], audioFormats: ['wav'], qualityModes: ['bitrate'] };
     capsPending = false;
     update();
   }
@@ -440,7 +470,6 @@ export function openExportDialog(ctx) {
   async function start() {
     if (state === 'running' || exportBtn.disabled) return;
     s.name = safeFileName(nameInput.value || project.name);
-    rememberExportSettings(s);
     const jobs = [];
     if (s.video) jobs.push('video');
     if (s.audio) jobs.push('audio');
@@ -451,19 +480,30 @@ export function openExportDialog(ctx) {
     const nativePaths = {};
     if (useNativeFfmpeg) {
       const bridge = getFfmpegExportBridge();
-      for (const kind of jobs) {
-        if (kind !== 'video' && kind !== 'audio' && kind !== 'gif') continue;
+      const dialogKinds = jobs.filter((kind) => kind === 'video' || kind === 'audio' || kind === 'gif');
+      let pickedCount = 0;
+      for (const kind of dialogKinds) {
         const picked = await bridge.showSaveDialog({
           kind,
           format: s.format,
           audioFormat: s.audioFormat,
           defaultName: s.name,
         });
-        if (picked?.canceled || !picked?.filePath) return;
+        if (picked?.canceled || !picked?.filePath) {
+          const msg = pickedCount > 0
+            ? `Export canceled before starting (${pickedCount} of ${dialogKinds.length} save locations chosen).`
+            : 'Export canceled.';
+          footerInfo.replaceChildren(h('span.export-cancel-note', { role: 'status' }, msg));
+          announce(msg);
+          return;
+        }
         nativePaths[kind] = picked.filePath;
+        pickedCount += 1;
       }
     }
 
+    rememberExportSettings(s);
+    releaseResources();
     state = 'running';
     controller = new AbortController();
     body.replaceChildren(pv.el);

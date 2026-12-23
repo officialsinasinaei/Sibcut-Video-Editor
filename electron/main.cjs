@@ -579,8 +579,59 @@ function createMainWindow() {
   return win;
 }
 
+const ALLOWED_SHELL_OPEN_EXTS = new Set([
+  '.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi',
+  '.wav', '.m4a', '.mp3', '.ogg', '.flac', '.aac',
+  '.gif', '.png', '.jpg', '.jpeg', '.webp',
+  '.srt', '.vtt', '.ass', '.sibcut',
+]);
+
+async function validateExistingAbsoluteFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath || filePath.includes('\0') || !path.isAbsolute(filePath)) {
+    return { ok: false, error: 'Path must be a valid absolute file path.' };
+  }
+  const resolved = path.resolve(filePath);
+  try {
+    const st = await fs.promises.stat(resolved);
+    if (!st.isFile()) return { ok: false, error: 'Target path is not a file.' };
+    return { ok: true, resolved };
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { ok: false, error: 'File does not exist.' };
+    }
+    return { ok: false, error: err?.message || 'Unable to access file.' };
+  }
+}
+
 function registerIpcHandlers() {
   const windowFrom = (event) => BrowserWindow.fromWebContents(event.sender);
+
+  ipcMain.handle('sibcut:shell-show-item-in-folder', async (_event, filePath) => {
+    const check = await validateExistingAbsoluteFile(filePath);
+    if (!check.ok) return { ok: false, error: check.error };
+    try {
+      shell.showItemInFolder(check.resolved);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  });
+
+  ipcMain.handle('sibcut:shell-open-path', async (_event, filePath) => {
+    const check = await validateExistingAbsoluteFile(filePath);
+    if (!check.ok) return { ok: false, error: check.error };
+    const ext = path.extname(check.resolved).toLowerCase();
+    if (!ALLOWED_SHELL_OPEN_EXTS.has(ext)) {
+      return { ok: false, error: `Opening ${ext || 'this file type'} files is not allowed.` };
+    }
+    try {
+      const openError = await shell.openPath(check.resolved);
+      if (openError) return { ok: false, error: openError };
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  });
 
   ipcMain.handle('sibcut:window-minimize', (event) => {
     windowFrom(event)?.minimize();

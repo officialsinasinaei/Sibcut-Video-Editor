@@ -780,3 +780,219 @@ describe('preset-first export UX and Advanced controls', () => {
     }
   });
 });
+
+describe('Wave 2 export dialog regressions', () => {
+  it('shows CRF, lossless, 10-bit, and ProRes in codecNote and clears stale preset on WebCodecs fallback', async () => {
+    detectCapabilities.mockResolvedValue({
+      video: ['avc', 'hevc', 'prores', 'prores_hq'],
+      audio: ['aac', 'opus'],
+      audioFormats: ['wav', 'm4a', 'ogg'],
+      tenBitCodecs: ['hevc', 'prores', 'prores_hq'],
+    });
+    const p = createProject({ name: 'Notes' });
+    p.settings.width = 1920;
+    p.settings.height = 1080;
+    p.settings.fps = 30;
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 60 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+    const d = openExportDialog(ctxWith(p));
+    try {
+      await flush();
+      const note = () => d.el.querySelector('.export-codec-note').textContent;
+      const preset = (id) => d.el.querySelector(`.export-preset[data-preset="${id}"]`);
+      const selectByVal = (val) => [...d.el.querySelectorAll('select')].find((s) => [...s.options].some((o) => o.value === val));
+
+      preset('high_quality_4k').click();
+      await flush();
+      expect(note()).toMatch(/CRF 18/);
+
+      const qm = selectByVal('lossless');
+      qm.value = 'lossless';
+      qm.dispatchEvent(new Event('change'));
+      expect(note()).toMatch(/lossless/i);
+
+      preset('pro_master').click();
+      await flush();
+      expect(note()).toMatch(/ProRes 422/);
+      expect(note()).toMatch(/10-bit/);
+      expect(d.el.querySelector('.export-footer-info').textContent).toMatch(/GB/);
+
+      // Now simulate fallback to WebCodecs-only caps -> CRF and preset clear.
+      detectCapabilities.mockResolvedValue({
+        video: ['avc'],
+        audio: ['aac'],
+        audioFormats: ['wav', 'm4a'],
+        qualityModes: ['bitrate'],
+      });
+      const fps = selectByVal('60');
+      fps.value = '60';
+      fps.dispatchEvent(new Event('change'));
+      await flush();
+      expect([...d.el.querySelectorAll('.export-preset')].some((b) => b.getAttribute('aria-pressed') === 'true')).toBe(false);
+      expect(note()).not.toMatch(/ProRes|CRF|lossless/i);
+    } finally {
+      detectCapabilities.mockImplementation(async () => ({ video: ['avc', 'vp9'], audio: ['aac', 'opus'], audioFormats: ['wav', 'm4a', 'ogg'] }));
+      d.close();
+    }
+  });
+
+  it('shows visible fallback reason and monotonic progress with Mixing audio phase', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage() {} });
+    const p = createProject({ name: 'FallbackUI' });
+    p.settings.fps = 30;
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 2 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+
+    let finish;
+    exportHybrid.mockImplementationOnce(async (_proj, _lib, _s, opts) => {
+      opts.onFallback?.({ from: 'webcodecs', to: 'ffmpeg_sw', reason: 'NVENC unavailable' });
+      opts.onProgress?.({ phase: 'audio', done: 48000, total: 96000, fraction: 0.12, elapsed: 0.5, remaining: 3.5 });
+      expect(d.el.querySelector('.export-fallback-note').textContent).toContain('NVENC unavailable');
+      expect(d.el.querySelector('.export-fallback-note').hidden).toBe(false);
+      expect(d.el.textContent).toContain('Mixing audio');
+      expect(d.el.querySelector('.export-bar-fill').style.width).toBe('12%');
+      // Out-of-order lower fraction must not rewind the bar.
+      opts.onProgress?.({ phase: 'video', done: 1, total: 60, fraction: 0.05, elapsed: 0.6, remaining: 3.0, fps: 10 });
+      expect(d.el.querySelector('.export-bar-fill').style.width).toBe('12%');
+      return await new Promise((r) => { finish = r; });
+    });
+
+    const d = openExportDialog(ctxWith(p));
+    try {
+      await flush();
+      [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export').click();
+      await flush();
+      finish({ kind: 'video', filePath: 'C:/exports/FallbackUI.mp4', fileName: 'FallbackUI.mp4', width: 1920, height: 1080, duration: 2 * US, elapsed: 1, fps: 60, backend: 'ffmpeg_sw', encoder: 'libx264' });
+      await flush();
+      expect(d.el.querySelector('.export-done .export-fallback-note').textContent).toContain('NVENC unavailable');
+    } finally {
+      exportHybrid.mockReset();
+      d.close();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('renders Show in Explorer and Open file buttons for saved desktop files and displays errors', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage() {} });
+    const showItemInFolder = vi.fn(async () => ({ ok: true }));
+    const openPath = vi.fn(async () => ({ ok: false, error: 'No associated app.' }));
+    window.sibcutDesktop = {
+      isDesktop: true,
+      ffmpegExport: { showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:/exports/Clip.mp4' })) },
+      shell: { showItemInFolder, openPath },
+    };
+    isNativeFfmpegAvailable.mockReturnValue(true);
+    detectFfmpegCapabilities.mockResolvedValue({ video: ['avc'], audio: ['aac'], audioFormats: ['wav'], hardware: [] });
+    exportHybrid.mockResolvedValueOnce({
+      kind: 'video',
+      filePath: 'C:/exports/Clip.mp4',
+      size: 1024,
+      fileName: 'Clip.mp4',
+      width: 1920,
+      height: 1080,
+      duration: 2 * US,
+      elapsed: 1,
+      fps: 30,
+      backend: 'ffmpeg_sw',
+      encoder: 'libx264',
+    });
+
+    const p = createProject({ name: 'Clip' });
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 2 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+    const d = openExportDialog(ctxWith(p));
+    try {
+      await flush();
+      [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export').click();
+      await flush();
+      await flush();
+      const showBtn = [...d.el.querySelectorAll('button')].find((b) => b.textContent.includes('Show in Explorer'));
+      const openBtn = [...d.el.querySelectorAll('button')].find((b) => b.textContent.includes('Open file'));
+      expect(showBtn).toBeTruthy();
+      expect(openBtn).toBeTruthy();
+      showBtn.click();
+      await flush();
+      expect(showItemInFolder).toHaveBeenCalledWith('C:/exports/Clip.mp4');
+      openBtn.click();
+      await flush();
+      expect(openPath).toHaveBeenCalledWith('C:/exports/Clip.mp4');
+      expect(d.el.querySelector('.export-file-status').textContent).toContain('No associated app.');
+    } finally {
+      delete window.sibcutDesktop;
+      isNativeFfmpegAvailable.mockReturnValue(false);
+      detectFfmpegCapabilities.mockResolvedValue(null);
+      exportHybrid.mockReset();
+      d.close();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('revokes object URLs and releases results immediately on close without waiting 60s', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage() {} });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-export-url');
+    const release = vi.fn();
+    exportHybrid.mockResolvedValueOnce({
+      kind: 'video',
+      blob: new Blob(['mp4']),
+      fileName: 'Now.mp4',
+      width: 1920,
+      height: 1080,
+      duration: 2 * US,
+      elapsed: 1,
+      release,
+    });
+    const p = createProject({ name: 'Now' });
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 2 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+    const d = openExportDialog(ctxWith(p));
+    try {
+      await flush();
+      [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export').click();
+      await flush();
+      await flush();
+      expect(createSpy).toHaveBeenCalled();
+      d.close();
+      expect(revokeSpy).toHaveBeenCalledWith('blob:mock-export-url');
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      exportHybrid.mockReset();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('does not persist export settings when save dialog is canceled and reports multi-file cancel', async () => {
+    const showSaveDialog = vi.fn()
+      .mockResolvedValueOnce({ canceled: false, filePath: 'C:/exports/Multi.mp4' })
+      .mockResolvedValueOnce({ canceled: true });
+    window.sibcutDesktop = { isDesktop: true, ffmpegExport: { showSaveDialog } };
+    isNativeFfmpegAvailable.mockReturnValue(true);
+    detectFfmpegCapabilities.mockResolvedValue({ video: ['avc'], audio: ['aac'], audioFormats: ['wav'], hardware: [] });
+    setPref('exportSettings', null);
+
+    const p = createProject({ name: 'Multi' });
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: 2 * US }));
+    p.assets.a = { id: 'a', kind: 'image', width: 1920, height: 1080 };
+    const d = openExportDialog(ctxWith(p));
+    try {
+      await flush();
+      const audioCheck = [...d.el.querySelectorAll('.export-section')]
+        .find((x) => x.querySelector('.export-section-title').textContent === 'Audio file')
+        .querySelector('.export-check');
+      audioCheck.click();
+      [...d.el.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Export').click();
+      await flush();
+      await flush();
+      expect(showSaveDialog).toHaveBeenCalledTimes(2);
+      expect(prefs().exportSettings).toBeNull();
+      expect(d.el.querySelector('.export-cancel-note').textContent).toMatch(/1 of 2 save locations chosen/i);
+    } finally {
+      delete window.sibcutDesktop;
+      isNativeFfmpegAvailable.mockReturnValue(false);
+      detectFfmpegCapabilities.mockResolvedValue(null);
+      setPref('exportSettings', null);
+      d.close();
+    }
+  });
+});
