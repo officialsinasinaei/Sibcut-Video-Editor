@@ -1,8 +1,8 @@
 /**
  * Pure geometry behind the face tools (engine/face-render.js): steadying
- * landmarks from frame to frame, the warp handles of face shape, the region
- * masks of the skin fixes, and the spot test of blemish clearing (mirrored
- * by LAYER_FS, see clearSpots there).
+ * landmarks from frame to frame (per-landmark One-Euro smoothing), the warp
+ * handles of face shape, the region masks of the skin fixes, and the spot
+ * test of blemish clearing (mirrored by LAYER_FS, see clearSpots there).
  *
  * Faces are Float32Arrays of x, y pairs in source pixels (y down), indexed
  * like the face landmarker's mesh. "A" is the eye, brow and side on the left
@@ -48,6 +48,34 @@ export const smoothstep = (a, b, x) => {
   return t * t * (3 - 2 * t);
 };
 
+/** Reusable scratch buffers for mask rasterization and blurring (single-threaded synchronous). */
+let _rowBuf = new Float32Array(512);
+const _xsBuf = [];
+let _blurLine = new Float32Array(512);
+let _fmCh = [new Float32Array(1024), new Float32Array(1024), new Float32Array(1024), new Float32Array(1024)];
+
+function ensureRowBuf(w) {
+  if (_rowBuf.length < w) _rowBuf = new Float32Array(w * 2);
+  return _rowBuf;
+}
+
+function ensureBlurLine(n) {
+  if (_blurLine.length < n) _blurLine = new Float32Array(n * 2);
+  return _blurLine;
+}
+
+export function ensureScratchChannels(pool, count, len) {
+  while (pool.length < count) pool.push(new Float32Array(len));
+  const views = [];
+  for (let i = 0; i < count; i++) {
+    if (pool[i].length < len) pool[i] = new Float32Array(len);
+    const v = pool[i].subarray(0, len);
+    v.fill(0);
+    views.push(v);
+  }
+  return views;
+}
+
 /** Width (cheek to cheek, px) of a face. */
 export const faceWidth = (pts) => dist(P(pts, LM.sideA), P(pts, LM.sideB)) || 1;
 
@@ -65,14 +93,42 @@ export function faceCenter(pts) {
 
 /**
  * Axes of a face: ux across it (toward side B), uy down it (toward the
- * chin), plus its width, height and center, all in source pixels.
+ * chin), plus its width, height, center, and rough 3D head-pose yaw/pitch
+ * estimates (radians), all in source pixels.
  */
-export function faceFrame(pts) {
+export function faceFrame(pts, pose = null) {
   const a = P(pts, LM.sideA);
   const b = P(pts, LM.sideB);
   const width = dist(a, b) || 1;
   const ux = [(b[0] - a[0]) / width, (b[1] - a[1]) / width];
-  return { ux, uy: [-ux[1], ux[0]], width, height: dist(P(pts, LM.top), P(pts, LM.chin)) || width, center: faceCenter(pts) };
+  const uy = [-ux[1], ux[0]];
+  const center = faceCenter(pts);
+  const height = dist(P(pts, LM.top), P(pts, LM.chin)) || width;
+  let yaw = 0;
+  let pitch = 0;
+  if (pose && Number.isFinite(pose.yaw)) {
+    yaw = pose.yaw;
+    pitch = Number.isFinite(pose.pitch) ? pose.pitch : 0;
+  } else {
+    const midCheek = mid(a, b);
+    const nose = P(pts, LM.noseTip);
+    const offX = (nose[0] - midCheek[0]) * ux[0] + (nose[1] - midCheek[1]) * ux[1];
+    const offY = (nose[0] - midCheek[0]) * uy[0] + (nose[1] - midCheek[1]) * uy[1];
+    yaw = clamp((offX / width) * 2.2, -1.2, 1.2);
+    pitch = clamp(((offY / height) - 0.06) * 2.0, -1.0, 1.0);
+  }
+  return { ux, uy, width, height, center, yaw, pitch };
+}
+
+/**
+ * Eye openness (0 closed/blinking .. 1 wide open). Prefers MediaPipe blink
+ * blendshape score when supplied, falling back to geometric Eye Aspect Ratio.
+ */
+export function eyeOpenness(pts, ids, blinkScore = null) {
+  if (Number.isFinite(blinkScore)) return 1 - smoothstep(0.45, 0.85, blinkScore);
+  const w = dist(P(pts, ids[0]), P(pts, ids[8])) || 1;
+  const h = dist(P(pts, ids[4]), P(pts, ids[12]));
+  return smoothstep(0.08, 0.22, h / w);
 }
 
 /* Steadying ------------------------------------------------------------------ */
@@ -110,47 +166,83 @@ export function matchNearest(prev, next, center, reach) {
 export const matchFaces = (prev, next) => matchNearest(prev, next, faceCenter, (f) => faceWidth(f) * 0.5);
 
 /**
- * Points of the new frame, steadied against the last one. Every point
- * moves part of the way to where the model now puts it; the step grows with
- * how fast the points as a whole move (in sizes per second, size being the
- * width of the face or body), so a turning head is followed at once while
- * the model's frame-to-frame jitter on a still subject is averaged away. A
- * jump (no previous points, a different point count, or no time between)
- * takes the new points as they are.
+ * Per-landmark One-Euro adaptive smoothing. Each landmark computes its own
+ * speed (in `size` units per second), so blinking eyes or speaking lips
+ * respond immediately while still forehead/cheeks/jaw stay rock steady.
+ * Passing `vel` (a Float32Array of length next.length / 2) persists the
+ * low-pass filtered derivative across frames.
  */
-export function smoothPoints(prev, next, dt, size, { minHz = 1.2, gain = 9, still = 0.1 } = {}) {
-  if (!prev || prev.length !== next.length || !(dt > 0) || dt > 0.25) return Float32Array.from(next);
-  const n = next.length / 2;
-  let moved = 0;
-  for (let i = 0; i < next.length; i += 2) moved += Math.hypot(next[i] - prev[i], next[i + 1] - prev[i + 1]);
-  // The model's own jitter reads as a little motion; below `still` the subject counts as still.
-  const speed = Math.max(0, moved / n / (size || 1) / dt - still);
-  const hz = minHz + gain * speed;
-  const tau = 1 / (2 * Math.PI * hz);
-  const k = 1 / (1 + tau / dt);
+export function smoothPoints(prev, next, dt, size, { minHz = 1.2, gain = 9, still = 0.1, dHz = 1.0, vel = null } = {}) {
+  if (!prev || prev.length !== next.length || !(dt > 0) || dt > 0.25) {
+    if (vel) vel.fill(0);
+    return Float32Array.from(next);
+  }
+  const n = next.length >> 1;
+  const invSizeDt = 1 / ((size || 1) * dt);
+  const dTau = 1 / (2 * Math.PI * dHz);
+  const kd = 1 / (1 + dTau / dt);
   const out = new Float32Array(next.length);
-  for (let i = 0; i < next.length; i++) out[i] = prev[i] + (next[i] - prev[i]) * k;
+  for (let i = 0; i < n; i++) {
+    const ix = i * 2;
+    const iy = ix + 1;
+    const dx = next[ix] - prev[ix];
+    const dy = next[iy] - prev[iy];
+    const rawSpeed = Math.hypot(dx, dy) * invSizeDt;
+    let filtSpeed = rawSpeed;
+    if (vel && vel.length === n) {
+      filtSpeed = vel[i] + (rawSpeed - vel[i]) * kd;
+      vel[i] = filtSpeed;
+    }
+    const speed = Math.max(0, filtSpeed - still);
+    const hz = minHz + gain * speed;
+    const tau = 1 / (2 * Math.PI * hz);
+    const k = 1 / (1 + tau / dt);
+    out[ix] = prev[ix] + dx * k;
+    out[iy] = prev[iy] + dy * k;
+  }
   return out;
 }
 
 /** Face landmarks of the new frame, steadied against the last one (see smoothPoints). */
 export const smoothLandmarks = (prev, next, dt, opts) => smoothPoints(prev, next, dt, faceWidth(next), opts);
 
-/** How long (seconds) a face the model briefly lost is kept in place. */
+/** How long (seconds) a face the model briefly lost is kept in place (forward playback only). */
 export const FACE_HOLD = 0.3;
 
 /**
  * Faces to draw this frame from the faces of the last one (tracks: { pts,
- * seen }) and what the model found now. Matched faces are steadied, new
- * faces start fresh, and a face missing for less than FACE_HOLD stays where
- * it was so a single missed detection does not make the warp pop.
+ * seen, vel?, meta? }) and what the model found now. Matched faces are
+ * steadied with per-landmark One-Euro filtering; new faces start fresh.
+ * Backward scrubs never hold future tracks.
  */
-export function trackFaces(tracks, detected, sec, dt) {
+export function trackFaces(tracks, detected, sec, dt, metas = null) {
   const prev = tracks || [];
   const match = matchFaces(prev.map((t) => t.pts), detected);
-  const out = detected.map((pts, i) => ({ pts: match[i] >= 0 ? smoothLandmarks(prev[match[i]].pts, pts, dt) : Float32Array.from(pts), seen: sec }));
+  const out = detected.map((pts, i) => {
+    const j = match[i];
+    const meta = metas ? metas[i] || null : null;
+    if (j >= 0 && dt > 0 && dt <= 0.25) {
+      const pTrack = prev[j];
+      const vel = pTrack.vel && pTrack.vel.length === pts.length >> 1
+        ? Float32Array.from(pTrack.vel)
+        : new Float32Array(pts.length >> 1);
+      return {
+        pts: smoothLandmarks(pTrack.pts, pts, dt, { vel }),
+        vel,
+        meta,
+        seen: sec,
+      };
+    }
+    return {
+      pts: Float32Array.from(pts),
+      vel: new Float32Array(pts.length >> 1),
+      meta,
+      seen: sec,
+    };
+  });
   prev.forEach((t, j) => {
-    if (!match.includes(j) && Math.abs(sec - t.seen) < FACE_HOLD) out.push(t);
+    // Only hold briefly missed tracks forward in time (never hold future faces on backward scrub).
+    if (!match.includes(j) && sec >= t.seen && (sec - t.seen) < FACE_HOLD) out.push(t);
   });
   return out;
 }
@@ -170,41 +262,44 @@ export const handleWeight = (r2) => (r2 >= 1 ? 0 : (1 - r2) * (1 - r2));
 
 /**
  * Warp handles for one face. amounts: slim, eyes, nose, smile, chin, each
- * -1..1 (0 leaves that part alone).
+ * -1..1 (0 leaves that part alone). Tightened falloffs protect adjacent
+ * glasses and straight background lines from bending.
  */
-export function faceHandles(pts, amounts) {
-  const { ux, uy, width: fw } = faceFrame(pts);
+export function faceHandles(pts, amounts, meta = null) {
+  const { ux, uy, width: fw, yaw } = faceFrame(pts, meta);
+  // Attenuate symmetric face-shape warps smoothly on extreme profiles.
+  const poseFade = 1 - smoothstep(0.65, 1.1, Math.abs(yaw)) * 0.45;
   const out = [];
   const along = (v, k) => [v[0] * k, v[1] * k];
   const { slim = 0, eyes = 0, nose = 0, smile = 0, chin = 0 } = amounts;
   if (slim) {
     // Cheeks and jaw move toward the middle, most at the jaw corner.
-    const weights = [0.45, 0.8, 1, 0.75];
-    const r = fw * 0.3;
-    const k = slim * fw * 0.06;
+    const weights = [0.42, 0.78, 1.0, 0.72];
+    const r = fw * 0.27;
+    const k = slim * fw * 0.056 * poseFade;
     LM.jawA.forEach((i, n) => out.push(circle(P(pts, i), r, along(ux, k * weights[n]))));
     LM.jawB.forEach((i, n) => out.push(circle(P(pts, i), r, along(ux, -k * weights[n]))));
   }
   if (eyes) {
     for (const [iris, a, b] of [[LM.irisA, 33, 133], [LM.irisB, 263, 362]]) {
       const ew = dist(P(pts, a), P(pts, b)) || fw * 0.2;
-      out.push(ellipse(P(pts, iris), ux, ew * 0.95, uy, ew * 0.75, [0, 0], eyes * 0.27));
+      out.push(ellipse(P(pts, iris), ux, ew * 0.9, uy, ew * 0.72, [0, 0], eyes * 0.26));
     }
   }
   if (nose) {
     const a = P(pts, LM.alaA);
     const b = P(pts, LM.alaB);
     const nw = dist(a, b) || fw * 0.25;
-    const r = nw * 0.5;
-    const k = nose * nw * 0.14;
+    const r = nw * 0.48;
+    const k = nose * nw * 0.14 * poseFade;
     out.push(circle(a, r, along(ux, k)), circle(b, r, along(ux, -k)));
-    out.push(circle(P(pts, LM.wingA), r * 0.9, along(ux, k * 0.6)), circle(P(pts, LM.wingB), r * 0.9, along(ux, -k * 0.6)));
+    out.push(circle(P(pts, LM.wingA), r * 0.88, along(ux, k * 0.58)), circle(P(pts, LM.wingB), r * 0.88, along(ux, -k * 0.58)));
   }
   if (smile) {
     const a = P(pts, LM.mouthA);
     const b = P(pts, LM.mouthB);
     const mw = dist(a, b) || fw * 0.35;
-    const r = mw * 0.34;
+    const r = mw * 0.33;
     const up = smile * mw * 0.1;
     const outw = smile * mw * 0.02;
     out.push(circle(a, r, [-uy[0] * up - ux[0] * outw, -uy[1] * up - ux[1] * outw]));
@@ -213,28 +308,32 @@ export function faceHandles(pts, amounts) {
   if (chin) {
     const c = P(pts, LM.chin);
     const reach = dist(c, P(pts, LM.lowerLip)) || fw * 0.2;
-    out.push(ellipse(c, ux, fw * 0.36, uy, reach * 1.3, along(uy, chin * reach * 0.38)));
+    out.push(ellipse(c, ux, fw * 0.33, uy, reach * 1.25, along(uy, chin * reach * 0.36 * poseFade)));
   }
   return out;
 }
 
 /**
  * The warp of a frame: handles of the chosen faces ('all' or 'largest') in
- * face groups, each with a bounding circle (cx, cy, reach) and its handle
- * range, so the shader can skip faces far from a pixel.
+ * face groups, capped at `maxFaces` (matching LAYER_FS's u_warpFace[3]) by
+ * picking the largest faces first, each with a bounding circle (cx, cy, reach)
+ * and its handle range so the shader can skip faces far from a pixel.
  */
-export function warpPlan(faces, amounts, which = 'all') {
-  let list = faces || [];
-  if (which === 'largest' && list.length > 1) list = [list.reduce((a, b) => (faceWidth(b) > faceWidth(a) ? b : a))];
+export function warpPlan(faces, amounts, which = 'all', maxFaces = 3, metas = null) {
+  let pairs = (faces || []).map((pts, i) => ({ pts, meta: metas ? metas[i] || null : null, w: faceWidth(pts) }));
+  if (which === 'largest' && pairs.length > 1) {
+    pairs = [pairs.reduce((a, b) => (b.w > a.w ? b : a))];
+  } else if (pairs.length > maxFaces) {
+    pairs = pairs.slice().sort((a, b) => b.w - a.w).slice(0, maxFaces);
+  }
   const handles = [];
   const groups = [];
-  for (const pts of list) {
-    const hs = faceHandles(pts, amounts);
+  for (const { pts, meta } of pairs) {
+    const hs = faceHandles(pts, amounts, meta);
     if (!hs.length) continue;
     const center = faceCenter(pts);
     let reach = 0;
     for (const h of hs) {
-      // The largest radius of the ellipse is 1 / the smallest singular value of m; bound it by the row norms.
       const ra = 1 / Math.min(Math.hypot(h.m[0], h.m[1]), Math.hypot(h.m[2], h.m[3]));
       reach = Math.max(reach, dist(center, h.c) + ra);
     }
@@ -279,7 +378,7 @@ export function packHandles(handles) {
  * Antialiased polygon coverage (even-odd, four sub-rows per pixel, exact
  * along each row) written into buf (w x h, 0..1): mode 'add' keeps the
  * larger value, 'cut' removes the polygon. poly: flat x, y pairs in buffer
- * pixels.
+ * pixels. Reuses scratch buffers to eliminate per-polygon allocations.
  */
 export function fillPolygon(buf, w, h, poly, mode = 'add') {
   const n = poly.length / 2;
@@ -287,13 +386,13 @@ export function fillPolygon(buf, w, h, poly, mode = 'add') {
   let y0 = Infinity;
   let y1 = -Infinity;
   for (let i = 1; i < poly.length; i += 2) {
-    y0 = Math.min(y0, poly[i]);
-    y1 = Math.max(y1, poly[i]);
+    if (poly[i] < y0) y0 = poly[i];
+    if (poly[i] > y1) y1 = poly[i];
   }
   const ja = clamp(Math.floor(y0), 0, h);
   const jb = clamp(Math.ceil(y1), 0, h);
-  const row = new Float32Array(w);
-  const xs = [];
+  const row = ensureRowBuf(w);
+  const xs = _xsBuf;
   for (let j = ja; j < jb; j++) {
     let lo = w;
     let hi = -1;
@@ -316,15 +415,15 @@ export function fillPolygon(buf, w, h, poly, mode = 'add') {
         if (xb <= xa) continue;
         const ia = Math.floor(xa);
         const ib = Math.min(w - 1, Math.floor(xb));
-        lo = Math.min(lo, ia);
-        hi = Math.max(hi, ib);
+        if (ia < lo) lo = ia;
+        if (ib > hi) hi = ib;
         for (let i = ia; i <= ib; i++) row[i] += (Math.min(xb, i + 1) - Math.max(xa, i)) * 0.25;
       }
     }
     if (hi < lo) continue;
     const o = j * w;
     for (let i = lo; i <= hi; i++) {
-      const v = Math.min(1, row[i]);
+      const v = row[i] > 1 ? 1 : row[i];
       row[i] = 0;
       if (mode === 'cut') buf[o + i] *= 1 - v;
       else if (v > buf[o + i]) buf[o + i] = v;
@@ -347,7 +446,7 @@ export function blurMask(buf, w, h, r, box = null) {
   const x1 = box ? clamp(Math.ceil(box[2]) + reach, 0, w) : w;
   const y1 = box ? clamp(Math.ceil(box[3]) + reach, 0, h) : h;
   if (x1 <= x0 || y1 <= y0) return buf;
-  const line = new Float32Array(Math.max(w, h) + 2 * r);
+  const line = ensureBlurLine(Math.max(w, h) + 2 * r);
   const norm = 1 / (2 * r + 1);
   // One line (len samples, stride apart from base) through a running sum, edges held.
   const pass = (base, len, stride) => {
@@ -453,13 +552,27 @@ export function faceRegions(pts) {
 }
 
 /**
+ * Adaptive mask side length: gives each face sufficient resolution even in
+ * wide multi-person shots instead of crushing 3 faces into a single 384px rect.
+ */
+export function adaptiveMaskSide(faces) {
+  if (!faces?.length || faces.length === 1) return 384;
+  const b = bounds(faces.map((pts) => LM.oval.flatMap((i) => P(pts, i))));
+  const span = Math.max(b[2] - b[0], b[3] - b[1], 1);
+  const minFw = Math.max(1, Math.min(...faces.map(faceWidth)));
+  // Aim for ~160px per smallest face, capped at 1024px to keep VRAM/CPU fast.
+  return clamp(Math.ceil((span / minFw) * 160), 384, 1024);
+}
+
+/**
  * Where region masks for the faces of a frame sit: rect = [x, y, w, h] of
  * the source around the face ovals (padded), drawn at width x height with
  * to(poly) mapping source polygons into it and k its scale. null without
  * faces or when they are off the picture.
  */
-export function maskFrame(faces, srcW, srcH, maxSide = 384) {
+export function maskFrame(faces, srcW, srcH, maxSide = 0) {
   if (!faces?.length) return null;
+  const cap = maxSide > 0 ? maxSide : adaptiveMaskSide(faces);
   const b = bounds(faces.map((pts) => LM.oval.flatMap((i) => P(pts, i))));
   const pad = (b[2] - b[0]) * 0.08 + 4;
   const x0 = clamp(Math.floor(b[0] - pad), 0, srcW);
@@ -467,7 +580,7 @@ export function maskFrame(faces, srcW, srcH, maxSide = 384) {
   const x1 = clamp(Math.ceil(b[2] + pad), 0, srcW);
   const y1 = clamp(Math.ceil(b[3] + pad), 0, srcH);
   if (x1 - x0 < 2 || y1 - y0 < 2) return null;
-  const k = Math.min(1, maxSide / Math.max(x1 - x0, y1 - y0));
+  const k = Math.min(1, cap / Math.max(x1 - x0, y1 - y0));
   const width = Math.max(2, Math.ceil((x1 - x0) * k));
   const height = Math.max(2, Math.ceil((y1 - y0) * k));
   const to = (poly) => poly.map((v, i) => (i % 2 ? (v - y0) * k : (v - x0) * k));
@@ -475,10 +588,19 @@ export function maskFrame(faces, srcW, srcH, maxSide = 384) {
 }
 
 /** Four 0..1 channels (w x h) as RGBA bytes. */
-export function packChannels(ch, w, h) {
-  const data = new Uint8Array(w * h * 4);
-  for (let i = 0; i < w * h; i++) {
-    for (let c = 0; c < 4; c++) data[i * 4 + c] = ch[c] ? Math.round(clamp(ch[c][i], 0, 1) * 255) : 0;
+export function packChannels(ch, w, h, out = null) {
+  const len = w * h * 4;
+  const data = out && out.length === len ? out : new Uint8Array(len);
+  const c0 = ch[0];
+  const c1 = ch[1];
+  const c2 = ch[2];
+  const c3 = ch[3];
+  for (let i = 0, n = w * h; i < n; i++) {
+    const o = i * 4;
+    data[o] = c0 ? Math.round(clamp(c0[i], 0, 1) * 255) : 0;
+    data[o + 1] = c1 ? Math.round(clamp(c1[i], 0, 1) * 255) : 0;
+    data[o + 2] = c2 ? Math.round(clamp(c2[i], 0, 1) * 255) : 0;
+    data[o + 3] = c3 ? Math.round(clamp(c3[i], 0, 1) * 255) : 0;
   }
   return data;
 }
@@ -489,12 +611,13 @@ export function packChannels(ch, w, h) {
  * spots are cleared (the face without eyes, brows, lips and nostrils), G
  * under the eyes, B the lips, A inside the mouth. null without faces.
  */
-export function faceMasks(faces, srcW, srcH, { maxSide = 384 } = {}) {
+export function faceMasks(faces, srcW, srcH, { maxSide = 0, out = null } = {}) {
   const frame = maskFrame(faces, srcW, srcH, maxSide);
   if (!frame) return null;
   const { width: w, height: h, k, to } = frame;
-  const ch = [0, 1, 2, 3].map(() => new Float32Array(w * h));
+  const ch = ensureScratchChannels(_fmCh, 4, w * h);
   const drawn = [[], [], [], []];
+  const mouthCuts = [];
   let fw = 0;
   for (const r of faces.map(faceRegions)) {
     const skin = r.skin.map(to);
@@ -509,12 +632,15 @@ export function faceMasks(faces, srcW, srcH, { maxSide = 384 } = {}) {
     fillPolygon(ch[3], w, h, mouth);
     drawn[0].push(...skin);
     drawn[1].push(...under);
-    drawn[2].push(lips);
-    drawn[3].push(mouth);
+    drawn[2].push(...lips);
+    drawn[3].push(...mouth);
+    mouthCuts.push(mouth);
     fw = Math.max(fw, r.width * k);
   }
-  [0.02, 0.035, 0.006, 0.004].forEach((f, c) => blurMask(ch[c], w, h, fw * f, bounds(drawn[c])));
-  return { rect: frame.rect, width: w, height: h, data: packChannels(ch, w, h) };
+  // Keep lips/mouth blur tighter so lip tint never bleeds onto teeth and teeth whitening stays off lips.
+  [0.02, 0.032, 0.003, 0.002].forEach((f, c) => blurMask(ch[c], w, h, fw * f, bounds(drawn[c])));
+  for (const p of mouthCuts) fillPolygon(ch[2], w, h, p, 'cut');
+  return { rect: frame.rect, width: w, height: h, data: packChannels(ch, w, h, out) };
 }
 
 /* Hair ----------------------------------------------------------------------- */
@@ -523,9 +649,11 @@ export function faceMasks(faces, srcW, srcH, { maxSide = 384 } = {}) {
  * Square (x, y, side in source pixels) around the heads of the faces, where
  * the hair model looks: from above the head to the shoulders. It moves and
  * grows in coarse steps so a steady head keeps the same square, letting the
- * matte be steadied between frames. null without faces.
+ * matte be steadied between frames. When srcW/srcH are provided, the square
+ * is clamped inside [0, srcW] x [0, srcH] so the segmenter never receives
+ * hard black out-of-frame borders. null without faces.
  */
-export function hairRegion(faces) {
+export function hairRegion(faces, srcW = 0, srcH = 0) {
   if (!faces?.length) return null;
   let x0 = Infinity;
   let y0 = Infinity;
@@ -540,11 +668,18 @@ export function hairRegion(faces) {
     y0 = Math.min(y0, cy - half);
     y1 = Math.max(y1, cy + half * 1.1);
   }
-  const side = 2 ** (Math.round(Math.log2(Math.max(8, x1 - x0, y1 - y0)) * 8) / 8);
+  let side = 2 ** (Math.round(Math.log2(Math.max(8, x1 - x0, y1 - y0)) * 8) / 8);
   const step = side / 32;
-  const cx = Math.round((x0 + x1) / 2 / step) * step;
-  const cy = Math.round((y0 + y1) / 2 / step) * step;
-  return [cx - side / 2, cy - side / 2, side, side];
+  let cx = Math.round((x0 + x1) / 2 / step) * step;
+  let cy = Math.round((y0 + y1) / 2 / step) * step;
+  let rx = cx - side / 2;
+  let ry = cy - side / 2;
+  if (srcW > 0 && srcH > 0) {
+    side = Math.min(side, srcW, srcH);
+    rx = clamp(rx, 0, Math.max(0, srcW - side));
+    ry = clamp(ry, 0, Math.max(0, srcH - side));
+  }
+  return [rx, ry, side, side];
 }
 
 /* Blemishes ------------------------------------------------------------------ */

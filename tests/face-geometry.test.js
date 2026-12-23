@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
-  LM, faceWidth, faceFrame, matchFaces, smoothLandmarks, trackFaces, FACE_HOLD, faceHandles, warpPlan, warpOffset,
-  packHandles, fillPolygon, blurMask, faceMasks, spotStrength, spotRadius, hairRegion,
+  LM, faceWidth, faceFrame, eyeOpenness, matchFaces, smoothLandmarks, trackFaces, FACE_HOLD, faceHandles, warpPlan, warpOffset,
+  packHandles, fillPolygon, blurMask, faceMasks, adaptiveMaskSide, spotStrength, spotRadius, hairRegion,
 } from '../src/engine/face-geometry.js';
-import { meanLuma } from '../src/engine/face-render.js';
+import { meanLuma, getRetouchDetection, onRetouchDetection, rawTexture } from '../src/engine/face-render.js';
 import { makeupRegions, makeupMasks } from '../src/engine/makeup-geometry.js';
 
 /** Points on an ellipse for a list of landmark ids, starting at angle a0 (degrees) and stepping by da. */
@@ -421,5 +421,117 @@ describe('makeup regions', () => {
     expect(at(m.sculpt, 500, 352, 0)).toBe(0);
     expect(at(m.color, m.rect[0] + 1, m.rect[1] + 1, 0)).toBe(0);
     expect(makeupMasks([], 100, 100)).toBeNull();
+  });
+
+  it('populates blink-gated sclera and iris channels in sculpt mask', () => {
+    const mOpen = makeupMasks([face], 1000, 1000);
+    const at = (m, x, y, c) => {
+      const mx = Math.floor(((x - m.rect[0]) * m.width) / m.rect[2]);
+      const my = Math.floor(((y - m.rect[1]) * m.height) / m.rect[3]);
+      return m.sculpt[(my * m.width + mx) * 4 + c];
+    };
+    // Center of iris A (440, 440) has iris mask (A) and no sclera mask (B) at center.
+    expect(at(mOpen, 440, 440, 3)).toBeGreaterThan(100);
+    // Outer eye corner inside opening has sclera (B).
+    expect(at(mOpen, 422, 440, 2)).toBeGreaterThan(40);
+    // Closed blink zeroes out sclera & iris and skips hard lid cut.
+    const mBlink = makeupMasks([face], 1000, 1000, { metas: [{ blinkA: 0.95, blinkB: 0.95 }] });
+    expect(at(mBlink, 440, 440, 3)).toBe(0);
+    expect(at(mBlink, 422, 440, 2)).toBe(0);
+  });
+});
+
+describe('retouch 100x regressions', () => {
+  it('clamps hairRegion to frame bounds on close-ups', () => {
+    const closeup = syntheticFace(50, 40, 2.5);
+    const r = hairRegion([closeup], 640, 480);
+    expect(r[0]).toBeGreaterThanOrEqual(0);
+    expect(r[1]).toBeGreaterThanOrEqual(0);
+    expect(r[2]).toBeLessThanOrEqual(480);
+    expect(r[3]).toBeLessThanOrEqual(480);
+    expect(r[0] + r[2]).toBeLessThanOrEqual(640);
+    expect(r[1] + r[3]).toBeLessThanOrEqual(480);
+  });
+
+  it('ignores transparent pixels in meanLuma', () => {
+    const w = 32;
+    const rgba = new Uint8ClampedArray(w * w * 4);
+    const matte = new Uint8ClampedArray(w * w);
+    for (let i = 0; i < w * w; i++) {
+      const transparent = i < (w * w) / 2;
+      rgba.set(transparent ? [0, 0, 0, 0] : [128, 128, 128, 255], i * 4);
+      matte[i] = 255;
+    }
+    expect(meanLuma(rgba, matte, w, w, w, w)).toBeCloseTo(128 / 255, 2);
+  });
+
+  it('caps warpPlan at 3 largest faces', () => {
+    const faces = [
+      syntheticFace(100, 100, 0.2),
+      syntheticFace(300, 300, 0.8),
+      syntheticFace(600, 300, 0.6),
+      syntheticFace(900, 300, 1.0),
+    ];
+    const plan = warpPlan(faces, { slim: 0.5, eyes: 0, nose: 0, smile: 0, chin: 0 }, 'all');
+    expect(plan.groups).toHaveLength(3);
+    expect(plan.groups.map((g) => Math.round(g.cx)).sort((a, b) => a - b)).toEqual([300, 600, 900]);
+  });
+
+  it('never holds future face tracks on backward scrub', () => {
+    const f = syntheticFace();
+    const tracks = trackFaces(null, [f], 1.0, 0);
+    expect(tracks).toHaveLength(1);
+    const afterBack = trackFaces(tracks, [], 0.9, -0.1);
+    expect(afterBack).toHaveLength(0);
+  });
+
+  it('computes eyeOpenness from blendshape or geometric EAR', () => {
+    const f = syntheticFace();
+    expect(eyeOpenness(f, LM.eyeA)).toBeGreaterThan(0.8);
+    expect(eyeOpenness(f, LM.eyeA, 0.95)).toBe(0);
+    expect(eyeOpenness(f, LM.eyeA, 0.1)).toBe(1);
+  });
+
+  it('scales mask resolution up for widely spaced multi-face frames', () => {
+    const faces = [syntheticFace(150, 500, 0.5), syntheticFace(1750, 500, 0.5)];
+    expect(adaptiveMaskSide(faces)).toBeGreaterThan(384);
+    expect(adaptiveMaskSide(faces)).toBeLessThanOrEqual(1024);
+  });
+
+  it('exports detection status helpers and keeps _bound2d in sync in rawTexture', () => {
+    expect(getRetouchDetection('nonexistent-clip')).toBeNull();
+    const unsub = onRetouchDetection(() => {});
+    expect(typeof unsub).toBe('function');
+    unsub();
+
+    const fakeTex = { id: 'tex-9' };
+    const comp = {
+      frame: 1,
+      textures: new Map(),
+      _bound2d: new Array(16).fill(null),
+      _activeUnit: 0,
+      _rawUpload(fn) { fn(); },
+      gl: {
+        TEXTURE0: 0,
+        TEXTURE_2D: 1,
+        TEXTURE_MIN_FILTER: 2,
+        TEXTURE_MAG_FILTER: 3,
+        TEXTURE_WRAP_S: 4,
+        TEXTURE_WRAP_T: 5,
+        CLAMP_TO_EDGE: 6,
+        LINEAR: 7,
+        RGBA: 8,
+        UNSIGNED_BYTE: 9,
+        activeTexture() {},
+        createTexture: () => fakeTex,
+        bindTexture() {},
+        texParameteri() {},
+        texImage2D() {},
+        texSubImage2D() {},
+      },
+    };
+    rawTexture(comp, 9, 'hair:clip1', 1, 2, 2, 8, 8, 9, new Uint8Array(16), 7);
+    expect(comp._bound2d[9]).toBe(fakeTex);
+    expect(comp._activeUnit).toBe(0);
   });
 });

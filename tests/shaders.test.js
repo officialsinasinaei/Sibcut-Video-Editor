@@ -86,3 +86,28 @@ describe('shader sources', () => {
     }
   });
 });
+
+describe('LAYER_FS retouch 100x uniforms & guards', () => {
+  const c = code(S.LAYER_FS);
+
+  it('declares compare/wipe, pore, eye, master, and hair shine/root uniforms', () => {
+    for (const u of [
+      'u_retouchCompare', 'u_retouchSplit', 'u_skinMasterOn', 'u_skinMaster',
+      'u_porePreserve', 'u_eyeFxOn', 'u_eyeWhiten', 'u_eyeSparkle',
+      'u_hairShine', 'u_hairRootFeather',
+    ]) {
+      expect(c).toMatch(new RegExp(`\\buniform\\s+(?:int|float)\\s+${u}\\b`));
+    }
+  });
+
+  it('gates warps and all retouch/makeup/eye/hair stages behind compare/wipe check', () => {
+    expect(c).toMatch(/u_retouchCompare\s*==\s*1/);
+    expect(c).toMatch(/u_retouchCompare\s*==\s*2\s*&&\s*v_uv\.x\s*<\s*u_retouchSplit/);
+    expect(c).toMatch(/showOrig\s*\?\s*v_uv\s*:\s*warped\(v_uv\)/);
+  });
+
+  it('removes wispy-hair crush and hard < 0.02 pre-gate', () => {
+    expect(c).not.toMatch(/texture\(u_hairTex,\s*hp\)\.r\s*<\s*0\.02/);
+    expect(c).not.toMatch(/smoothstep\(0\.35,\s*0\.85,/);
+  });
+});

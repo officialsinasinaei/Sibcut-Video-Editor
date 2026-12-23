@@ -11,12 +11,25 @@ import { lazyModel } from './lazy-model.js';
 /** Side of the square image the model looks at. */
 export const HAIR_SIZE = 512;
 
-const model = lazyModel(async () => {
-  const { ImageSegmenter } = await import('@mediapipe/tasks-vision');
+async function createSegmenter(ImageSegmenter, delegate) {
   return ImageSegmenter.createFromOptions(
     { wasmLoaderPath: loaderUrl, wasmBinaryPath: wasmUrl },
-    { baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' }, runningMode: 'IMAGE', outputConfidenceMasks: true, outputCategoryMask: false },
+    {
+      baseOptions: { modelAssetPath: modelUrl, delegate },
+      runningMode: 'IMAGE',
+      outputConfidenceMasks: true,
+      outputCategoryMask: false,
+    },
   );
+}
+
+const model = lazyModel(async () => {
+  const { ImageSegmenter } = await import('@mediapipe/tasks-vision');
+  try {
+    return await createSegmenter(ImageSegmenter, 'GPU');
+  } catch {
+    return createSegmenter(ImageSegmenter, 'CPU');
+  }
 }, 'Hair color could not start in this browser.');
 
 export const hairModelReady = (opts) => model.ready(opts);
@@ -26,9 +39,10 @@ export const onHairModelChange = (fn) => model.onChange(fn);
 
 /**
  * Hair confidence (0..255 per pixel, rows top to bottom) for an upright
- * square image, or null while not ready.
+ * square image, or null while not ready. When `out` is supplied with matching
+ * length it is filled in place to avoid per-frame allocations.
  */
-export function segmentHair(image) {
+export function segmentHair(image, out = null) {
   const m = model.instance;
   if (!m) return null;
   const res = m.segment(image);
@@ -36,9 +50,12 @@ export function segmentHair(image) {
     const mask = res.confidenceMasks?.[res.confidenceMasks.length - 1];
     if (!mask) return null;
     const f = mask.getAsFloat32Array();
-    const out = new Uint8ClampedArray(f.length);
-    for (let i = 0; i < f.length; i++) out[i] = f[i] * 255;
-    return { data: out, width: mask.width, height: mask.height };
+    const buf = out && out.length === f.length ? out : new Uint8ClampedArray(f.length);
+    for (let i = 0; i < f.length; i++) {
+      const v = f[i] * 255;
+      buf[i] = v <= 0 ? 0 : v >= 255 ? 255 : v;
+    }
+    return { data: buf, width: mask.width, height: mask.height };
   } finally {
     res.close();
   }
