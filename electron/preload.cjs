@@ -177,6 +177,9 @@ contextBridge.exposeInMainWorld('sibcutDesktop', Object.freeze({
     status: () => ipcRenderer.invoke('sibcut:models-status'),
     read: (name) => ipcRenderer.invoke('sibcut:models-read', name),
   }),
+  peaks: Object.freeze({
+    extract: (opts) => ipcRenderer.invoke('sibcut:peaks-extract', opts),
+  }),
   diskFree: (dirPath) => ipcRenderer.invoke('sibcut:disk-free', dirPath),
   ffmpegThumb: (opts) => ipcRenderer.invoke('sibcut:ffmpeg-thumb', opts),
   cutoutWarmUp: () => ipcRenderer.invoke('sibcut:cutout-warmup'),

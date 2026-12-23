@@ -40,6 +40,37 @@ export function peaks(data, buckets) {
   return peaksJS(data, Math.max(0, buckets));
 }
 
+/**
+ * Interleaved (min, max) peaks and per-bucket RMS [0..1] over mono samples.
+ * Returns `{ data: Float32Array (2 * buckets), rms: Float32Array (buckets) }`.
+ */
+export function peaksAndRms(mono, buckets) {
+  const bCount = Math.max(0, Math.floor(Number(buckets) || 0));
+  const data = new Float32Array(bCount * 2);
+  const rms = new Float32Array(bCount);
+  const len = mono?.length || 0;
+  if (bCount === 0 || len === 0) return { data, rms };
+  for (let b = 0; b < bCount; b++) {
+    const start = Math.floor((b * len) / bCount);
+    const end = Math.min(len, Math.max(start + 1, Math.floor(((b + 1) * len) / bCount)));
+    if (start >= end) continue;
+    let lo = Infinity;
+    let hi = -Infinity;
+    let sumSq = 0;
+    for (let i = start; i < end; i++) {
+      const s = mono[i];
+      if (s < lo) lo = s;
+      if (s > hi) hi = s;
+      sumSq += s * s;
+    }
+    data[b * 2] = lo;
+    data[b * 2 + 1] = hi;
+    const val = Math.sqrt(sumSq / (end - start));
+    rms[b] = val > 1 ? 1 : val > 0 ? val : 0;
+  }
+  return { data, rms };
+}
+
 /** { peak, rms } of a buffer. */
 export function levels(data) {
   let peak = 0;

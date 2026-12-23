@@ -10,7 +10,7 @@
  *               { id, partial: { index, bitmap } } for thumbs as they arrive
  */
 import { Input, BlobSource, ALL_FORMATS, CanvasSink, AudioSampleSink } from 'mediabunny';
-import { loadDsp, peaks } from '../media/dsp.js';
+import { loadDsp, peaksAndRms } from '../media/dsp.js';
 
 const cancelled = new Set();
 const inputs = new Map(); // blob -> Input (reused while the same file is busy)
@@ -61,7 +61,9 @@ async function wavePeaks(id, { blob, rate }) {
   const entry = inputFor(blob);
   try {
     const track = await entry.input.getPrimaryAudioTrack();
-    if (!track || !(await track.canDecode())) return { rate, data: new Float32Array(0), duration: 0 };
+    if (!track || !(await track.canDecode())) {
+      return { rate, data: new Float32Array(0), rms: new Float32Array(0), duration: 0 };
+    }
     // AudioSampleSink, not AudioBufferSink: AudioBuffer does not exist in workers.
     const sink = new AudioSampleSink(track);
     const chunks = [];
@@ -83,21 +85,29 @@ async function wavePeaks(id, { blob, rate }) {
         for (let i = 0; i < n; i++) mono[i] += plane[i] / chs;
       }
       const buckets = Math.max(1, Math.round((n / sample.sampleRate) * rate));
-      let p = peaks(mono, buckets);
+      let { data: p, rms: r } = peaksAndRms(mono, buckets);
       let at = Math.round(sample.timestamp * rate);
       // AAC priming packets are stamped before zero: keep only what lies after it.
       if (at < 0) {
-        p = p.subarray(Math.min(buckets, -at) * 2);
+        const skip = Math.min(buckets, -at);
+        p = p.subarray(skip * 2);
+        r = r.subarray(skip);
         at = 0;
       }
-      chunks.push({ at, p });
-      total = Math.max(total, at + p.length / 2);
+      if (r.length > 0) {
+        chunks.push({ at, p, r });
+        total = Math.max(total, at + r.length);
+      }
       duration = Math.max(duration, sample.timestamp + sample.duration);
       sample.close();
     }
     const data = new Float32Array(total * 2);
-    for (const { at, p } of chunks) data.set(p.subarray(0, Math.min(p.length, data.length - at * 2)), at * 2);
-    return { rate, data, duration };
+    const rms = new Float32Array(total);
+    for (const { at, p, r } of chunks) {
+      data.set(p.subarray(0, Math.min(p.length, data.length - at * 2)), at * 2);
+      rms.set(r.subarray(0, Math.min(r.length, rms.length - at)), at);
+    }
+    return { rate, data, rms, duration };
   } finally {
     release(blob);
   }
@@ -111,7 +121,9 @@ self.onmessage = async (e) => {
   }
   try {
     const result = msg.op === 'thumbs' ? await thumbs(msg.id, msg) : await wavePeaks(msg.id, msg);
-    const transfer = result?.data?.buffer ? [result.data.buffer] : [];
+    const transfer = [];
+    if (result?.data?.buffer) transfer.push(result.data.buffer);
+    if (result?.rms?.buffer && result.rms.buffer !== result?.data?.buffer) transfer.push(result.rms.buffer);
     self.postMessage({ id: msg.id, ok: true, result }, transfer);
   } catch (err) {
     self.postMessage({ id: msg.id, ok: false, error: String(err?.message || err) });

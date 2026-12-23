@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MediaService } from '../src/media/media-service.js';
+import { MediaService, encodePeaksBinary, decodePeaksBinary } from '../src/media/media-service.js';
+import { getDesktopPeaks, extractPeaks } from '../src/desktop/bridge.js';
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const video = { id: 'v', hash: 'video', kind: 'video', duration: 2_000_000 };
@@ -294,5 +295,188 @@ describe('image thumbnail notifications', () => {
       expect(painted.at(-1)).toBe(bitmap);
       expect(service.thumb(image, 0, 1)).toBe(bitmap);
     } finally { service.dispose(); }
+  });
+});
+
+describe('peaks binary cache format (SPK1)', () => {
+  it('round-trips valid peaks and rms accurately', () => {
+    const input = {
+      rate: 100,
+      data: Float32Array.from([-0.8, 0.9, -0.1, 0.2]),
+      rms: Float32Array.from([0.5, 0.1]),
+      duration: 2.5,
+    };
+    const bin = encodePeaksBinary(input);
+    expect(bin).toBeInstanceOf(Uint8Array);
+    expect(String.fromCharCode(...bin.slice(0, 4))).toBe('SPK1');
+    const decoded = decodePeaksBinary(bin);
+    expect(decoded.rate).toBe(100);
+    expect(decoded.duration).toBeCloseTo(2.5, 5);
+    expect([...decoded.data]).toEqual([...input.data]);
+    expect([...decoded.rms]).toEqual([...input.rms]);
+  });
+
+  it('decodes from a subarray with non-zero byteOffset', () => {
+    const bin = encodePeaksBinary({
+      rate: 50,
+      data: Float32Array.from([-0.5, 0.5]),
+      rms: Float32Array.from([0.4]),
+      duration: 0.2,
+    });
+    const padded = new Uint8Array(bin.byteLength + 5);
+    padded.set(bin, 3);
+    const decoded = decodePeaksBinary(padded.subarray(3, 3 + bin.byteLength));
+    expect(decoded?.rate).toBe(50);
+    expect(decoded?.rms[0]).toBeCloseTo(0.4, 5);
+  });
+
+  it('rejects bad magic, truncated data, and out-of-bounds headers', () => {
+    const bin = encodePeaksBinary({
+      rate: 100,
+      data: Float32Array.from([-0.5, 0.5]),
+      rms: Float32Array.from([0.4]),
+      duration: 1,
+    });
+    const badMagic = bin.slice();
+    badMagic[3] = 0x32; // SPK2
+    expect(decodePeaksBinary(badMagic)).toBeNull();
+    expect(decodePeaksBinary(bin.subarray(0, bin.byteLength - 1))).toBeNull();
+    expect(decodePeaksBinary(new Uint8Array(8))).toBeNull();
+    expect(decodePeaksBinary(null)).toBeNull();
+    const badRate = bin.slice();
+    new DataView(badRate.buffer).setUint32(4, 0, true);
+    expect(decodePeaksBinary(badRate)).toBeNull();
+    const badDur = bin.slice();
+    new DataView(badDur.buffer).setFloat32(12, -1, true);
+    expect(decodePeaksBinary(badDur)).toBeNull();
+  });
+});
+
+describe('peaks caching, status, and FFmpeg fallback', () => {
+  it('tracks peaksStatus across idle -> loading -> ready and skips hasAudio=false', async () => {
+    const made = workers();
+    const service = new MediaService({ mediaBlob: async () => new Blob(['video']) });
+    const silent = { id: 's', hash: 'silent_flag', kind: 'video', hasAudio: false };
+    expect(service.peaksStatus(silent)).toBe('empty');
+    const silentRes = await service.peaks(silent);
+    expect(silentRes.data).toHaveLength(0);
+    expect(made).toHaveLength(0);
+
+    expect(service.peaksStatus(video)).toBe('idle');
+    const pending = service.peaks(video);
+    expect(service.peaksStatus(video)).toBe('loading');
+    await flush();
+    const { id } = made[0].postMessage.mock.calls[0][0];
+    made[0].onmessage({ data: { id, ok: true, result: { rate: 100, data: new Float32Array([-0.2, 0.3]), rms: new Float32Array([0.15]), duration: 1 } } });
+    await pending;
+    expect(service.peaksStatus(video)).toBe('ready');
+    service.dispose();
+  });
+
+  it('loads peaks from desktop cache without reading media or spawning a worker', async () => {
+    const made = workers();
+    const cachedBin = encodePeaksBinary({
+      rate: 100,
+      data: Float32Array.from([-0.4, 0.6]),
+      rms: Float32Array.from([0.3]),
+      duration: 1,
+    });
+    const mediaBlob = vi.fn();
+    const storage = {
+      readBytes: vi.fn(async () => cachedBin),
+      writeBytes: vi.fn(async () => {}),
+    };
+    const service = new MediaService({ mediaBlob }, { getDesktopStorage: () => storage });
+    const res = await service.peaks(video);
+    expect(res.data[1]).toBeCloseTo(0.6, 5);
+    expect(res.rms[0]).toBeCloseTo(0.3, 5);
+    expect(storage.readBytes).toHaveBeenCalledWith('cache', 'peaks/video.bin');
+    expect(storage.writeBytes).not.toHaveBeenCalled();
+    expect(mediaBlob).not.toHaveBeenCalled();
+    expect(made).toHaveLength(0);
+    expect(service.peaksStatus(video)).toBe('ready');
+    service.dispose();
+  });
+
+  it('falls back to FFmpeg peaks when WebCodecs returns empty and persists result to cache', async () => {
+    const made = workers();
+    const desktopAsset = { ...video, hash: 'hevc_1', sourcePath: 'C:\\media\\hevc.mov' };
+    const ffResult = { rate: 100, data: Float32Array.from([-0.7, 0.7]), rms: Float32Array.from([0.5]), duration: 1 };
+    const extractPeaksFn = vi.fn(async () => ffResult);
+    const storage = {
+      readBytes: vi.fn(async () => null),
+      writeBytes: vi.fn(async () => {}),
+    };
+    const service = new MediaService(
+      { mediaBlob: async () => new Blob(['mov']) },
+      { getDesktopPeaks: () => ({ extractPeaks: extractPeaksFn }), getDesktopStorage: () => storage },
+    );
+
+    const p = service.peaks(desktopAsset);
+    await flush();
+    const { id } = made[0].postMessage.mock.calls[0][0];
+    made[0].onmessage({ data: { id, ok: true, result: { rate: 100, data: new Float32Array(0), rms: new Float32Array(0), duration: 0 } } });
+
+    const res = await p;
+    expect(extractPeaksFn).toHaveBeenCalledWith({ sourcePath: desktopAsset.sourcePath, rate: 100 });
+    expect(res).toBe(ffResult);
+    expect(service.peaksStatus(desktopAsset)).toBe('ready');
+    await flush();
+    expect(storage.writeBytes).toHaveBeenCalledWith('cache', 'peaks/hevc_1.bin', expect.any(Uint8Array));
+    service.dispose();
+  });
+
+  it('falls back to FFmpeg peaks when WebCodecs throws and caches empty markers in-memory for silent video', async () => {
+    const made = workers();
+    const silentAsset = { ...video, hash: 'vid_only', sourcePath: 'C:\\media\\silent.mp4' };
+    const extractPeaksFn = vi.fn(async () => ({ rate: 100, data: new Float32Array(0), rms: new Float32Array(0), duration: 0 }));
+    const storage = {
+      readBytes: vi.fn(async () => null),
+      writeBytes: vi.fn(async () => {}),
+    };
+    const service = new MediaService(
+      { mediaBlob: async () => new Blob(['mp4']) },
+      { getDesktopPeaks: () => ({ extractPeaks: extractPeaksFn }), getDesktopStorage: () => storage },
+    );
+
+    const p1 = service.peaks(silentAsset);
+    await flush();
+    const { id } = made[0].postMessage.mock.calls[0][0];
+    made[0].onmessage({ data: { id, ok: false, error: 'Unsupported audio codec' } });
+    const r1 = await p1;
+    expect(r1.data).toHaveLength(0);
+    expect(extractPeaksFn).toHaveBeenCalledTimes(1);
+    expect(service.peaksStatus(silentAsset)).toBe('empty');
+    expect(storage.writeBytes).not.toHaveBeenCalled();
+
+    // Asking again returns the cached empty result without re-probing.
+    const r2 = await service.peaks(silentAsset);
+    expect(r2.data).toHaveLength(0);
+    expect(extractPeaksFn).toHaveBeenCalledTimes(1);
+    service.dispose();
+  });
+
+  it('exposes getDesktopPeaks and extractPeaks safely via desktop bridge', async () => {
+    expect(getDesktopPeaks()).toBeNull();
+    expect(await extractPeaks({ sourcePath: 'C:\\a.mp4' })).toBeNull();
+
+    vi.stubGlobal('window', {
+      sibcutDesktop: {
+        isDesktop: true,
+        peaks: {
+          extract: vi.fn(async () => ({
+            rate: 100,
+            data: new Float32Array([-0.5, 0.5]),
+            rms: new Float32Array([0.35]),
+            duration: 1,
+          })),
+        },
+      },
+    });
+    const api = getDesktopPeaks();
+    expect(api).not.toBeNull();
+    const res = await api.extractPeaks({ sourcePath: 'C:\\a.mp4', rate: 100 });
+    expect(res.data[1]).toBe(0.5);
+    expect(res.rms[0]).toBeCloseTo(0.35, 5);
   });
 });

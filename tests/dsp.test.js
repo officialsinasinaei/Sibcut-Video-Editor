@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { loadDsp, dspReady, peaks, peaksJS, levels, mixRamp, resample, softClip, PeakLimiter } from '../src/media/dsp.js';
+import { loadDsp, dspReady, peaks, peaksJS, peaksAndRms, levels, mixRamp, resample, softClip, PeakLimiter } from '../src/media/dsp.js';
 
 function random(n, seed, scale = 1) {
   let x = seed;
@@ -51,6 +51,40 @@ describe('peaks', () => {
   it('returns an empty result for zero buckets', () => {
     expect(peaks(random(10, 1), 0)).toHaveLength(0);
     expect(peaks(random(10, 1), -3)).toHaveLength(0);
+  });
+});
+
+describe('peaksAndRms', () => {
+  it('matches peaks() for min/max and computes per-bucket RMS in [0..1]', () => {
+    const data = random(4_000, 99);
+    const out = peaksAndRms(data, 50);
+    expect(out.data).toEqual(peaks(data, 50));
+    expect(out.rms).toHaveLength(50);
+    for (let i = 0; i < out.rms.length; i++) {
+      expect(out.rms[i]).toBeGreaterThanOrEqual(0);
+      expect(out.rms[i]).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it('computes exact RMS for square, silent, and over-scale buckets', () => {
+    const samples = Float32Array.from([
+      1, -1, 1, -1,     // bucket 0: min -1, max 1, rms 1
+      0, 0, 0, 0,       // bucket 1: min 0, max 0, rms 0
+      0.5, 0.5, -0.5, -0.5, // bucket 2: min -0.5, max 0.5, rms 0.5
+      2, -2, 2, -2,     // bucket 3: over-scale clamped to rms 1
+    ]);
+    const out = peaksAndRms(samples, 4);
+    expect([...out.data]).toEqual([-1, 1, 0, 0, -0.5, 0.5, -2, 2]);
+    expectClose(out.rms, Float32Array.from([1, 0, 0.5, 1]), 1e-6);
+  });
+
+  it('returns empty arrays for zero buckets or empty input', () => {
+    expect(peaksAndRms(random(10, 1), 0)).toEqual({ data: new Float32Array(0), rms: new Float32Array(0) });
+    expect(peaksAndRms(random(10, 1), -2)).toEqual({ data: new Float32Array(0), rms: new Float32Array(0) });
+    const emptyData = peaksAndRms(new Float32Array(0), 4);
+    expect(emptyData.data).toHaveLength(8);
+    expect(emptyData.rms).toHaveLength(4);
+    expect(emptyData.rms.every((v) => v === 0)).toBe(true);
   });
 });
 

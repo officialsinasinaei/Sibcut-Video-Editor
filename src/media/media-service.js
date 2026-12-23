@@ -13,6 +13,98 @@ const THUMBS_KEPT = 600;
 const READ_RETRIES = 4;
 /** Sample size for detecting completely black or empty decoded frames. */
 const LUM_SAMPLE = 16;
+const PEAKS_RATE = 100;
+const PEAKS_CACHE_HEADER_BYTES = 16;
+const PEAKS_CACHE_MAX_RATE = 10_000;
+const PEAKS_CACHE_MAX_BUCKETS = 2_000_000;
+const SAFE_HASH_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function emptyPeaks(rate = PEAKS_RATE) {
+  return { rate, data: new Float32Array(0), rms: new Float32Array(0), duration: 0 };
+}
+
+function peakCachePath(hash) {
+  if (typeof hash !== 'string' || !SAFE_HASH_RE.test(hash)) return null;
+  return `peaks/${hash}.bin`;
+}
+
+/**
+ * Serialize waveform peaks into the compact binary cache format:
+ * magic 'SPK1' | uint32 rate | uint32 n | float32 duration | float32[2*n] data | float32[n] rms
+ */
+export function encodePeaksBinary(result) {
+  const data = result?.data;
+  if (!data || !data.length || (data.length & 1) !== 0) return null;
+  const n = data.length / 2;
+  const rate = Math.round(Number(result.rate));
+  const duration = Number(result.duration);
+  if (!Number.isFinite(rate) || rate <= 0 || rate > PEAKS_CACHE_MAX_RATE) return null;
+  if (!Number.isFinite(n) || n <= 0 || n > PEAKS_CACHE_MAX_BUCKETS) return null;
+  if (!Number.isFinite(duration) || duration < 0) return null;
+
+  const rms = result.rms;
+  const totalBytes = PEAKS_CACHE_HEADER_BYTES + n * 12;
+  const buf = new ArrayBuffer(totalBytes);
+  const bytes = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  bytes[0] = 0x53; // 'S'
+  bytes[1] = 0x50; // 'P'
+  bytes[2] = 0x4b; // 'K'
+  bytes[3] = 0x31; // '1'
+  dv.setUint32(4, rate, true);
+  dv.setUint32(8, n, true);
+  dv.setFloat32(12, duration, true);
+
+  let off = PEAKS_CACHE_HEADER_BYTES;
+  for (let i = 0; i < n * 2; i++, off += 4) {
+    dv.setFloat32(off, data[i], true);
+  }
+  const rmsLen = rms ? Math.min(n, rms.length) : 0;
+  for (let i = 0; i < rmsLen; i++, off += 4) {
+    dv.setFloat32(off, rms[i], true);
+  }
+  return bytes;
+}
+
+/**
+ * Deserialize and validate a binary `SPK1` waveform peaks cache entry.
+ * Returns null if magic, version, bounds, or length are invalid.
+ */
+export function decodePeaksBinary(raw) {
+  if (!raw) return null;
+  let bytes;
+  if (raw instanceof Uint8Array) bytes = raw;
+  else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  else if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === '[object ArrayBuffer]') bytes = new Uint8Array(raw);
+  else return null;
+
+  if (bytes.byteLength < PEAKS_CACHE_HEADER_BYTES) return null;
+  if (bytes[0] !== 0x53 || bytes[1] !== 0x50 || bytes[2] !== 0x4b || bytes[3] !== 0x31) return null;
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const rate = dv.getUint32(4, true);
+  const n = dv.getUint32(8, true);
+  const duration = dv.getFloat32(12, true);
+  if (!Number.isFinite(rate) || rate <= 0 || rate > PEAKS_CACHE_MAX_RATE) return null;
+  if (n === 0 || n > PEAKS_CACHE_MAX_BUCKETS) return null;
+  if (!Number.isFinite(duration) || duration < 0) return null;
+
+  const expectedBytes = PEAKS_CACHE_HEADER_BYTES + n * 12;
+  if (bytes.byteLength !== expectedBytes) return null;
+
+  const data = new Float32Array(n * 2);
+  const rms = new Float32Array(n);
+  let off = PEAKS_CACHE_HEADER_BYTES;
+  for (let i = 0; i < n * 2; i++, off += 4) {
+    const v = dv.getFloat32(off, true);
+    data[i] = Number.isFinite(v) ? v : 0;
+  }
+  for (let i = 0; i < n; i++, off += 4) {
+    const v = dv.getFloat32(off, true);
+    rms[i] = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+  }
+  return { rate, data, rms, duration };
+}
 
 let lumCanvas = null;
 let lumCtx = null;
@@ -56,10 +148,12 @@ function scaledThumbSize(asset, height) {
 }
 
 export class MediaService extends Emitter {
-  constructor(library, { getDesktopThumbnail, checkBlackFrame } = {}) {
+  constructor(library, { getDesktopThumbnail, getDesktopPeaks, getDesktopStorage, checkBlackFrame } = {}) {
     super();
     this.library = library;
     this._getDesktopThumbnail = getDesktopThumbnail ?? ((args) => desktopBridge.getDesktopThumbnail?.(args) ?? Promise.resolve(null));
+    this._getDesktopPeaks = getDesktopPeaks ?? (() => desktopBridge.getDesktopPeaks?.() ?? null);
+    this._getDesktopStorage = getDesktopStorage ?? (() => desktopBridge.getDesktopStorage?.() ?? null);
     this._isBlackFrame = checkBlackFrame ?? isBlackFrame;
     this.worker = null;
     this.workerFailures = 0;
@@ -492,27 +586,106 @@ export class MediaService extends Emitter {
     return sync ? entry.value : entry.promise;
   }
 
-  /** Waveform peaks { rate, data (min,max pairs), duration } for an asset with audio. */
+  async _readPeakCache(hash) {
+    const relPath = peakCachePath(hash);
+    if (!relPath) return null;
+    const storage = this._getDesktopStorage?.();
+    if (typeof storage?.readBytes !== 'function') return null;
+    try {
+      const bytes = await storage.readBytes('cache', relPath);
+      return decodePeaksBinary(bytes);
+    } catch {
+      return null;
+    }
+  }
+
+  async _writePeakCache(hash, result) {
+    const relPath = peakCachePath(hash);
+    if (!relPath) return;
+    const storage = this._getDesktopStorage?.();
+    if (typeof storage?.writeBytes !== 'function') return;
+    try {
+      const encoded = encodePeaksBinary(result);
+      if (!encoded) return;
+      await storage.writeBytes('cache', relPath, encoded);
+    } catch {
+      // Cache persistence is best-effort.
+    }
+  }
+
+  async _ffmpegPeaks(asset) {
+    if (this.disposed || !asset?.sourcePath || asset.hasAudio === false) return null;
+    const api = this._getDesktopPeaks?.();
+    if (typeof api?.extractPeaks !== 'function') return null;
+    try {
+      const res = await api.extractPeaks({ sourcePath: asset.sourcePath, rate: PEAKS_RATE });
+      if (!res || !res.data?.length) return null;
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Waveform peaks { rate, data (min,max pairs), rms, duration } for an asset with audio. */
   peaks(asset) {
-    if (this.disposed) return Promise.resolve({ rate: 100, data: new Float32Array(0), duration: 0 });
+    if (this.disposed || !asset) return Promise.resolve(emptyPeaks());
+    if (asset.hasAudio === false) {
+      let empty = this.peakCache.get(asset.hash);
+      if (!empty) {
+        empty = Promise.resolve(emptyPeaks());
+        empty.settled = true;
+        empty.value = emptyPeaks();
+        this.peakCache.set(asset.hash, empty);
+      }
+      return empty;
+    }
     let p = this.peakCache.get(asset.hash);
     if (!p) {
-      p = this._mediaBlob(asset)
-        .then((blob) => this.peakCache.get(asset.hash) === p && !this.disposed
-          ? this._call({ op: 'peaks', blob, rate: 100 })
-          : { rate: 100, data: new Float32Array(0), duration: 0 })
+      const version = this.mediaVersions.get(asset.hash) || 0;
+      const isCurrent = () => !this.disposed && this.peakCache.get(asset.hash) === p && version === (this.mediaVersions.get(asset.hash) || 0);
+      p = (async () => {
+        const cached = await this._readPeakCache(asset.hash);
+        if (!isCurrent()) return emptyPeaks();
+        if (cached?.data?.length) return cached;
+
+        let result = null;
+        let workerErr = null;
+        try {
+          const blob = await this._mediaBlob(asset);
+          if (!isCurrent()) return emptyPeaks();
+          result = await this._call({ op: 'peaks', blob, rate: PEAKS_RATE });
+        } catch (err) {
+          workerErr = err;
+        }
+        if (!isCurrent()) return emptyPeaks();
+
+        if (!result?.data?.length && asset.sourcePath && asset.hasAudio !== false) {
+          const fallback = await this._ffmpegPeaks(asset);
+          if (!isCurrent()) return emptyPeaks();
+          if (fallback?.data?.length) {
+            result = fallback;
+            workerErr = null;
+          }
+        }
+
+        if (workerErr) throw workerErr;
+        if (!result?.data?.length) return emptyPeaks();
+        void this._writePeakCache(asset.hash, result);
+        return result;
+      })()
         .catch((error) => {
-          if (this.peakCache.get(asset.hash) === p) this._retryWorkerFailure(error, () => {
+          if (isCurrent()) this._retryWorkerFailure(error, () => {
             if (this.peakCache.get(asset.hash) !== p) return;
             this.peakCache.delete(asset.hash);
             this.emit('peaks', { hash: asset.hash });
           });
-          return { rate: 100, data: new Float32Array(0), duration: 0 };
+          return emptyPeaks();
         })
         .then((r) => {
+          if (!isCurrent()) return emptyPeaks();
           p.settled = true;
           p.value = r;
-          if (!this.disposed && this.peakCache.get(asset.hash) === p) this.emit('peaks', { hash: asset.hash });
+          this.emit('peaks', { hash: asset.hash });
           return r;
         });
       this.peakCache.set(asset.hash, p);
@@ -520,8 +693,18 @@ export class MediaService extends Emitter {
     return p;
   }
 
+  /** Status of waveform peaks for an asset: 'idle' | 'loading' | 'ready' | 'empty'. */
+  peaksStatus(asset) {
+    if (!asset || this.disposed || asset.hasAudio === false) return 'empty';
+    const p = this.peakCache.get(asset.hash);
+    if (!p) return 'idle';
+    if (!p.settled) return 'loading';
+    return p.value?.data?.length ? 'ready' : 'empty';
+  }
+
   /** Synchronous access once peaks are loaded (null while loading). */
   peaksNow(asset) {
+    if (!asset || this.disposed) return null;
     const p = this.peakCache.get(asset.hash);
     if (!p) {
       this.peaks(asset);

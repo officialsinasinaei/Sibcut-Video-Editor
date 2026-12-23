@@ -110,6 +110,48 @@ export async function getDesktopDiskFree(dirPath) {
   }
 }
 
+function toFloat32Array(value) {
+  if (!value) return new Float32Array(0);
+  if (value instanceof Float32Array) return value;
+  if (ArrayBuffer.isView(value)) {
+    if (value.byteLength % 4 === 0 && value.byteOffset % 4 === 0) {
+      return new Float32Array(value.buffer, value.byteOffset, value.byteLength / 4);
+    }
+    const copy = new Uint8Array(value.byteLength);
+    copy.set(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    return new Float32Array(copy.buffer);
+  }
+  if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') {
+    if (value.byteLength % 4 !== 0) return new Float32Array(0);
+    return new Float32Array(value);
+  }
+  return new Float32Array(0);
+}
+
+export async function extractPeaks({ sourcePath, rate = 100 } = {}) {
+  const bridge = getDesktopBridge();
+  const fn = bridge?.peaks?.extract ?? bridge?.extractPeaks;
+  if (typeof fn !== 'function' || !sourcePath) return null;
+  try {
+    const res = await fn({ sourcePath, rate });
+    if (!res || typeof res !== 'object') return null;
+    const data = toFloat32Array(res.data);
+    const rms = toFloat32Array(res.rms);
+    const outRate = Number.isFinite(res.rate) && res.rate > 0 ? res.rate : rate;
+    const duration = Number.isFinite(res.duration) && res.duration >= 0 ? res.duration : 0;
+    return { rate: outRate, data, rms, duration };
+  } catch {
+    return null;
+  }
+}
+
+export function getDesktopPeaks() {
+  const bridge = getDesktopBridge();
+  const fn = bridge?.peaks?.extract ?? bridge?.extractPeaks;
+  if (typeof fn !== 'function') return null;
+  return { extractPeaks };
+}
+
 export async function getDesktopThumbnail({ sourcePath, timeSec = 0, width = 320, height = 180 } = {}) {
   const bridge = getDesktopBridge();
   if (typeof bridge?.ffmpegThumb !== 'function' || !sourcePath) return null;

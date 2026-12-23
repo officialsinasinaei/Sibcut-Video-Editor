@@ -13,6 +13,7 @@ const { registerDenoiseIpc } = require('./denoise-ipc.cjs');
 const { registerMatteCacheIpc } = require('./matte-cache-ipc.cjs');
 const { registerModelsIpc } = require('./models-ipc.cjs');
 const { registerThumbnailIpc } = require('./thumbnail-ipc.cjs');
+const { registerPeaksIpc } = require('./peaks-ipc.cjs');
 const {
   parseLaunchArgs,
   createLaunchCoordinator,
@@ -772,6 +773,12 @@ function registerIpcHandlers() {
     app,
     getCacheDir,
     getAllowedRoots,
+    isPathAllowed,
+  });
+
+  registerPeaksIpc({
+    ipcMain,
+    app,
     isPathAllowed,
   });
 
