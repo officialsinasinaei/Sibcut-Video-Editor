@@ -297,6 +297,17 @@ describe('Desktop StreamTarget in exporter.js', () => {
     const written = await fs.promises.readFile(outPath);
     expect(written.byteLength).toBe(44 + 480 * 4);
 
+    // release() (called when closing Export dialog) must NEVER delete a saved desktop file
+    await result.release();
+    expect(exportStream.abort).not.toHaveBeenCalled();
+    expect(fs.existsSync(outPath)).toBe(true);
+    expect((await fs.promises.readFile(outPath)).byteLength).toBe(44 + 480 * 4);
+
+    // Explicit discard() (used when canceling) still cleans up
+    await result.discard();
+    expect(exportStream.abort).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(outPath)).toBe(false);
+
     // Abort mid-stream deletes partial file
     const abortPath = path.join(makeTempDir(), 'abort.wav');
     const controller = new AbortController();
@@ -306,7 +317,7 @@ describe('Desktop StreamTarget in exporter.js', () => {
       signal: controller.signal,
       onProgress: ({ done, total }) => { if (done === total) controller.abort(); },
     })).rejects.toMatchObject({ name: 'AbortError' });
-    expect(exportStream.abort).toHaveBeenCalledTimes(1);
+    expect(exportStream.abort).toHaveBeenCalledTimes(2);
     expect(fs.existsSync(abortPath)).toBe(false);
   });
 

@@ -344,7 +344,7 @@ export function openExportDialog(ctx) {
     closeOnBackdrop: false,
     onClose: () => {
       stillController.abort();
-      controller?.abort();
+      if (state === 'running') controller?.abort();
       releaseResources();
     },
   });

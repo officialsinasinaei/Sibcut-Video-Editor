@@ -147,7 +147,7 @@ export async function exportHybrid(
           : await exportWithFfmpeg(project, library, { ...settings, encoderBackend: backend }, { kind, outputPath, onProgress: wrappedProgress, signal });
 
         if (signal?.aborted) {
-          await res?.release?.().catch?.(() => {});
+          await (res?.discard ? res.discard() : res?.release?.())?.catch?.(() => {});
           throw new DOMException('Export canceled', 'AbortError');
         }
 

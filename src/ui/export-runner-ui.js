@@ -204,7 +204,8 @@ export async function runExportJobs({
       });
       // Finishing a file doesn't stop for Cancel or a closed dialog: drop what it made.
       if (controller.signal.aborted) {
-        r?.release?.();
+        if (r?.discard) await r.discard().catch(() => {});
+        else r?.release?.();
         throw new DOMException('Export canceled', 'AbortError');
       }
       if (r?.backend || r?.encoder) {
