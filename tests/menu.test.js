@@ -165,6 +165,24 @@ describe('menu bar menus', () => {
     expect(document.activeElement).toBe(btns[0]);
   });
 
+  it('keeps ancestor menus open on pointerdown inside a grandchild submenu', async () => {
+    const opener = document.createElement('button');
+    document.body.append(opener);
+    showMenu(opener, [
+      { label: 'Level 1', submenu: [{ label: 'Level 2', submenu: [{ label: 'Leaf', onSelect() {} }] }] },
+    ]);
+    const item1 = document.querySelector('.menu .menu-item');
+    item1.dispatchEvent(new Event('pointerenter'));
+    const item2 = document.querySelectorAll('.menu')[1].querySelector('.menu-item');
+    item2.dispatchEvent(new Event('pointerenter'));
+    await settle();
+    const menus = document.querySelectorAll('.menu');
+    expect(menus).toHaveLength(3);
+    menus[2].querySelector('.menu-item').dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    expect(document.querySelectorAll('.menu')).toHaveLength(3);
+    closeMenus();
+  });
+
   it('leave left and right alone in menus outside a menu bar', async () => {
     const { handle } = rootMenu();
     await settle();

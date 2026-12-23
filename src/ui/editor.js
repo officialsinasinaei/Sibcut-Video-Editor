@@ -109,6 +109,7 @@ export class Editor {
         return openExportDialog(ctx);
       },
       openVoiceover: () => openVoiceoverDialog(ctx),
+      openRecord: (mode) => import('./record-dialog.js').then((m) => m.openRecordDialog(ctx, mode ? { mode } : {})),
       openShortcuts: () => this.openShortcuts(),
       openProjectSettings: () => openProjectSettings(ctx),
       openAbout: () => this.openAbout(),
@@ -348,10 +349,11 @@ export class Editor {
    * Export, Preferences and Keyboard shortcuts still work instead of the browser's own.
    */
   onFieldKey(e) {
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector('dialog[open]')) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     const t = e.target;
     if (t.closest?.('.menu') || !t.matches?.(TYPING_FIELDS)) return;
-    runKey(this.ctx.commands, e, 'field');
+    const where = document.querySelector('dialog[open]') ? 'dialog' : 'field';
+    runKey(this.ctx.commands, e, where);
   }
 
   onKey(e) {

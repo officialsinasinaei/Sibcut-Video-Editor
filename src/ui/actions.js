@@ -38,9 +38,24 @@ function checkImportSignal(signal) {
   if (signal?.aborted) throw new DOMException('Import cancelled.', 'AbortError');
 }
 
+function findClipDeepWithLock(tracks, id, locked = false) {
+  for (const track of tracks || []) {
+    const isLocked = locked || Boolean(track.locked);
+    const index = track.clips.findIndex((c) => c.id === id);
+    if (index >= 0) return { track, clip: track.clips[index], index, locked: isLocked };
+    for (const c of track.clips) {
+      if (c.type !== 'compound') continue;
+      const hit = findClipDeepWithLock(c.sequence?.tracks, id, isLocked);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
 export function createActions(ctx) {
   const { store } = ctx;
   let clipboard = [];
+  let reversing = false;
 
   const sel = () => store.selectedIds;
   const at = () => store.time;
@@ -66,12 +81,16 @@ export function createActions(ctx) {
   async function commitImportedAssets(assets, { addToTimeline = false, signal } = {}) {
     checkImportSignal(signal);
     if (!assets.length) return [];
-    store.update(assets.length === 1 ? `Import ${assets[0].name}` : `Import ${assets.length} files`, (p) => {
+    const label = assets.length === 1 ? `Import ${assets[0].name}` : `Import ${assets.length} files`;
+    const mark = addToTimeline ? store.beginBatch() : null;
+    store.update(label, (p) => {
       for (const a of assets) p.assets[a.id] = a;
     }, { structural: false });
-    // Several files go one after another from the playhead, as one undo step.
-    checkImportSignal(signal);
-    if (addToTimeline) actions.addAssets(assets, { start: store.time });
+    // Several files go one after another from the playhead, folded with the import into one undo step.
+    if (addToTimeline) {
+      actions.addAssets(assets, { start: store.time });
+      store.endBatch(mark, label);
+    }
     announce(assets.length === 1 ? `Imported ${assets[0].name}` : `Imported ${assets.length} files`);
     return assets;
   }
@@ -372,11 +391,11 @@ export function createActions(ctx) {
       });
     },
 
-    /** Generic clip property edit. fn(clip) mutates. */
+    /** Generic clip property edit. fn(clip) mutates. Traverses nested compound clips and respects locked ancestor tracks. */
     editClip(id, label, fn, opts = {}) {
       return store.update(label, (p) => {
-        const f = T.findClip(p, id);
-        if (!f || f.track.locked) return false;
+        const f = T.findClip(p, id) || findClipDeepWithLock(p.tracks, id);
+        if (!f || f.locked || f.track.locked) return false;
         return fn(f.clip, f.track, p);
       }, { structural: false, ...opts });
     },
@@ -631,17 +650,30 @@ export function createActions(ctx) {
       let target = Object.values(store.project.assets).find((a) => a.reversedOf === asset.id);
       let mark = null;
       if (!target) {
-        const { reverseFile } = await import('../media/reverse.js');
-        const ac = new AbortController();
-        const bar = h('span');
-        const progress = h('div.progress', bar);
-        const cancel = h('button.btn', { type: 'button' }, 'Cancel');
-        const d = openDialog({ title: 'Reversing clip', body: h('div.reverse-progress', h('p.dialog-text', `Reversing ${asset.name}. This can take a moment for long clips.`), progress), actions: [cancel], className: 'small', closeOnBackdrop: false, onClose: () => ac.abort() });
-        cancel.addEventListener('click', () => d.close());
+        if (reversing) return;
+        reversing = true;
+        let d = null;
         try {
+          const { reverseFile } = await import('../media/reverse.js');
+          const ac = new AbortController();
+          const bar = h('span');
+          const progress = h('div.progress', { role: 'progressbar', 'aria-label': 'Reversing clip progress', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0' }, bar);
+          const pct = h('span.progress-pct', { 'aria-hidden': 'true' }, '0%');
+          const cancel = h('button.btn', { type: 'button' }, 'Cancel');
+          d = openDialog({ title: 'Reversing clip', body: h('div.reverse-progress', h('p.dialog-text', `Reversing ${asset.name}. This can take a moment for long clips.`), progress, pct), actions: [cancel], className: 'small', closeOnBackdrop: false, onClose: () => ac.abort() });
+          cancel.addEventListener('click', () => d.close());
           const blob = await ctx.library.mediaBlob(asset);
-          const file = await reverseFile(blob, asset.name, { signal: ac.signal, onProgress: (p) => (bar.style.width = `${Math.round(p * 100)}%`) });
-          const [made] = await actions.importFiles([file]);
+          if (ac.signal.aborted) return;
+          const file = await reverseFile(blob, asset.name, {
+            signal: ac.signal,
+            onProgress: (p) => {
+              const v = Math.max(0, Math.min(100, Math.round(p * 100)));
+              bar.style.width = `${v}%`;
+              progress.setAttribute('aria-valuenow', String(v));
+              pct.textContent = `${v}%`;
+            },
+          });
+          const [made] = await actions.importFiles([file], { signal: ac.signal });
           if (!made) return;
           // Importing the reversed copy is the step just recorded. It, marking the copy as
           // this file played backwards and switching the clip over become one undo step
@@ -655,8 +687,9 @@ export function createActions(ctx) {
           if (err?.name !== 'AbortError') toast(err?.message || "Couldn't reverse this clip.", { kind: 'error' });
           return;
         } finally {
+          reversing = false;
           // Also when the reversed file could not be saved (importFiles has said why).
-          d.close();
+          d?.close();
         }
       }
       const ok = actions.editClip(id, 'Reverse', (c) => preserveMotionClock(c, () => {

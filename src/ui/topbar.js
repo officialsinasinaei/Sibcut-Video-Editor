@@ -62,7 +62,7 @@ export function createTopbar(ctx) {
     if (name) ctx.actions.renameProject(name);
   });
   renderName();
-  store.on('change', renderName);
+  const offName = store.on('change', renderName);
 
   const cmd = (id, extra = {}) => {
     const c = commands.get(id);
@@ -258,7 +258,7 @@ export function createTopbar(ctx) {
   };
   const statusObserver = new ResizeObserver(fitStatus);
   statusObserver.observe(status);
-  ctx.saver.on('status', setStatus);
+  const offStatus = ctx.saver.on('status', setStatus);
   setStatus({ status: 'saved', at: ctx.saver.lastSaved });
   const uploads = h('span.upload-status', { role: 'status' });
   // The library outlives the editor: stop listening when it closes.
@@ -271,6 +271,8 @@ export function createTopbar(ctx) {
   return {
     el,
     dispose() {
+      offName?.();
+      offStatus?.();
       offUploads?.();
       statusObserver.disconnect();
     },

@@ -45,7 +45,9 @@ function numberRow(label, key, { min, max, step, unit }) {
   const id = `pref-${key}`;
   const input = h('input.input.pref-num', { id, type: 'number', min, max, step, value: String(pref(key)) });
   input.addEventListener('change', () => {
-    const v = Math.min(max, Math.max(min, Number(input.value) || PREF_DEFAULTS[key]));
+    const raw = input.value.trim();
+    const parsed = raw === '' ? NaN : Number(raw);
+    const v = Math.min(max, Math.max(min, Number.isFinite(parsed) ? parsed : PREF_DEFAULTS[key]));
     input.value = String(v);
     setPref(key, v);
     listeners.forEach((fn) => fn(key));

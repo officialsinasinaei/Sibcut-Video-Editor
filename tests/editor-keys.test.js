@@ -127,4 +127,21 @@ describe('shortcuts while typing', () => {
     expect(press(btn, { key: ' ', code: 'Space' }).defaultPrevented).toBe(false);
     expect(prefs).not.toHaveBeenCalled();
   });
+
+  it('saves with Mod+S from a text field inside an open dialog and exposes openRecord', () => {
+    const save = vi.spyOn(editor.ctx.commands.get('save'), 'run');
+    const prefs = vi.spyOn(editor.ctx.commands.get('preferences'), 'run');
+    const dialog = document.createElement('dialog');
+    const input = Object.assign(document.createElement('input'), { type: 'text' });
+    input.addEventListener('keydown', (e) => e.stopPropagation());
+    dialog.append(input);
+    document.body.append(dialog);
+    dialog.setAttribute('open', '');
+    input.focus();
+    expect(press(input, mod('s')).defaultPrevented).toBe(true);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(press(input, mod(',', 'Comma')).defaultPrevented).toBe(false);
+    expect(prefs).not.toHaveBeenCalled();
+    expect(typeof editor.ctx.openRecord).toBe('function');
+  });
 });

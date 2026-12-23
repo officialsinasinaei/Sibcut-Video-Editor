@@ -159,11 +159,12 @@ export const openTrackingDialog = frameDialog(async (ctx, targetId = ctx.store.s
   const hint = h('p.dialog-text', `Drag a box around the object to follow in ${asset?.name || 'the video'} at ${timecode(t0, store.fps)}. Pick something with clear detail.`);
   const status = h('p.asset-hint', { role: 'status' });
   const bar = h('span');
-  const progress = h('div.progress', { hidden: true }, bar);
+  const progress = h('div.progress', { hidden: true, role: 'progressbar', 'aria-label': 'Tracking motion progress', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0' }, bar);
+  const progressPct = h('span.progress-pct', { hidden: true, 'aria-hidden': 'true' }, '0%');
   const go = h('button.btn.primary', { type: 'button', disabled: true }, icon('crosshair', 16), 'Track');
   const cancel = h('button.btn', { type: 'button' }, 'Cancel');
   let ac = null;
-  const d = openFrameDialog({ title: 'Track motion', body: h('div.track-editor', hint, stage, progress, status), actions: [cancel, go], wide: true, className: 'track-dialog', closeOnBackdrop: false, onClose: () => ac?.abort() }, signal);
+  const d = openFrameDialog({ title: 'Track motion', body: h('div.track-editor', hint, stage, progress, progressPct, status), actions: [cancel, go], wide: true, className: 'track-dialog', closeOnBackdrop: false, onClose: () => ac?.abort() }, signal);
   cancel.addEventListener('click', () => d.close());
 
   const paintBox = () => {
@@ -186,12 +187,14 @@ export const openTrackingDialog = frameDialog(async (ctx, targetId = ctx.store.s
     const up = () => {
       stage.removeEventListener('pointermove', move);
       stage.removeEventListener('pointerup', up);
+      stage.removeEventListener('pointercancel', up);
       go.disabled = !box || box.w * TW < 6 || box.h * TH < 6;
       if (go.disabled && box) status.textContent = 'Draw a slightly larger box.';
       else status.textContent = '';
     };
     stage.addEventListener('pointermove', move);
     stage.addEventListener('pointerup', up);
+    stage.addEventListener('pointercancel', up);
   });
 
   go.addEventListener('click', async () => {
@@ -206,7 +209,11 @@ export const openTrackingDialog = frameDialog(async (ctx, targetId = ctx.store.s
     }
     ac = new AbortController();
     go.disabled = true;
+    bar.style.width = '0%';
+    progress.setAttribute('aria-valuenow', '0');
+    progressPct.textContent = '0%';
     progress.hidden = false;
+    progressPct.hidden = false;
     const lo = Math.max(target.start, src.clip.start);
     const hi = Math.min(T.clipEnd(target), T.clipEnd(src.clip));
     const step = US / FPS;
@@ -238,7 +245,10 @@ export const openTrackingDialog = frameDialog(async (ctx, targetId = ctx.store.s
         const p = sourcePointToFrame(mediaBox(store.project, layer), c.x / TW, c.y / TH);
         points.push({ t, x: p.x, y: p.y });
         done++;
-        bar.style.width = `${Math.round((done / total) * 100)}%`;
+        const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+        bar.style.width = `${pct}%`;
+        progress.setAttribute('aria-valuenow', String(pct));
+        progressPct.textContent = `${pct}%`;
       }
     };
     try {

@@ -305,15 +305,22 @@ export function createFontPicker({
     setActiveVisible(0, { scroll: false });
   });
 
+  let refreshing = false;
   refreshBtn.addEventListener('pointerdown', (e) => e.preventDefault());
   refreshBtn.addEventListener('click', async () => {
-    refreshBtn.disabled = true;
+    if (refreshing) return;
+    refreshing = true;
+    // Keep the button enabled so a focused click doesn't blur it and trigger popover focusout close.
+    refreshBtn.setAttribute('aria-disabled', 'true');
+    refreshBtn.setAttribute('aria-busy', 'true');
     try {
       await loadDeviceFonts({ force: true });
       paint();
       announce('Device fonts refreshed');
     } finally {
-      refreshBtn.disabled = false;
+      refreshing = false;
+      refreshBtn.removeAttribute('aria-disabled');
+      refreshBtn.removeAttribute('aria-busy');
     }
   });
 

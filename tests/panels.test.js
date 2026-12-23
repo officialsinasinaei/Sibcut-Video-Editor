@@ -415,4 +415,40 @@ describe('filters tab', () => {
     expect(tileFor('Remove filter from clip')).toBe(null);
     tab.dispose();
   });
+
+  it('disconnects ResizeObserver on assets panel dispose and unsubscribes topbar listeners', async () => {
+    const { createAssetsPanel } = await import('../src/ui/panels/index.js');
+    const { createTopbar } = await import('../src/ui/topbar.js');
+    const disconnects = [];
+    const origRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe() {}
+      disconnect() { disconnects.push(true); }
+    };
+    try {
+      const p = fixture();
+      const store = new EditorStore(p);
+      const saver = new Emitter();
+      saver.lastSaved = Date.now();
+      const library = new Emitter();
+      library.backend = { kind: 'local' };
+      const media = { poster: async () => null, on: () => () => {} };
+      const ctx = { store, library, media, saver, commands: { get: () => ({ label: 'x', keys: [] }), run() {} } };
+      ctx.actions = createActions(ctx);
+      const panel = createAssetsPanel(ctx);
+      const topbar = createTopbar(ctx);
+      panel.dispose();
+      topbar.dispose();
+      // Assets panel ResizeObserver + Topbar status ResizeObserver
+      expect(disconnects).toHaveLength(2);
+      const nameBefore = topbar.el.querySelector('.project-name').textContent;
+      store.update('Rename', (proj) => { proj.name = 'AfterDispose'; });
+      expect(topbar.el.querySelector('.project-name').textContent).toBe(nameBefore);
+      const statusBefore = topbar.el.querySelector('.save-status').textContent;
+      saver.emit('status', { status: 'saving', at: Date.now() });
+      expect(topbar.el.querySelector('.save-status').textContent).toBe(statusBefore);
+    } finally {
+      globalThis.ResizeObserver = origRO;
+    }
+  });
 });

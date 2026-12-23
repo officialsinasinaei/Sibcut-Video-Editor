@@ -134,3 +134,25 @@ it('allows unrelated project edits during tracking', async () => {
   expect(document.querySelector('dialog[open]')).toBeNull(); expect(target.keyframes.x.length).toBeGreaterThan(1);
   expect(store.project.name).toBe('Renamed'); expect(store.history.undoStack).toHaveLength(history + 1);
 });
+it('cleans up drag listeners on pointercancel and exposes progressbar readout', async () => {
+  let finish; work.wait = new Promise(r => { finish = r; });
+  const { ctx } = setup(); await openTrackingDialog(ctx);
+  const canvas = document.querySelector('.track-frame');
+  canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 768, height: 432 });
+  const stage = document.querySelector('.track-stage');
+  stage.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 100, clientY: 100, button: 0 }));
+  stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 160, clientY: 160 }));
+  stage.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
+  const boxStyle = document.querySelector('.track-box').style.width;
+  stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 300, clientY: 300 }));
+  expect(document.querySelector('.track-box').style.width).toBe(boxStyle);
+  const go = [...document.querySelectorAll('button')].find(b => b.textContent === 'Track');
+  go.click();
+  await vi.waitFor(() => expect(work.started).toHaveBeenCalledOnce());
+  const progress = document.querySelector('.track-dialog [role="progressbar"]');
+  expect(progress).toBeTruthy();
+  expect(progress.getAttribute('aria-valuemin')).toBe('0');
+  expect(progress.getAttribute('aria-valuemax')).toBe('100');
+  expect(document.querySelector('.track-dialog .progress-pct')?.hidden).toBe(false);
+  finish(); await flush();
+});

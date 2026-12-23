@@ -387,38 +387,47 @@ export class Home {
     if (await this.openElsewhere(p, 'rename it')) return;
     const name = await promptDialog({ title: 'Rename project', label: 'Project name', value: p.name, confirm: 'Rename' });
     if (!name || name === p.name) return;
+    let renamed = true;
     try {
       await this.library.renameProject(p.id, name);
-      await this.refreshLists();
-      announce(`Renamed to ${name}`);
     } catch {
+      renamed = false;
       toast("Couldn't rename the project.", { kind: 'error' });
     }
+    if (!renamed) return;
+    await this.refreshLists().catch(() => {});
+    announce(`Renamed to ${name}`);
   }
 
   async duplicate(p) {
+    let duplicated = true;
     try {
       await this.library.duplicateProject(p.id);
-      await this.refreshLists();
-      toast(`Duplicated ${p.name}`, { kind: 'success' });
     } catch {
+      duplicated = false;
       toast("Couldn't duplicate the project.", { kind: 'error' });
     }
+    if (!duplicated) return;
+    await this.refreshLists().catch(() => {});
+    toast(`Duplicated ${p.name}`, { kind: 'success' });
   }
 
   async remove(p) {
     if (await this.openElsewhere(p, 'move it to the Trash')) return;
+    let trashed = true;
     try {
       await this.library.trashProject(p.id);
-      await this.refreshLists();
-      toast(`${p.name} moved to the Trash`, {
-        kind: 'success',
-        duration: 6000,
-        action: { label: 'Undo', onClick: () => restoreProject(this, p, { quiet: true }) },
-      });
     } catch {
+      trashed = false;
       toast("Couldn't move the project to the Trash.", { kind: 'error' });
     }
+    if (!trashed) return;
+    await this.refreshLists().catch(() => {});
+    toast(`${p.name} moved to the Trash`, {
+      kind: 'success',
+      duration: 6000,
+      action: { label: 'Undo', onClick: () => restoreProject(this, p, { quiet: true }) },
+    });
   }
 
   /* Templates ------------------------------------------------------------------- */

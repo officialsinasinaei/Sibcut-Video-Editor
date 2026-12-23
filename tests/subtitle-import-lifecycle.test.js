@@ -50,7 +50,12 @@ it.each(['Replace','Keep both'])('preserves normal %s, locked captions and concu
  const env=setup({existing:true}),pending=deferred();const file=start(env,pending.promise);env.store.update('Rename',p=>{p.name='Renamed';});pending.resolve(srt('Fresh'));await tick();button(document.querySelector('dialog'),mode).click();await tick();expect(texts(env.store)).toEqual(mode==='Replace'?['Fresh','Locked']:['Fresh','Source','Locked']);expect(file.arrayBuffer).toHaveBeenCalledTimes(1);env.store.undo();expect(texts(env.store)).toEqual(['Source','Locked']);expect(env.store.project.name).toBe('Renamed');
 });
 it.each(['empty','error'])('recovers from an %s file and accepts another import',async kind=>{
- const env=setup();start(env,kind==='empty'?Promise.resolve(new ArrayBuffer(0)):Promise.reject(Error('Unreadable')));await tick();expect(document.body.textContent).toContain('No captions were found');expect(env.importBtn.disabled).toBe(false);start(env,Promise.resolve(srt('Fresh')));await tick();expect(texts(env.store)).toEqual(['Fresh']);
+ const errSpy=vi.spyOn(console,'error').mockImplementation(()=>{});
+ const env=setup();start(env,kind==='empty'?Promise.resolve(new ArrayBuffer(0)):Promise.reject(Error('Unreadable')));await tick();
+ expect(document.body.textContent).toContain(kind==='empty'?'No captions were found':'Unreadable');
+ if(kind==='error')expect(document.body.textContent).not.toContain('No captions were found');
+ expect(env.importBtn.disabled).toBe(false);start(env,Promise.resolve(srt('Fresh')));await tick();expect(texts(env.store)).toEqual(['Fresh']);
+ errSpy.mockRestore();
 });
 it('cancels when the files category is hidden and does not revive after returning',async()=>{
  const env=setup(),pending=deferred();start(env,pending.promise);env.tab.el.querySelector('[data-cat=list]').click();env.store.openTimeline(env.target);pending.resolve(srt('Wrong'));await tick();expect(texts(env.store)).toEqual([]);

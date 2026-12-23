@@ -216,15 +216,40 @@ export const openCropDialog = frameDialog(async (ctx, clipId = ctx.store.selecte
         w = right - left;
         hh = bottom - top;
         if (pr) {
-          // Keep the ratio: follow the dragged axis, anchored at the opposite side.
-          const byWidth = handle === 'e' || handle === 'w' || (handle.length === 2 && Math.abs(dx) >= Math.abs(dy));
-          if (byWidth) hh = w / pr;
-          else w = hh * pr;
-          if (handle.includes('n')) y = start.y + start.h - hh;
-          if (handle.includes('w')) x = start.x + start.w - w;
-          if (handle === 'e' || handle === 'w') y = start.y + (start.h - hh) / 2;
-          if (handle === 'n' || handle === 's') x = start.x + (start.w - w) / 2;
-          if (x < 0 || y < 0 || x + w > 1 + 1e-6 || y + hh > 1 + 1e-6) return;
+          // Keep the ratio: follow the dragged axis, clamped smoothly at frame edges around the anchor.
+          const isCorner = handle.length === 2;
+          const byWidth = handle === 'e' || handle === 'w' || (isCorner && Math.abs(dx) >= Math.abs(dy));
+          if (handle === 'e' || handle === 'w') {
+            const ax = handle === 'w' ? start.x + start.w : start.x;
+            const cy = start.y + start.h / 2;
+            const maxW = Math.min(handle === 'w' ? ax : 1 - ax, 2 * Math.min(cy, 1 - cy) * pr);
+            const minW = Math.min(maxW, Math.max(MIN, MIN * pr));
+            w = clamp(w, minW, maxW);
+            hh = w / pr;
+            x = handle === 'w' ? ax - w : ax;
+            y = cy - hh / 2;
+          } else if (handle === 'n' || handle === 's') {
+            const ay = handle === 'n' ? start.y + start.h : start.y;
+            const cx = start.x + start.w / 2;
+            const maxH = Math.min(handle === 'n' ? ay : 1 - ay, (2 * Math.min(cx, 1 - cx)) / pr);
+            const minH = Math.min(maxH, Math.max(MIN, MIN / pr));
+            hh = clamp(hh, minH, maxH);
+            w = hh * pr;
+            x = cx - w / 2;
+            y = handle === 'n' ? ay - hh : ay;
+          } else {
+            const ax = handle.includes('w') ? start.x + start.w : start.x;
+            const ay = handle.includes('n') ? start.y + start.h : start.y;
+            const availW = handle.includes('w') ? ax : 1 - ax;
+            const availH = handle.includes('n') ? ay : 1 - ay;
+            const maxW = Math.min(availW, availH * pr);
+            const minW = Math.min(maxW, Math.max(MIN, MIN * pr));
+            const rawW = byWidth ? w : hh * pr;
+            w = clamp(rawW, minW, maxW);
+            hh = w / pr;
+            x = handle.includes('w') ? ax - w : ax;
+            y = handle.includes('n') ? ay - hh : ay;
+          }
         }
       }
       rect = { x, y, w, h: hh };
@@ -246,9 +271,19 @@ export const openCropDialog = frameDialog(async (ctx, clipId = ctx.store.selecte
     e.preventDefault();
     e.stopPropagation();
     const step = 0.01;
-    if (e.shiftKey && ratio === 'free') {
-      rect.w = clamp(rect.w + d[0] * step, MIN, 1 - rect.x);
-      rect.h = clamp(rect.h + d[1] * step, MIN, 1 - rect.y);
+    if (e.shiftKey) {
+      const r = ratioValue();
+      if (!r) {
+        rect.w = clamp(rect.w + d[0] * step, MIN, 1 - rect.x);
+        rect.h = clamp(rect.h + d[1] * step, MIN, 1 - rect.y);
+      } else {
+        const pr = (r * srcH) / srcW;
+        const maxW = Math.min(1 - rect.x, (1 - rect.y) * pr);
+        const minW = Math.min(maxW, Math.max(MIN, MIN * pr));
+        const delta = d[0] !== 0 ? d[0] * step : d[1] * step * pr;
+        rect.w = clamp(rect.w + delta, minW, maxW);
+        rect.h = rect.w / pr;
+      }
     } else {
       rect.x = clamp(rect.x + d[0] * step, 0, 1 - rect.w);
       rect.y = clamp(rect.y + d[1] * step, 0, 1 - rect.h);

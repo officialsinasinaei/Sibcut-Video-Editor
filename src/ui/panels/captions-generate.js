@@ -372,6 +372,7 @@ export function createAutoPanel(ctx, opts, save, deps) {
     cues = null,
     read = null,
     emptyMessage,
+    readErrorMessage = null,
     successMessage,
     onApplied,
   }) {
@@ -381,7 +382,17 @@ export function createAutoPanel(ctx, opts, save, deps) {
     const hadFocus = document.activeElement === focusTarget;
     setBusy(true);
     try {
-      const resolvedCues = cues ?? await read(task);
+      let resolvedCues = cues;
+      if (resolvedCues === null) {
+        try {
+          resolvedCues = await read(task);
+        } catch (err) {
+          if (!current(task)) return;
+          console.error(err);
+          toast(errorMessage(err, readErrorMessage || "Couldn't read the subtitle file."), { kind: 'error' });
+          return;
+        }
+      }
       if (!current(task)) return;
       if (!resolvedCues.length) {
         toast(emptyMessage, { kind: 'error' });
@@ -411,13 +422,10 @@ export function createAutoPanel(ctx, opts, save, deps) {
       focusTarget: loadBtn,
       reading: true,
       read: async (task) => {
-        try {
-          const text = await subtitleText(file);
-          return current(task) ? parseSubtitles(text) : [];
-        } catch {
-          return [];
-        }
+        const text = await subtitleText(file);
+        return current(task) ? parseSubtitles(text) : [];
       },
+      readErrorMessage: `Couldn't read ${file.name}.`,
       emptyMessage: `No captions were found in ${file.name}.`,
       successMessage: (n) => `Imported ${n} caption${n === 1 ? '' : 's'}.`,
     });

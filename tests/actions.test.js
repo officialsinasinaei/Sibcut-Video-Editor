@@ -493,9 +493,11 @@ describe('importing files', () => {
     ctx.actions = createActions(ctx);
     await ctx.actions.importFiles([new File(['x'], 'a.png'), new File(['y'], 'b.png'), new File(['z'], 'c.png')], { addToTimeline: true });
     expect(mainTrack(store.project).clips.map((c) => c.assetId)).toEqual(['f0', 'f1', 'f2']);
+    expect(store.history.undoStack).toHaveLength(1);
     store.undo();
     expect(mainTrack(store.project).clips).toEqual([]);
-    expect(Object.keys(store.project.assets)).toContain('f2');
+    expect(Object.keys(store.project.assets)).not.toContain('f0');
+    expect(Object.keys(store.project.assets)).not.toContain('f2');
   });
 
   it('names the file in an import error that does not', async () => {
@@ -587,6 +589,58 @@ describe('reverse', () => {
     expect(findClip(store.project, a.id).clip.reversed).toBeFalsy();
     err.mockRestore();
     document.body.replaceChildren();
+  });
+
+  it('passes abort signal to importFiles, prevents duplicate dialogs, and exposes progressbar readout', async () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 4));
+    const store = new EditorStore(p);
+    let resolveImport;
+    const importStarted = new Promise((r) => { resolveImport = r; });
+    let finishImport;
+    const library = {
+      mediaBlob: async () => new Blob(['v']),
+      importFile: async () => {
+        resolveImport();
+        return new Promise((r) => { finishImport = () => r({ id: 'rev', kind: 'video', name: 'rev.mp4', duration: s(10), hasAudio: true, width: 1920, height: 1080 }); });
+      },
+    };
+    const ctx = { store, player: null, library };
+    ctx.actions = createActions(ctx);
+    const first = ctx.actions.reverseClip(a.id);
+    const second = ctx.actions.reverseClip(a.id);
+    await importStarted;
+    const dialogs = document.querySelectorAll('dialog[open]');
+    expect(dialogs).toHaveLength(1);
+    const bar = dialogs[0].querySelector('[role="progressbar"]');
+    expect(bar).toBeTruthy();
+    expect(bar.getAttribute('aria-valuenow')).toBe('0');
+    expect(dialogs[0].querySelector('.progress-pct')?.textContent).toBe('0%');
+    // Cancel while importing -> reversed asset must not commit to project.
+    [...dialogs[0].querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+    finishImport();
+    await Promise.all([first, second]);
+    expect(store.project.assets.rev).toBeUndefined();
+    expect(findClip(store.project, a.id).clip.reversed).toBeFalsy();
+    document.body.replaceChildren();
+  });
+
+  it('editClip traverses nested compound clips and respects locked ancestor tracks', () => {
+    const p = fixture();
+    const [inner] = onMain(p, clip('text', 0, 4, { text: 'Original' }));
+    const comp = createCompound(p, [inner.id], { ripple: false, linkOverlays: false });
+    const store = new EditorStore(p);
+    const ctx = { store, player: null, library: null };
+    ctx.actions = createActions(ctx);
+
+    const edited = ctx.actions.editClip(inner.id, 'Edit nested', (c) => { c.text = 'Updated'; });
+    expect(edited).toBeTruthy();
+    expect(findClip(store.project, comp.id).clip.sequence.tracks[0].clips[0].text).toBe('Updated');
+
+    store.update('Lock outer', (proj) => { findClip(proj, comp.id).track.locked = true; });
+    const blocked = ctx.actions.editClip(inner.id, 'Edit locked nested', (c) => { c.text = 'Nope'; });
+    expect(blocked).toBe(false);
+    expect(findClip(store.project, comp.id).clip.sequence.tracks[0].clips[0].text).toBe('Updated');
   });
 });
 

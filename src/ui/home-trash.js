@@ -48,27 +48,33 @@ function trashCard(home, p) {
 }
 
 export async function restoreProject(home, p, { quiet = false } = {}) {
+  let restored = true;
   try {
     await home.library.restoreProject(p.id);
-    await home.refreshLists();
-    if (quiet) announce(`${p.name} restored`);
-    else toast(`${p.name} restored`, { kind: 'success', action: { label: 'Open', onClick: () => home.onOpen(p.id) } });
   } catch {
+    restored = false;
     toast("Couldn't restore the project.", { kind: 'error' });
   }
+  if (!restored) return;
+  await home.refreshLists().catch(() => {});
+  if (quiet) announce(`${p.name} restored`);
+  else toast(`${p.name} restored`, { kind: 'success', action: { label: 'Open', onClick: () => home.onOpen(p.id) } });
 }
 
 export async function deleteForever(home, p) {
   if (await home.openElsewhere(p, 'delete it')) return;
   const ok = await confirmDialog({ title: 'Delete forever?', message: `${p.name} will be deleted permanently. This can't be undone.`, confirm: 'Delete forever', danger: true });
   if (!ok) return;
+  let deleted = true;
   try {
     await home.library.deleteProject(p.id);
-    await home.refreshLists();
-    announce(`${p.name} deleted`);
   } catch {
+    deleted = false;
     toast("Couldn't delete the project.", { kind: 'error' });
   }
+  if (!deleted) return;
+  await home.refreshLists().catch(() => {});
+  announce(`${p.name} deleted`);
 }
 
 export async function emptyTrash(home) {

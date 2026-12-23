@@ -116,6 +116,7 @@ describe('find and replace dialog', () => {
     const d = openFindReplace({ store }, { query: 'apple' });
     try {
       const input = d.el.querySelector(`input[aria-label="${label}"]`);
+      if (label === 'Replace with') input.value = 'mango';
       for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
         const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...composition });
         input.dispatchEvent(event);
@@ -124,6 +125,24 @@ describe('find and replace dialog', () => {
         expect(event.defaultPrevented).toBe(false);
       }
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      if (label === 'Find') {
+        expect(store.time).toBe(s(2));
+        expect([...store.selection]).toEqual([clips[1].id]);
+      } else {
+        expect(findClip(store.project, clips[1].id).clip.text).toBe('mango');
+      }
+    } finally { d.close(); }
+  });
+
+  it('replaces and advances on Enter in the Replace field', () => {
+    const { p, clips } = withTexts('red cat', 'blue cat', 'green cat');
+    const store = new EditorStore(p);
+    const d = openFindReplace({ store }, { query: 'cat' });
+    try {
+      const repl = d.el.querySelector('input[aria-label="Replace with"]');
+      repl.value = 'big cat';
+      repl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      expect(findClip(store.project, clips[0].id).clip.text).toBe('red big cat');
       expect(store.time).toBe(s(2));
       expect([...store.selection]).toEqual([clips[1].id]);
     } finally { d.close(); }

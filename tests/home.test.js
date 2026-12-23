@@ -139,6 +139,38 @@ describe('home screen', () => {
     expect(titles()).toEqual(['Doomed']);
   });
 
+  it('does not show a false failure toast when a mutation succeeds but refreshLists fails', async () => {
+    const lib = new Library(memoryBackend());
+    const p = await lib.createProject({ name: 'KeepMe' });
+    const h = mount(lib);
+    await settle();
+    const failRefresh = vi.spyOn(h, 'refreshLists').mockRejectedValue(new Error('refresh boom'));
+
+    // duplicate
+    await h.duplicate(p);
+    expect([...document.querySelectorAll('.toast')].map((t) => t.textContent).join(' ')).not.toContain("Couldn't duplicate");
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+
+    // remove (trash)
+    await h.remove(p);
+    expect([...document.querySelectorAll('.toast')].map((t) => t.textContent).join(' ')).not.toContain("Couldn't move");
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+
+    // restore
+    await h.restore(p);
+    expect([...document.querySelectorAll('.toast')].map((t) => t.textContent).join(' ')).not.toContain("Couldn't restore");
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+
+    // deleteForever
+    const del = h.deleteForever(p);
+    await settle();
+    [...document.querySelectorAll('dialog .btn')].find((b) => b.textContent === 'Delete forever').click();
+    await del;
+    expect([...document.querySelectorAll('.toast')].map((t) => t.textContent).join(' ')).not.toContain("Couldn't delete");
+
+    failRefresh.mockRestore();
+  });
+
   it('keeps the search box and keyboard focus when a project action refreshes the list', async () => {
     const lib = new Library(memoryBackend());
     const a = await lib.createProject({ name: 'Beach' });

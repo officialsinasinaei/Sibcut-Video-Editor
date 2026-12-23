@@ -92,7 +92,22 @@ export function showMenu(anchor, items, opts = {}) {
     const openSub = () => {
       child?.close(false);
       const rect = btn.getBoundingClientRect();
-      child = showMenu(rect, typeof it.submenu === 'function' ? it.submenu() : it.submenu, { nested: true, side: 'right', label: it.label, opener: btn, onClose: () => btn.setAttribute('aria-expanded', 'false'), parent: handle });
+      const sub = showMenu(rect, typeof it.submenu === 'function' ? it.submenu() : it.submenu, {
+        nested: true,
+        side: 'right',
+        label: it.label,
+        opener: btn,
+        onClose: () => {
+          btn.setAttribute('aria-expanded', 'false');
+          if (handle.child === sub) {
+            child = null;
+            handle.child = null;
+          }
+        },
+        parent: handle,
+      });
+      child = sub;
+      handle.child = sub;
       btn.setAttribute('aria-expanded', 'true');
       return child;
     };
@@ -114,12 +129,14 @@ export function showMenu(anchor, items, opts = {}) {
       else if (child) {
         child.close(false);
         child = null;
+        handle.child = null;
       }
     });
     entries.push({ btn, it, openSub });
     menu.append(btn);
   }
   handle.parent = opts.parent || null;
+  handle.child = null;
   handle.onSibling = opts.onSibling || null;
   const focusables = () => entries.filter((e) => !e.it.disabled).map((e) => e.btn);
   handle.focusFirst = () => focusables()[0]?.focus({ preventScroll: true });
@@ -187,7 +204,12 @@ export function showMenu(anchor, items, opts = {}) {
     let p = handle;
     while (p.parent) p = p.parent;
     let inChain = false;
-    for (let m = child; m; m = null) if (m.el.contains(e.target)) inChain = true;
+    for (let m = handle.child; m; m = m.child) {
+      if (m.el.contains(e.target)) {
+        inChain = true;
+        break;
+      }
+    }
     if (inChain) return;
     if (opts.nested) return;
     handle.close(false);

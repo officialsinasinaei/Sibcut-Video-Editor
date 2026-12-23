@@ -52,10 +52,16 @@ describe('preferences', () => {
     const loop = d.el.querySelector('#pref-loopPlayback');
     loop.click();
     expect(pref('loopPlayback')).toBe(true);
-    // Values outside the range are clamped.
+    // Values outside the range are clamped, including 0 (must not fall back to default).
     input.value = '1000';
     input.dispatchEvent(new Event('change'));
     expect(pref('imageDuration')).toBe(60);
+    input.value = '0';
+    input.dispatchEvent(new Event('change'));
+    expect(pref('imageDuration')).toBe(0.5);
+    input.value = '';
+    input.dispatchEvent(new Event('change'));
+    expect(pref('imageDuration')).toBe(PREF_DEFAULTS.imageDuration);
     d.close();
   });
 });

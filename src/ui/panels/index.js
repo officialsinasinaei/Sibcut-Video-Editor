@@ -90,7 +90,8 @@ export function createAssetsPanel(ctx) {
     more.hidden = !overflow.length;
     tabsBar.classList.toggle('has-more', overflow.length > 0);
   }
-  if (typeof ResizeObserver === 'function') new ResizeObserver(() => fit()).observe(tabsBar);
+  const tabsObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => fit()) : null;
+  tabsObserver?.observe(tabsBar);
   // Label widths change once the UI font has loaded.
   document.fonts?.ready?.then(() => fit());
 
@@ -135,6 +136,7 @@ export function createAssetsPanel(ctx) {
       made.get('media')?.openImport?.();
     },
     dispose() {
+      tabsObserver?.disconnect();
       offAccount?.();
       for (const t of made.values()) t.dispose?.();
     },

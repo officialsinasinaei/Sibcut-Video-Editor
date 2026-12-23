@@ -101,17 +101,29 @@ export function openFindReplace(ctx, { query = '' } = {}) {
   });
 
   find.addEventListener('input', render);
-  for (const input of [find, repl]) {
-    input.addEventListener('keydown', (e) => {
-      // Keep editor shortcuts out of the fields.
-      e.stopPropagation();
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        if (matches[0]) jump(matches[0]);
-      }
-    });
-  }
+  find.addEventListener('keydown', (e) => {
+    // Keep editor shortcuts out of the field.
+    e.stopPropagation();
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (matches[0]) jump(matches[0]);
+    }
+  });
+  repl.addEventListener('keydown', (e) => {
+    // Keep editor shortcuts out of the field.
+    e.stopPropagation();
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const m = matches.find((x) => !x.locked);
+      if (!m) return;
+      const after = m.index + repl.value.length;
+      replaceMatch(m);
+      const next = matches.find((x) => x.at > m.at || (x.at === m.at && (x.clipId !== m.clipId || x.index >= after))) || matches[0];
+      if (next) jump(next);
+    }
+  });
   // Background edits and track locks must update the results as well as undo/redo.
   const off = store.on('change', render);
   d.result.then(off);

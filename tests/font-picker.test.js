@@ -57,22 +57,35 @@ describe('createFontPicker', () => {
     picker.destroy();
   });
 
-  it('refreshes device fonts when clicking the refresh button', async () => {
+  it('refreshes device fonts when clicking the refresh button without closing the popover', async () => {
+    let resolveRefresh;
     globalThis.queryLocalFonts = vi.fn()
       .mockResolvedValueOnce([{ family: 'Arial' }])
-      .mockResolvedValueOnce([{ family: 'Arial' }, { family: 'Verdana' }]);
+      .mockImplementationOnce(() => new Promise((r) => { resolveRefresh = () => r([{ family: 'Arial' }, { family: 'Verdana' }]); }));
     await loadDeviceFonts();
 
     const picker = createFontPicker({ value: 'Inter', onChange: () => {} });
     document.body.append(picker.el);
     picker.el.querySelector('.font-button').click();
 
+    const refreshBtn = picker.el.querySelector('.font-refresh');
+    refreshBtn.focus();
     expect([...picker.el.querySelectorAll('.font-option')].some((o) => o.dataset.font === 'Verdana')).toBe(false);
 
-    picker.el.querySelector('.font-refresh').click();
+    refreshBtn.click();
+    expect(refreshBtn.disabled).toBe(false);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(picker.el.querySelector('.font-popover').hidden).toBe(false);
+    expect(document.activeElement).toBe(refreshBtn);
+
+    resolveRefresh();
     await vi.waitFor(() => {
       expect([...picker.el.querySelectorAll('.font-option')].some((o) => o.dataset.font === 'Verdana')).toBe(true);
     });
+    expect(refreshBtn.hasAttribute('aria-disabled')).toBe(false);
+    expect(refreshBtn.hasAttribute('aria-busy')).toBe(false);
+    expect(picker.el.querySelector('.font-popover').hidden).toBe(false);
 
     picker.destroy();
   });
