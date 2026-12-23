@@ -96,6 +96,26 @@ describe('commands', () => {
     expect(mainTrack(store.project).clips).toHaveLength(1);
   });
 
+  it('does not let a disabled command shadow an enabled command on the same key', async () => {
+    const { commands, store } = await load(false);
+    // angle1 ('1') is disabled outside multicam; rebind marker to '1' and verify it still runs.
+    expect(commands.get('angle1').enabled()).toBe(false);
+    commands.setKeys('marker', ['1']);
+    const runMarker = vi.spyOn(commands.get('marker'), 'run').mockImplementation(() => {});
+    const runAngle = vi.spyOn(commands.get('angle1'), 'run').mockImplementation(() => {});
+    expect(commands.handleKey(eventFor('1', false))).toBe(true);
+    expect(runAngle).not.toHaveBeenCalled();
+    expect(runMarker).toHaveBeenCalledTimes(1);
+
+    // When every matching command is disabled, still swallow the key and run none.
+    runMarker.mockClear();
+    commands.get('marker').enabled = () => false;
+    expect(commands.handleKey(eventFor('1', false))).toBe(true);
+    expect(runAngle).not.toHaveBeenCalled();
+    expect(runMarker).not.toHaveBeenCalled();
+    expect(mainTrack(store.project).clips).toHaveLength(2);
+  });
+
   it('step the playhead by frames and jump between edit points', async () => {
     const { commands, store } = await load(false);
     commands.run('frameForward');

@@ -144,4 +144,37 @@ describe('shortcuts while typing', () => {
     expect(prefs).not.toHaveBeenCalled();
     expect(typeof editor.ctx.openRecord).toBe('function');
   });
+
+  it('uses appTitle() in editor heading, menus, and About dialog on desktop', async () => {
+    window.sibcutDesktop = { isDesktop: true };
+    try {
+      const p = fixture();
+      p.name = 'Launch Cut';
+      onMain(p, clip('video', 0, 5));
+      const lib = new Library(memoryBackend());
+      await lib.saveProject(p);
+      const desktopRoot = document.createElement('div');
+      document.body.append(desktopRoot);
+      const desktopEditor = new Editor(desktopRoot, { library: lib, project: p, account: {}, onExit() {}, onNewProject() {} });
+      await settle();
+
+      expect(desktopRoot.querySelector('h1.sr-only').textContent).toBe('Launch Cut - Sibcut editor');
+      desktopEditor.store.update('Rename', (proj) => { proj.name = 'Final Cut'; });
+      expect(desktopRoot.querySelector('h1.sr-only').textContent).toBe('Final Cut - Sibcut editor');
+
+      desktopRoot.querySelector('.app-menu-btn').click();
+      const menuLabels = [...document.querySelectorAll('.menu [role="menuitem"]')].map((el) => el.textContent);
+      expect(menuLabels.some((t) => t.includes('About Sibcut'))).toBe(true);
+      expect(menuLabels.some((t) => t.includes('Video Studio'))).toBe(false);
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+
+      desktopEditor.openAbout();
+      expect(document.querySelector('dialog .dialog-title').textContent).toBe('About Sibcut');
+
+      desktopEditor.dispose();
+      desktopRoot.remove();
+    } finally {
+      delete window.sibcutDesktop;
+    }
+  });
 });

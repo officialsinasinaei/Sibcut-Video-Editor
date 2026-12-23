@@ -300,7 +300,7 @@ export class Home {
     this.grid = h('div.project-grid', { role: 'list', 'aria-label': 'Projects' });
     this.count = h('span.home-count');
     const section = h('div.home-view',
-      h('h1.sr-only', 'Video Studio'),
+      h('h1.sr-only', appTitle()),
       h('section.home-start', { 'aria-label': 'Start a project' },
         banner,
         h('div.quick-row', { role: 'group', 'aria-label': 'Quick start' }, importCard, fileCard, tplCard),

@@ -37,13 +37,20 @@ const CLOSE_GLYPH = () => captionSvg([
 
 /**
  * Mount the Sibcut desktop titlebar above `#app` when running in Electron.
- * Returns `{ el, dispose }` or `null` in non-desktop environments.
+ * Returns `{ el, setTitle, dispose }` or `null` in non-desktop environments.
  */
 export function mountDesktopTitlebar(title = 'Sibcut') {
   const bridge = getDesktopBridge();
   if (!bridge) return null;
 
   document.documentElement.dataset.desktop = 'true';
+
+  const fallbackTitle = title;
+  const titleEl = h('span.desktop-titlebar-title', fallbackTitle);
+  const setTitle = (next) => {
+    const text = String(next || '').trim() || fallbackTitle;
+    if (titleEl.textContent !== text) titleEl.textContent = text;
+  };
 
   const minBtn = h('button.desktop-win-btn', {
     type: 'button',
@@ -72,7 +79,7 @@ export function mountDesktopTitlebar(title = 'Sibcut') {
   const bar = h('header.desktop-titlebar', { 'aria-label': 'Window title bar', 'data-maximized': 'false' },
     h('div.desktop-titlebar-brand',
       appIcon(16),
-      h('span.desktop-titlebar-title', title),
+      titleEl,
     ),
     h('div.desktop-window-controls', minBtn, maxBtn, closeBtn),
   );
@@ -97,12 +104,22 @@ export function mountDesktopTitlebar(title = 'Sibcut') {
     if (!disposed && !receivedEvent) syncMaximized(next);
   }).catch(() => {});
 
+  let titleObserver = null;
+  if (typeof MutationObserver === 'function' && document.head) {
+    titleObserver = new MutationObserver(() => {
+      if (!disposed) setTitle(document.title);
+    });
+    titleObserver.observe(document.head, { childList: true, characterData: true, subtree: true });
+  }
+
   document.body.prepend(bar);
 
   return {
     el: bar,
+    setTitle,
     dispose() {
       disposed = true;
+      titleObserver?.disconnect();
       offMax?.();
       bar.remove();
       delete document.documentElement.dataset.desktop;

@@ -270,4 +270,27 @@ describe('shortcuts dialog keyboard focus', () => {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
     expect(document.activeElement).toBe(row('Play or pause').querySelector('.kbd-chip'));
   });
+
+  it.each([{ isComposing: true }, { keyCode: 229 }])('ignores IME composition keys while recording (%j)', (composition) => {
+    const { commands } = setup();
+    const d = openShortcutsDialog(commands);
+    const chip = row('Play or pause').querySelector('.kbd-chip');
+    chip.click();
+    expect(chip.classList.contains('recording')).toBe(true);
+
+    const compKey = new KeyboardEvent('keydown', { key: 'F8', code: 'F8', bubbles: true, cancelable: true, ...composition });
+    document.dispatchEvent(compKey);
+    expect(compKey.defaultPrevented).toBe(false);
+    expect(chip.classList.contains('recording')).toBe(true);
+    expect(commands.get('play').keys).toEqual(['Space']);
+
+    const compEsc = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true, ...composition });
+    document.dispatchEvent(compEsc);
+    expect(compEsc.defaultPrevented).toBe(false);
+    expect(chip.classList.contains('recording')).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    expect(chip.classList.contains('recording')).toBe(false);
+    d.close();
+  });
 });

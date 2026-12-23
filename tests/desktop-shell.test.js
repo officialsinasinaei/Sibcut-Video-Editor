@@ -116,4 +116,35 @@ describe('desktop titlebar', () => {
     expect(bridge._listenerCount()).toBe(0);
     expect(document.querySelector('.desktop-titlebar')).toBeNull();
   });
+
+  it('syncs the desktop titlebar text with document.title and setTitle, reverting on empty title', async () => {
+    window.sibcutDesktop = createMockDesktopBridge();
+    document.title = 'Sibcut';
+
+    const handle = mountDesktopTitlebar('Sibcut');
+    const titleEl = document.querySelector('.desktop-titlebar-title');
+    expect(titleEl.textContent).toBe('Sibcut');
+
+    document.title = 'Holiday - Sibcut';
+    await Promise.resolve();
+    expect(titleEl.textContent).toBe('Holiday - Sibcut');
+
+    document.title = 'Sibcut';
+    await Promise.resolve();
+    expect(titleEl.textContent).toBe('Sibcut');
+
+    document.title = '';
+    await Promise.resolve();
+    expect(titleEl.textContent).toBe('Sibcut');
+
+    handle.setTitle('Custom Title');
+    expect(titleEl.textContent).toBe('Custom Title');
+    handle.setTitle('   ');
+    expect(titleEl.textContent).toBe('Sibcut');
+
+    handle.dispose();
+    document.title = 'After Dispose - Sibcut';
+    await Promise.resolve();
+    expect(titleEl.textContent).toBe('Sibcut');
+  });
 });

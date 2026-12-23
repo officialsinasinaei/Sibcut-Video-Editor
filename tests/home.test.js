@@ -543,4 +543,18 @@ describe('open project file routing', () => {
     webItem.click();
     expect(bundleClick).toHaveBeenCalledTimes(1);
   });
+
+  it('uses appTitle() for the Home screen-reader heading on desktop and web', async () => {
+    window.sibcutDesktop = { isDesktop: true };
+    const h = mount(new Library(memoryBackend()));
+    await settle();
+    expect(root.querySelector('h1.sr-only').textContent).toBe('Sibcut');
+    h.dispose();
+
+    delete window.sibcutDesktop;
+    const w = mount(new Library(memoryBackend()));
+    await settle();
+    expect(root.querySelector('h1.sr-only').textContent).toBe('Video Studio');
+    w.dispose();
+  });
 });

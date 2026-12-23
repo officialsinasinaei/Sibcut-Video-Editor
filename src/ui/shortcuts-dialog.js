@@ -174,6 +174,7 @@ export function openShortcutsDialog(commands) {
     chip.textContent = 'Press keys...';
     status.textContent = `Press the new shortcut for "${cmd.label}". Escape cancels.`;
     const onKey = async (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.key === 'Escape' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {

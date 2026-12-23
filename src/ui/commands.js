@@ -245,19 +245,23 @@ export function createCommands(ctx) {
      * from a key with the command modifier, so typed characters stay with the field.
      */
     handleKey(e, { where } = {}) {
+      let matchedDisabled = false;
       for (const c of list) {
         if (where === 'field' && !c.typing) continue;
         if (where === 'dialog' && c.typing !== 'anywhere') continue;
         for (const k of c.keys) {
           if (where && !/^(Mod|Ctrl)\+/.test(k)) continue;
           if (matchShortcut(e, k)) {
-            if (c.enabled && !c.enabled()) return true;
+            if (c.enabled && !c.enabled()) {
+              matchedDisabled = true;
+              break;
+            }
             c.run();
             return true;
           }
         }
       }
-      return false;
+      return matchedDisabled;
     },
   };
 }

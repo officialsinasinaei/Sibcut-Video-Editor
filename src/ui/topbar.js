@@ -7,7 +7,7 @@ import { icon, appIcon } from '../lib/icons.js';
 import { menuButton } from './menu.js';
 import { getTheme, setTheme, prefs } from './prefs.js';
 import { promptDialog, toast } from './dialog.js';
-import { isDesktop } from '../desktop/bridge.js';
+import { appTitle, isDesktop } from '../desktop/bridge.js';
 
 export function themeMenuItems() {
   const t = getTheme();
@@ -87,7 +87,7 @@ export function createTopbar(ctx) {
     { label: 'Theme', icon: 'sun', submenu: themeMenuItems },
     cmd('shortcuts', { icon: 'keyboard', label: 'Keyboard shortcuts' }),
     'separator',
-    { label: 'About Video Studio', icon: 'info', onSelect: () => ctx.openAbout() },
+    { label: `About ${appTitle()}`, icon: 'info', onSelect: () => ctx.openAbout() },
   ], { label: 'Main menu' });
 
   // Desktop menu bar; on narrow windows the app menu above holds everything.
@@ -174,7 +174,7 @@ export function createTopbar(ctx) {
     Help: () => [
       cmd('shortcuts', { icon: 'keyboard', label: 'Keyboard shortcuts' }),
       'separator',
-      { label: 'About Video Studio', icon: 'info', onSelect: () => ctx.openAbout() },
+      { label: `About ${appTitle()}`, icon: 'info', onSelect: () => ctx.openAbout() },
     ],
   };
   const menubar = h('nav.menubar', { 'aria-label': 'Menu bar' }, Object.entries(menus).map(([name, items]) => {
