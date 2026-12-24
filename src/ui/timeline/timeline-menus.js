@@ -10,10 +10,8 @@ import { LABEL_COLORS, LABEL_NAMES, EASE_LABELS } from '../organize-actions.js';
 
 export function openTrackMenu({ store, actions }, anchor, track, trackNames) {
   const av = track.kind === 'audio' || track.kind === 'video';
-  const tracks = store.project.tracks;
-  const i = tracks.indexOf(track);
-  const canUp = !track.main && tracks[i - 1]?.kind === track.kind && !tracks[i - 1]?.main;
-  const canDown = !track.main && tracks[i + 1]?.kind === track.kind && !tracks[i + 1]?.main;
+  const canUp = T.canMoveTrack(store.project, track.id, -1);
+  const canDown = T.canMoveTrack(store.project, track.id, 1);
   showMenu(anchor, [
     { label: 'Rename track...', icon: 'pencil', onSelect: () => actions.renameTrack(track.id) },
     { label: 'Select all clips on track', icon: 'select', disabled: !track.clips.length, onSelect: () => actions.selectTrackClips(track.id) },
@@ -30,6 +28,7 @@ export function openTrackMenu({ store, actions }, anchor, track, trackNames) {
     } : null,
     { label: 'Track height', icon: 'rows', submenu: () => ['small', 'medium', 'large'].map((sz) => ({ label: sz[0].toUpperCase() + sz.slice(1), radio: true, checked: (track.size || 'medium') === sz, onSelect: () => actions.setTrackSize(track.id, sz) })) },
     'separator',
+    { label: 'Move to top', icon: 'arrowUp', disabled: !canUp, onSelect: () => actions.moveTrackToTop(track.id) },
     { label: 'Move up', icon: 'arrowUp', disabled: !canUp, onSelect: () => actions.moveTrack(track.id, -1) },
     { label: 'Move down', icon: 'arrowDown', disabled: !canDown, onSelect: () => actions.moveTrack(track.id, 1) },
     { label: `Add ${trackNames[track.kind].toLowerCase()} track above`, icon: 'insertAbove', onSelect: () => actions.addTrackNear(track.id, track.kind, false) },

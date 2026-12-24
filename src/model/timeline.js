@@ -3,13 +3,13 @@
  * snapshots it for undo before calling) and never touch the DOM, so they are
  * covered directly by unit tests.
  *
- * Track order in project.tracks is visual order, top to bottom:
- *   effect / filter / adjust tracks, text tracks, overlay video tracks,
- *   the main video track, audio tracks.
+ * Track order in project.tracks is visual order, top to bottom.
+ * Non-main visual overlay tracks (video, text, effect, filter, adjust) may
+ * be reordered freely above the base track; audio tracks stay below it.
  */
 import { uid } from '../lib/ids.js';
 import { US } from '../lib/time.js';
-import { TRACK_KIND_FOR, makeTrack } from './project.js';
+import { TRACK_KIND_FOR, VISUAL_KINDS, makeTrack } from './project.js';
 import { splitKeyframes, shiftKeyframes, scaleKeyframes, keepLastKeyValue } from './keyframes.js';
 import { beatTimes } from './audio.js';
 import { hasCurve, sourceOffset, sourceSpan, sliceCurve, meanSpeed, edgeSpeeds, localAtSource, normalizeCurve, remapKeyframes, curveTable, curveDuration } from './speed-curve.js';
@@ -1232,18 +1232,46 @@ export function deleteTrack(project, id) {
   return true;
 }
 
-/**
- * Move a track one step up (dir -1) or down (dir 1) past a neighbor of the
- * same kind. Overlay video tracks stay above the base track.
- */
-export function moveTrack(project, id, dir) {
+/** Whether a track can move one step up (dir -1) or down (dir 1). */
+export function canMoveTrack(project, id, dir) {
   const tracks = project.tracks;
   const i = tracks.findIndex((t) => t.id === id);
   if (i < 0 || tracks[i].main) return false;
+  const other = tracks[i + dir];
+  if (!other || other.main) return false;
+  if (tracks[i].kind === 'audio') return other.kind === 'audio';
+  return VISUAL_KINDS.has(tracks[i].kind) && VISUAL_KINDS.has(other.kind);
+}
+
+/**
+ * Move a track one step up (dir -1) or down (dir 1). Visual overlay tracks
+ * can cross each other freely above the base track; audio tracks stay below.
+ */
+export function moveTrack(project, id, dir) {
+  if (!canMoveTrack(project, id, dir)) return false;
+  const tracks = project.tracks;
+  const i = tracks.findIndex((t) => t.id === id);
   const j = i + dir;
-  const other = tracks[j];
-  if (!other || other.main || other.kind !== tracks[i].kind) return false;
   [tracks[i], tracks[j]] = [tracks[j], tracks[i]];
+  return true;
+}
+
+/** Move a non-main track to the top of its section (index 0 for visual overlays). */
+export function moveTrackToTop(project, id) {
+  const tracks = project.tracks;
+  const i = tracks.findIndex((t) => t.id === id);
+  if (i < 0 || tracks[i].main || !canMoveTrack(project, id, -1)) return false;
+  const isAudio = tracks[i].kind === 'audio';
+  let dest = i;
+  while (dest > 0) {
+    const prev = tracks[dest - 1];
+    if (!prev || prev.main) break;
+    if (isAudio ? prev.kind !== 'audio' : !VISUAL_KINDS.has(prev.kind)) break;
+    dest--;
+  }
+  if (dest === i) return false;
+  const [moved] = tracks.splice(i, 1);
+  tracks.splice(dest, 0, moved);
   return true;
 }
 

@@ -3,7 +3,7 @@ import {
   addClip, mainTrack, findClip, pasteClips, duplicateClip, splitClip,
   setDisabled, groupClips, ungroupClips, groupMembers, expandGroups, regroup, setClipLabel,
   clipsOnSide, clipsFrom, setRangeIn, setRangeOut, clearRange, rangeFromClips,
-  updateMarker, adjacentMarker, renameTrack, deleteTrack, moveTrack, toggleSolo, setTrackSize, insertTrackNear,
+  updateMarker, adjacentMarker, renameTrack, deleteTrack, canMoveTrack, moveTrack, moveTrackToTop, toggleSolo, setTrackSize, insertTrackNear,
   moveKeyTime, setKeyEaseAt, removeKeysAt, keyEaseAt,
 } from '../src/model/timeline.js';
 import { normalizeProject } from '../src/model/project.js';
@@ -223,6 +223,43 @@ describe('track management', () => {
     expect(deleteTrack(p, mainTrack(p).id)).toBe(true);
     expect(mainTrack(p).clips.length).toBe(0);
     expect(deleteTrack(p, mainTrack(p).id)).toBe(false);
+  });
+
+  it('allows visual overlay tracks to move above/below text tracks while keeping base and audio boundaries', () => {
+    const p = fixture();
+    const txt1 = clip('text', 0, 2);
+    const txt2 = clip('text', 0, 2);
+    const vidOverlay = clip('video', 0, 2);
+    const aud = clip('audio', 0, 2);
+    addClip(p, vidOverlay, { ...FREE, main: false });
+    addClip(p, txt1, FREE);
+    addClip(p, txt2, FREE);
+    addClip(p, aud, FREE);
+    const vTrack = findClip(p, vidOverlay.id).track;
+    const tTracks = p.tracks.filter((t) => t.kind === 'text');
+    const aTrack = findClip(p, aud.id).track;
+    const main = mainTrack(p);
+
+    // Overlay video can move up past text tracks all the way to index 0.
+    expect(canMoveTrack(p, vTrack.id, -1)).toBe(true);
+    expect(moveTrack(p, vTrack.id, -1)).toBe(true);
+    expect(p.tracks.indexOf(vTrack)).toBeLessThan(p.tracks.indexOf(tTracks[tTracks.length - 1]));
+    expect(moveTrackToTop(p, vTrack.id)).toBe(true);
+    expect(p.tracks[0]).toBe(vTrack);
+    expect(canMoveTrack(p, vTrack.id, -1)).toBe(false);
+    expect(moveTrackToTop(p, vTrack.id)).toBe(false);
+
+    // Still cannot cross the base track or move audio into visual tracks.
+    expect(canMoveTrack(p, main.id, -1)).toBe(false);
+    expect(canMoveTrack(p, main.id, 1)).toBe(false);
+    expect(canMoveTrack(p, aTrack.id, -1)).toBe(false);
+    expect(moveTrack(p, aTrack.id, -1)).toBe(false);
+
+    // Moving down returns overlay video below text tracks, stopping above base.
+    expect(moveTrack(p, vTrack.id, 1)).toBe(true);
+    expect(moveTrack(p, vTrack.id, 1)).toBe(true);
+    expect(p.tracks.indexOf(vTrack)).toBeLessThan(p.tracks.indexOf(main));
+    expect(canMoveTrack(p, vTrack.id, 1)).toBe(false);
   });
 
   it('inserts a track next to another, never a video track below the base', () => {

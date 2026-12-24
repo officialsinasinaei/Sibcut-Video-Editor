@@ -335,6 +335,9 @@ export function createOrganizeActions(ctx) {
     moveTrack(trackId, dir) {
       store.update('Move track', (p) => T.moveTrack(p, trackId, dir), { structural: false });
     },
+    moveTrackToTop(trackId) {
+      store.update('Move track to top', (p) => T.moveTrackToTop(p, trackId), { structural: false });
+    },
     toggleSolo(trackId) {
       store.update('Solo track', (p) => T.toggleSolo(p, trackId), { structural: false });
     },

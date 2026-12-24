@@ -77,21 +77,23 @@ export function createTimelineDrag(ctx, env) {
     if (!rows.length) return null;
     if (y < rows[0].y) {
       if (kind === 'audio') return null;
-      const idx = kind === 'video' ? store.project.tracks.findIndex((t) => t.kind === 'video') : 0;
-      return { newTrackAt: Math.max(0, idx), y: rows[0].y - 6 };
+      return { newTrackAt: 0, y: rows[0].y - 6 };
     }
     const last = rows[rows.length - 1];
     if (y >= last.y + last.h) {
       if (kind !== 'audio') return null;
       return { newTrackAt: store.project.tracks.length, y: last.y + last.h + 2 };
     }
-    // Between rows: a new track there if the neighbors allow that kind.
+    // Between rows: visual overlays may be placed between any visual tracks above the base track.
+    const mainIdx = store.project.tracks.findIndex((t) => t.main);
     for (let i = 0; i < rows.length - 1; i++) {
       const a = rows[i];
       const b = rows[i + 1];
       if (y >= a.y + a.h && y < b.y) {
-        const ok = a.track.kind === kind || b.track.kind === kind;
-        if (ok && !(kind === 'video' && b.index > store.project.tracks.findIndex((t) => t.main))) return { newTrackAt: b.index, y: b.y - 3 };
+        const ok = kind === 'audio'
+          ? (a.track.kind === 'audio' || b.track.kind === 'audio')
+          : (a.track.kind !== 'audio' && b.track.kind !== 'audio' && (mainIdx < 0 || b.index <= mainIdx));
+        if (ok) return { newTrackAt: b.index, y: b.y - 3 };
       }
     }
     return null;
