@@ -35,15 +35,15 @@ const HEAVY_BITRATE = 30e6;
 /** Below this a file at proxy size or smaller gains nothing from a proxy. */
 const LIGHT_BITRATE = 8e6;
 
-/** The project's proxy mode ('auto' when unset). */
+/** The project's proxy mode ('off' when unset). */
 export function proxyMode(project) {
   const m = project?.settings?.proxy;
-  return m === 'off' || m === 'on' ? m : 'auto';
+  return m === 'on' || m === 'auto' ? m : 'off';
 }
 
-/** Value to store for a mode: auto is the default and is not stored. */
+/** Value to store for a mode: off is the default and is not stored. */
 export function normalizeProxyMode(v) {
-  return v === 'off' || v === 'on' ? v : undefined;
+  return v === 'on' || v === 'auto' ? v : undefined;
 }
 
 /** Whether an asset is video with a picture that a proxy could stand in for. */
@@ -96,14 +96,15 @@ export function proxyWorthwhile(asset) {
 
 /**
  * Whether the mode asks for a proxy of this asset: 'on' for every video a
- * proxy helps, 'auto' for heavy or slow ones, 'off' never. slow: the
- * preview has had trouble decoding it on this device.
+ * proxy helps, 'off' and 'auto' never (auto-proxy is disabled; use manual
+ * Create proxy or explicit 'on'). slow: the preview has had trouble decoding
+ * it on this device.
  */
 export function wantsProxy(asset, mode, { slow = false } = {}) {
-  if (!canProxy(asset) || mode === 'off') return false;
+  if (!canProxy(asset) || mode === 'off' || mode === 'auto') return false;
   if (slow || needsProxyToPlay(asset)) return true;
   if (mode === 'on') return proxyWorthwhile(asset);
-  return Boolean(heavyReason(asset));
+  return false;
 }
 
 /**

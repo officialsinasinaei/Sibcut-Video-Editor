@@ -594,11 +594,15 @@ export class PlaybackScheduler {
             prevTk = tk;
             const items = collectVideoLayers(evaluate(h.store.project, tk));
             for (const item of items) {
+              const needsCut = clipNeedsPersonMatte(item.clip);
+              // Standard clips playing through native hardware <video> skip WebCodecs decode completely.
+              if (h.state === 'playing' && !needsCut && !item.smoothSlow && !item.clip?.freeze && h._hasNativeVideo?.(item.clip?.id)) {
+                continue;
+              }
               const asset = h.previewAsset(item.asset);
               if (h.frames.isFailed(asset)) continue;
               const sec = (item.sourceTime || 0) / US;
               const idx = sourceFrameIdx(asset, sec, fps);
-              const needsCut = clipNeedsPersonMatte(item.clip);
               const mFps = needsCut ? matteFpsFor(asset, fps) : fps;
               const mIdx = needsCut ? matteFrameIdx(asset, sec, fps) : idx;
               if (needsCut && mc) {

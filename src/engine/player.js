@@ -572,7 +572,8 @@ export class Player extends Emitter {
     }
 
     const hasVideoAtStart = collectVideoLayers(evaluate(this.store.project, startTime)).length > 0;
-    const lead = (hasVideoAtStart || this._hasCutout) ? BUFFER_LEAD_FRAMES : 0;
+    const nativeOnly = hasVideoAtStart && this._nativeVideoReadyAt(collectVideoLayers(evaluate(this.store.project, startTime)));
+    const lead = (!nativeOnly && (hasVideoAtStart || this._hasCutout)) ? BUFFER_LEAD_FRAMES : 0;
     const readyNow = lead === 0 || this.scheduler.allVideoFramesReady(startTime, lead);
     this.state = readyNow ? 'playing' : 'buffering';
     if (this.state === 'buffering') {
@@ -675,6 +676,27 @@ export class Player extends Emitter {
     }
   }
 
+  _nativeVideoEl(clipId) {
+    if (!clipId || this.state !== 'playing') return null;
+    const entry = this._frameElements?.get(clipId);
+    const el = entry?.el;
+    if (!el || el.tagName !== 'VIDEO' || el.readyState < 2 || !(el.videoWidth > 0) || el.seeking) return null;
+    return el;
+  }
+
+  _hasNativeVideo(clipId) {
+    return Boolean(this._nativeVideoEl(clipId));
+  }
+
+  _nativeVideoReadyAt(layers) {
+    if (!layers?.length) return false;
+    for (const item of layers) {
+      if (clipNeedsPersonMatte(item.clip) || item.smoothSlow || item.clip?.freeze) return false;
+      if (item.clip?.muted) return false;
+    }
+    return true;
+  }
+
   _resolve(layer) {
     if (layer.kind === 'text' || layer.kind === 'sticker' || layer.kind === 'avatar') return this.text.get(layer, this.renderScale);
     if (layer.kind !== 'media' || !layer.asset) return null;
@@ -749,6 +771,22 @@ export class Player extends Emitter {
     }
 
     const clipKey = layer.clip?.id || `${asset.id}:${layer.trackIndex ?? 0}`;
+    if (this.state === 'playing' && !layer.smoothSlow && !layer.clip?.freeze) {
+      const el = this._nativeVideoEl(layer.clip?.id);
+      if (el) {
+        // Native hardware-decoded <video> direct to WebGL: locked 30/60 FPS, zero CanvasSink copy churn,
+        // zero VideoFrame pool exhaustion. Upload only when Chromium advances currentTime.
+        return {
+          key: `nv:${clipKey}`,
+          source: el,
+          mediaTime: el.currentTime,
+          fps,
+          width: (asset.proxyOf && asset.width) || el.videoWidth,
+          height: (asset.proxyOf && asset.height) || el.videoHeight,
+          version: Math.round(el.currentTime * 1000),
+        };
+      }
+    }
     const texKey = `fc:${clipKey}`;
     const exact = this.frameCache.getExact(asset.id, idx);
     if (exact?.canvas) {

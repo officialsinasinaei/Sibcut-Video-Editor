@@ -1347,6 +1347,7 @@ export function createPlayerView(ctx) {
   };
   const onFrame = () => {
     updateTime();
+    if (!bufferingPill.hidden && player.state !== 'buffering' && !player.buffering) syncBuffering(false);
     if (!player.playing) drawOverlay();
   };
   const offs = [
