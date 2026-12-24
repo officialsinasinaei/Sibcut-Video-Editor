@@ -15,6 +15,7 @@ import { dropColorKeys } from '../../model/text-style.js';
 import { resetContentTiming } from '../../model/inherited-motion.js';
 import { MAX_CLIP_EFFECTS, canHaveEffects, addClipEffect, clearClipEffects, removeClipEffect, setClipEffectOn } from '../../model/clip-effects.js';
 import { STACKED_REVEAL_PRESET, applyStackedReveal } from '../../model/subtitle-stack.js';
+import { moveClipsToTop } from '../../model/timeline.js';
 import { defaultLength } from '../preferences-dialog.js';
 import { toast } from '../dialog.js';
 import { createScope, propSection, row, tabSet, uidFor } from './common.js';
@@ -259,6 +260,25 @@ export function multiView(ctx) {
     }
   }
   const selectedTextClips = list.filter((c) => c.type === 'text');
+  const moveTopBtn = selectedTextClips.length >= 2
+    ? h('button.btn.small', { type: 'button', 'data-tip': 'Move selected subtitles onto a new track above all video layers' }, icon('arrowUp', 14), 'Move to top')
+    : null;
+  if (moveTopBtn) {
+    moveTopBtn.addEventListener('click', () => {
+      let moved = 0;
+      store.update('Move subtitles to top', (proj) => {
+        moved = moveClipsToTop(proj, store.selection);
+        if (!moved) return false;
+      });
+      if (moved) {
+        const msg = `Moved ${moved} clip${moved === 1 ? '' : 's'} to top above video.`;
+        toast(msg, { kind: 'success' });
+        announce(msg);
+      } else {
+        toast('Selected clips are already on top.', { kind: 'info' });
+      }
+    });
+  }
   const presetsSection = (() => {
     if (selectedTextClips.length < 2) return null;
     const descId = uidFor('preset-desc');
@@ -621,7 +641,7 @@ export function multiView(ctx) {
     fillSection,
     animSection,
     fxSection,
-    h('div.insp-actions', resetPos, closeGaps, del),
+    h('div.insp-actions', moveTopBtn, resetPos, closeGaps, del),
   );
   return { el, scope };
 }

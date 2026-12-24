@@ -542,9 +542,15 @@ export function createTimelineDrag(ctx, env) {
     const group = withGroup ? new Set(T.groupMembers(store.project, id)) : null;
     // Where each moving clip starts, found in one pass (selections can hold thousands of clips).
     const starts = new Map();
+    let allSameTrack = true;
     for (const t of store.project.tracks) {
       if (t.locked) continue;
-      for (const c of t.clips) if (store.selection.has(c.id) || c.id === id || group?.has(c.id)) starts.set(c.id, c.start);
+      for (const c of t.clips) {
+        if (store.selection.has(c.id) || c.id === id || group?.has(c.id)) {
+          starts.set(c.id, c.start);
+          if (t !== track) allSameTrack = false;
+        }
+      }
     }
     const moving = [...starts.keys()];
     const copying = Boolean(e.altKey);
@@ -607,7 +613,15 @@ export function createTimelineDrag(ctx, env) {
       dt = start - origStart;
       let dy = 0;
       insertLine.hidden = true;
-      const dropT = moving.length === 1 ? dropTarget(kind, p.y) : null;
+      const canDropTrack = moving.length === 1 || (!copying && allSameTrack && !track.main);
+      const rawDrop = canDropTrack ? dropTarget(kind, p.y) : null;
+      const dropT = (moving.length > 1 && rawDrop?.row?.track?.main) ? null : rawDrop;
+      // Avoid accidental tiny horizontal shift when dragging a multi-clip stack straight up/down onto another track.
+      if (moving.length > 1 && dropT && (dropT.newTrackAt !== undefined || dropT.row?.track !== track) && Math.abs(p.x - p0.x) < 12) {
+        start = origStart;
+        dt = 0;
+        showSnap(null);
+      }
       if (dropT?.row) {
         dy = dropT.row.y - startRow.y;
         target = { start, trackId: dropT.row.track.id };
@@ -627,6 +641,7 @@ export function createTimelineDrag(ctx, env) {
       } else {
         target = { start, trackId: track.id };
       }
+      const moveAllY = allSameTrack && Boolean(dropT);
       if (copying) {
         for (const g of ghosts) {
           const st = starts.get(g.id);
@@ -637,7 +652,7 @@ export function createTimelineDrag(ctx, env) {
         for (const n of nodes) {
           const st = starts.get(n.dataset.id);
           if (st === undefined) continue;
-          n.style.transform = `translate(${timeToX(st + dt)}px, ${n.dataset.id === id ? dy : 0}px)`;
+          n.style.transform = `translate(${timeToX(st + dt)}px, ${(moveAllY || n.dataset.id === id) ? dy : 0}px)`;
         }
       }
     };

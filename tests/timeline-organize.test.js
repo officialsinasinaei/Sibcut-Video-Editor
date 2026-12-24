@@ -3,7 +3,7 @@ import {
   addClip, mainTrack, findClip, pasteClips, duplicateClip, splitClip,
   setDisabled, groupClips, ungroupClips, groupMembers, expandGroups, regroup, setClipLabel,
   clipsOnSide, clipsFrom, setRangeIn, setRangeOut, clearRange, rangeFromClips,
-  updateMarker, adjacentMarker, renameTrack, deleteTrack, canMoveTrack, moveTrack, moveTrackToTop, toggleSolo, setTrackSize, insertTrackNear,
+  updateMarker, adjacentMarker, renameTrack, deleteTrack, canMoveTrack, moveTrack, moveTrackToTop, moveClipsToTop, moveClip, toggleSolo, setTrackSize, insertTrackNear,
   moveKeyTime, setKeyEaseAt, removeKeysAt, keyEaseAt,
 } from '../src/model/timeline.js';
 import { normalizeProject } from '../src/model/project.js';
@@ -260,6 +260,57 @@ describe('track management', () => {
     expect(moveTrack(p, vTrack.id, 1)).toBe(true);
     expect(p.tracks.indexOf(vTrack)).toBeLessThan(p.tracks.indexOf(main));
     expect(canMoveTrack(p, vTrack.id, 1)).toBe(false);
+  });
+
+  it('moves multiple selected same-track subtitles together onto a new track above a video overlay', () => {
+    const p = fixture();
+    const vidOverlay = clip('video', 0, 10);
+    const keep = clip('text', 0, 1);
+    const sub1 = clip('text', 1, 1);
+    const sub2 = clip('text', 2, 1);
+    const sub3 = clip('text', 3, 1);
+    addClip(p, vidOverlay, { ...FREE, main: false });
+    addClip(p, keep, FREE);
+    const tTrack = findClip(p, keep.id).track;
+    tTrack.clips.push(sub1, sub2, sub3);
+    moveTrackToTop(p, findClip(p, vidOverlay.id).track.id);
+
+    const vIdxBefore = p.tracks.findIndex((t) => t.clips.some((c) => c.id === vidOverlay.id));
+    expect(vIdxBefore).toBe(0);
+
+    const moved = moveClip(p, sub1.id, { start: sub1.start, newTrackAt: 0 }, { ripple: true, with: [sub1.id, sub2.id, sub3.id] });
+    expect(moved).toBe(true);
+
+    const newTrack = p.tracks[0];
+    expect(newTrack.kind).toBe('text');
+    expect(newTrack.clips.map((c) => c.id)).toEqual([sub1.id, sub2.id, sub3.id]);
+    expect(newTrack.clips.map((c) => c.start)).toEqual([s(1), s(2), s(3)]);
+    // Unselected subtitle stays on the original track below the video overlay.
+    expect(tTrack.clips.map((c) => c.id)).toEqual([keep.id]);
+    expect(p.tracks.indexOf(newTrack)).toBeLessThan(p.tracks.findIndex((t) => t.clips.some((c) => c.id === vidOverlay.id)));
+  });
+
+  it('moves selected subtitles to top above a video overlay while keeping unselected clips below', () => {
+    const p = fixture();
+    const vidOverlay = clip('video', 0, 10);
+    const keep = clip('text', 0, 1);
+    const sub1 = clip('text', 1, 1);
+    const sub2 = clip('text', 2, 1);
+    addClip(p, vidOverlay, { ...FREE, main: false });
+    addClip(p, keep, FREE);
+    const tTrack = findClip(p, keep.id).track;
+    tTrack.clips.push(sub1, sub2);
+    moveTrackToTop(p, findClip(p, vidOverlay.id).track.id);
+
+    const moved = moveClipsToTop(p, [sub1.id, sub2.id]);
+    expect(moved).toBe(2);
+    expect(p.tracks[0].kind).toBe('text');
+    expect(p.tracks[0].clips.map((c) => c.id)).toEqual([sub1.id, sub2.id]);
+    expect(p.tracks[0].clips.map((c) => c.start)).toEqual([s(1), s(2)]);
+    expect(p.tracks[1].clips.some((c) => c.id === vidOverlay.id)).toBe(true);
+    expect(tTrack.clips.map((c) => c.id)).toEqual([keep.id]);
+    // Calling again when already cleanly at top is a no-op.
+    expect(moveClipsToTop(p, [sub1.id, sub2.id])).toBe(0);
   });
 
   it('inserts a track next to another, never a video track below the base', () => {

@@ -376,6 +376,8 @@ export function moveClip(project, id, target, opts = {}) {
       if (from !== main && dest === from && hosted(clip, from, origStart)) clip.start = origStart;
     }
     for (const o of others) if (!follows.has(o.clip)) o.clip.start += dt;
+    const sameSourceTrack = others.length > 0 && others.every((o) => o.track === from);
+    const moveSiblingsToDest = sameSourceTrack && !from.main && !dest.main && dest !== from && dest.kind === from.kind && !dest.locked;
     for (const t of new Set(others.map((o) => o.track))) sortTrack(t);
     if (dest.main && opts.ripple) {
       const index = mainInsertIndex(project, clip.start, clip.id);
@@ -397,6 +399,24 @@ export function moveClip(project, id, target, opts = {}) {
       const alt = trackWithRoom(project, dest.kind, clip.start, clipEnd(clip), moving);
       alt.clips.push(clip);
       sortTrack(alt);
+    }
+    if (moveSiblingsToDest) {
+      // Move all siblings from the same source track onto the destination track together
+      // (preserving relative offsets when dragging multiple selected subtitles across tracks).
+      const movedIds = new Set(others.map((o) => o.clip.id));
+      from.clips = from.clips.filter((c) => !movedIds.has(c.id));
+      for (const o of others) {
+        if (!trackAccepts(dest, o.clip)) {
+          from.clips.push(o.clip);
+        } else if (trackFree(dest, o.clip.start, clipEnd(o.clip), new Set([o.clip.id]))) {
+          dest.clips.push(o.clip);
+        } else {
+          const alt = trackWithRoom(project, dest.kind, o.clip.start, clipEnd(o.clip), new Set([o.clip.id]));
+          alt.clips.push(o.clip);
+        }
+      }
+      sortTrack(from);
+      sortTrack(dest);
     }
     resolveOverlaps(project);
     return true;
@@ -1273,6 +1293,40 @@ export function moveTrackToTop(project, id) {
   const [moved] = tracks.splice(i, 1);
   tracks.splice(dest, 0, moved);
   return true;
+}
+
+/**
+ * Move all unlocked selected non-main visual clips to new track(s) at the top
+ * of the timeline (index 0), preserving exact timings and relative track order.
+ * Unselected clips stay put on their original tracks.
+ */
+export function moveClipsToTop(project, selectionIds) {
+  const sel = selectionIds instanceof Set ? selectionIds : new Set(selectionIds);
+  if (!sel.size) return 0;
+  const groups = [];
+  for (const track of project.tracks) {
+    if (track.main || track.locked || !VISUAL_KINDS.has(track.kind)) continue;
+    const picked = track.clips.filter((c) => sel.has(c.id));
+    if (picked.length) groups.push({ track, picked });
+  }
+  if (!groups.length) return 0;
+  // Already at top with nothing unselected sharing those tracks? No-op.
+  const alreadyTop = groups.every((g, i) => project.tracks[i] === g.track && g.picked.length === g.track.clips.length);
+  if (alreadyTop) return 0;
+  let moved = 0;
+  const newTracks = [];
+  for (const { track, picked } of groups) {
+    const pickedSet = new Set(picked.map((c) => c.id));
+    track.clips = track.clips.filter((c) => !pickedSet.has(c.id));
+    const fresh = makeTrack(track.kind);
+    fresh.clips = picked;
+    sortTrack(fresh);
+    newTracks.push(fresh);
+    moved += picked.length;
+  }
+  project.tracks.unshift(...newTracks);
+  pruneTracks(project);
+  return moved;
 }
 
 /** Toggle solo; when any track is soloed only soloed tracks are heard. */
