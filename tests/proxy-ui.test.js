@@ -62,16 +62,16 @@ describe('proxy setting in the project details', () => {
     const group = insp.el.querySelector('.proxy-mode');
     expect(group.getAttribute('aria-label')).toBe('Proxy media');
     const radio = (label) => [...group.querySelectorAll('[role=radio]')].find((b) => b.textContent === label);
-    expect(radio('Off').getAttribute('aria-checked')).toBe('true');
+    expect(radio('Auto').getAttribute('aria-checked')).toBe('true');
     expect(insp.el.querySelector('.proxy-status').textContent).toBe('Proxies: 1 ready (5 B).');
-    expect(insp.el.textContent).toMatch(/always plays the original files/);
+    expect(insp.el.textContent).toMatch(/exports always use the original files/);
 
-    radio('Auto').click();
-    expect(store.project.settings.proxy).toBe('auto');
+    radio('Off').click();
+    expect(store.project.settings.proxy).toBe('off');
+    expect(insp.el.textContent).toMatch(/always plays the original files/);
     radio('On').click();
     expect(store.project.settings.proxy).toBe('on');
-    expect(insp.el.textContent).toMatch(/exports always use the original files/);
-    radio('Off').click();
+    radio('Auto').click();
     expect(store.project.settings).not.toHaveProperty('proxy');
     store.undo();
     expect(store.project.settings.proxy).toBe('on');
@@ -178,7 +178,6 @@ describe('proxy status in the media panel', () => {
 
   it('cancels a proxy being made when its media is deleted', async () => {
     const { ctx, store, proxies, generate } = await setup({ ready: false });
-    store.project.settings.proxy = 'on';
     proxies.sync(store.project);
     await flush();
     const { signal } = generate.mock.calls[0][0];
@@ -222,7 +221,6 @@ describe('proxy storage in preferences', () => {
 describe('preview source', () => {
   async function playerSetup(opts) {
     const env = await setup(opts);
-    env.store.project.settings.proxy = 'on';
     env.proxies.url = vi.fn(async () => 'blob:proxy');
     const player = new Player({ store: env.store, library: env.library, canvas: document.createElement('canvas'), proxies: env.proxies });
     cleanup.push(() => player.dispose());

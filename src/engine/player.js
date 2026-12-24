@@ -11,9 +11,7 @@ import { MediaPool } from './media-pool.js';
 import { AudioGraph } from './audio-graph.js';
 import { TextCache } from './text.js';
 import { FrameSource } from './frame-source.js';
-import { FrameCache, isVideoFrame, frameDims, isClosedFrame, releaseFrameSurface } from './frame-cache.js';
-import { releaseCanvasSurface } from './playhead-cache.js';
-import * as desktopBridge from '../desktop/bridge.js';
+import { FrameCache } from './frame-cache.js';
 import { TimelineClock } from './timeline-clock.js';
 import { AudioSyncController } from './audio-sync.js';
 import { PlaybackScheduler, BUFFER_LEAD_FRAMES, collectVideoLayers, collectCutoutVideoLayers, sourceFrameIdx } from './playback-scheduler.js';
@@ -27,24 +25,6 @@ import { proxyMode, previewSource } from '../model/proxy.js';
 
 /** Suffix of the pool and decoder ids of proxy files (one per asset). */
 const PROXY_ID = '~proxy';
-
-function activeClipKeys(layers) {
-  const out = new Set();
-  if (!layers) return out;
-  for (let i = 0; i < layers.length; i++) {
-    const l = layers[i];
-    if (!l) continue;
-    if (l.kind === 'transition') {
-      if (l.from?.clip?.id) out.add(l.from.clip.id);
-      if (l.to?.clip?.id) out.add(l.to.clip.id);
-    } else if (l.clip?.id) {
-      out.add(l.clip.id);
-    } else if (l.asset?.id) {
-      out.add(`${l.asset.id}:${l.trackIndex ?? 0}`);
-    }
-  }
-  return out;
-}
 
 const FNV_OFFSET = 0x811c9dc5;
 const FNV_PRIME = 0x01000193;
@@ -152,8 +132,6 @@ export class Player extends Emitter {
     this._decode = new Map();
     this.canvas = canvas;
     this.state = 'idle'; // 'idle' | 'paused' | 'buffering' | 'playing' | 'scrubbing'
-    this.buffering = false;
-    this.contextLost = false;
     this.waitingForCutout = false;
     this._waitingCutoutOpts = null;
     this._waitingClipIds = null;
@@ -163,37 +141,22 @@ export class Player extends Emitter {
     this.clock = new TimelineClock();
     this.previewTime = null;
     this.renderScale = 1;
-    this._decodeSeenFrame = new Set();
-    this._lastGoodByClip = new Map();
-    this._cutoutWarmUpSent = false;
     this.raf = 0;
     this.dirty = true;
 
     const urlFor = (a) => (a.proxyOf ? proxies.url(a.proxyOf) : library.mediaURL(a));
     const blobFor = (a) => (a.proxyOf ? proxies.blob(a.proxyOf).then((b) => b || Promise.reject(new Error('Proxy missing'))) : library.mediaBlob(a));
-    const sourceFor = (a) => {
-      if (!a.proxyOf) return mediaSourceFor(library, a);
-      return (async () => {
-        const mb = await import('mediabunny');
-        const streamUrl = typeof proxies.urlFor === 'function'
-          ? await Promise.resolve(proxies.urlFor(a.proxyOf)).catch(() => null)
-          : (typeof proxies.url === 'function' && proxies.cache?.isDesktop
-            ? await Promise.resolve(proxies.url(a.proxyOf)).catch(() => null)
-            : null);
-        if (streamUrl && typeof mb.UrlSource === 'function' && /^(sibcut-media|https?|file):/i.test(streamUrl)) {
-          return new mb.UrlSource(streamUrl);
-        }
-        const b = await proxies.blob(a.proxyOf);
-        if (!b) throw new Error('Proxy missing');
-        return new mb.BlobSource(b);
-      })();
-    };
+    const sourceFor = (a) => (a.proxyOf ? proxies.blob(a.proxyOf).then(async (b) => {
+      if (!b) throw new Error('Proxy missing');
+      const { BlobSource } = await import('mediabunny');
+      return new BlobSource(b);
+    }) : mediaSourceFor(library, a));
 
     this.pool = new MediaPool({ library, onReady: () => this.invalidate(), urlFor });
     this.audioGraph = new AudioGraph(this.pool, { onReady: () => this.invalidate() });
     this.text = new TextCache({ onFontLoaded: () => this.invalidate() });
     this.frames = new FrameSource({ library, onFrame: () => this.invalidate(), blobFor, sourceFor });
-    this.frameCache = new FrameCache({ onRelease: (canvas) => this._onFrameCacheRelease(canvas) });
+    this.frameCache = new FrameCache();
     try {
       this.compositor = new Compositor(canvas, { resolve: (layer) => this._resolve(layer) });
     } catch (err) {
@@ -224,7 +187,6 @@ export class Player extends Emitter {
         if (structural) {
           this._lastStructSig = sig;
           this._hasCutout = usesPersonMatte(this.store.project);
-          if (this._hasCutout) this._maybeWarmCutout();
           if (this.waitingForCutout && !this._waitingClipsStillActive()) {
             this.cancelWaitingForCutout();
           }
@@ -274,28 +236,9 @@ export class Player extends Emitter {
       }),
     ];
 
-    const onContextLost = (e) => {
-      e?.preventDefault?.();
-      if (this.disposed || this.contextLost) return;
-      this.contextLost = true;
-      if (this.compositor) this.compositor.lost = true;
-      if (this.playing || this.state === 'scrubbing' || this.waitingForCutout) this.pause();
-      this._setBuffering(false);
-      this.emit('webglcontextlost', { lost: true });
-    };
-    const onRestored = () => {
-      if (this.disposed) return;
-      this.contextLost = false;
-      if (this.compositor) this.compositor.lost = false;
-      this.emit('webglcontextrestored', { lost: false });
-      this.invalidate();
-    };
-    canvas.addEventListener?.('webglcontextlost', onContextLost);
+    const onRestored = () => this.invalidate();
     canvas.addEventListener?.('webglcontextrestored', onRestored);
-    this.offs.push(
-      () => canvas.removeEventListener?.('webglcontextlost', onContextLost),
-      () => canvas.removeEventListener?.('webglcontextrestored', onRestored),
-    );
+    this.offs.push(() => canvas.removeEventListener?.('webglcontextrestored', onRestored));
     if (proxies) {
       this.offs.push(proxies.on('change', ({ hash, removed } = {}) => {
         if (removed) this._forgetProxies(hash);
@@ -305,112 +248,15 @@ export class Player extends Emitter {
 
     this._loadLuts();
     this._tick = this._tick.bind(this);
+    void warmSegmenter();
     queueMicrotask(() => {
-      if (this.disposed) return;
-      this._maybeWarmCutout();
-      this.compositor?.warmProjectPrograms?.(this.store.project);
-      if (!this.playing) {
+      if (!this.disposed) this.compositor?.warmProjectPrograms?.(this.store.project);
+      if (!this.disposed && !this.playing) {
         this.scheduler.warmFrameAt(this.time);
         this.scheduler.warmCutoutAt(this.time);
         this.scheduler.scheduleBgPreanalyze();
       }
     });
-  }
-
-  _maybeWarmCutout() {
-    if (this.disposed || this._cutoutWarmUpSent || !this._hasCutout) return;
-    this._cutoutWarmUpSent = true;
-    if (typeof desktopBridge.requestCutoutWarmUp === 'function') {
-      void Promise.resolve(desktopBridge.requestCutoutWarmUp()).catch(() => {});
-    }
-    void warmSegmenter();
-  }
-
-  _onFrameCacheRelease(canvas) {
-    for (const held of this._lastGoodByClip.values()) {
-      if (held.source === canvas) {
-        held.evictedFromCache = true;
-        return true;
-      }
-    }
-    return this.frames?.recycleCanvas?.(canvas) ?? false;
-  }
-
-  _releaseLastGood(entry) {
-    if (!entry) return;
-    if (entry.cloned) {
-      releaseFrameSurface(entry.source);
-    } else if (entry.evictedFromCache) {
-      if (!this.frames?.recycleCanvas?.(entry.source)) {
-        releaseCanvasSurface(entry.source);
-      }
-    }
-    entry.source = null;
-  }
-
-  _rememberLastGood(clipKey, assetId, idx, entry, width, height) {
-    const src = entry?.canvas;
-    if (!src || isClosedFrame(src)) return;
-    const prev = this._lastGoodByClip.get(clipKey);
-    if (prev && prev.assetId === assetId && prev.version === entry.version && !isClosedFrame(prev.source)) {
-      return;
-    }
-    if (isVideoFrame(src) && typeof src.clone === 'function') {
-      let heldSrc;
-      try { heldSrc = src.clone(); } catch { return; }
-      this._releaseLastGood(prev);
-      this._lastGoodByClip.set(clipKey, {
-        assetId,
-        frameIdx: idx,
-        version: entry.version,
-        sec: entry.sec,
-        source: heldSrc,
-        width,
-        height,
-        cloned: true,
-        evictedFromCache: false,
-      });
-      return;
-    }
-    this._releaseLastGood(prev);
-    this._lastGoodByClip.set(clipKey, {
-      assetId,
-      frameIdx: idx,
-      version: entry.version,
-      sec: entry.sec,
-      source: src,
-      width,
-      height,
-      cloned: false,
-      evictedFromCache: false,
-    });
-  }
-
-  _pruneLastGood(layers) {
-    if (!this._lastGoodByClip.size) return;
-    const active = activeClipKeys(layers);
-    for (const [k, entry] of this._lastGoodByClip) {
-      if (!active.has(k)) {
-        this._releaseLastGood(entry);
-        this._lastGoodByClip.delete(k);
-      }
-    }
-  }
-
-  _clearLastGoodByAsset(assetId) {
-    for (const [k, entry] of this._lastGoodByClip) {
-      if (entry.assetId === assetId) {
-        this._releaseLastGood(entry);
-        this._lastGoodByClip.delete(k);
-      }
-    }
-  }
-
-  _noteDecodeOnce(clipKey, idx, asset, missed) {
-    const seenKey = `${clipKey}|${idx}`;
-    if (this._decodeSeenFrame.has(seenKey)) return;
-    this._decodeSeenFrame.add(seenKey);
-    this._noteDecode(asset, missed);
   }
 
   get timeStart() {
@@ -437,14 +283,6 @@ export class Player extends Emitter {
 
   set playing(v) {
     this.state = v ? 'playing' : 'paused';
-    if (!v && this.buffering) this._setBuffering(false);
-  }
-
-  _setBuffering(on) {
-    const next = Boolean(on);
-    if (this.buffering === next) return;
-    this.buffering = next;
-    if (!this.disposed) this.emit('buffering', { buffering: next });
   }
 
   get supported() {
@@ -503,7 +341,6 @@ export class Player extends Emitter {
     this.scheduler.cancelBackground();
     const mc = this.compositor?.caches?.peek('matte');
     for (const id of [assetId, assetId + PROXY_ID]) {
-      this._clearLastGoodByAsset(id);
       this.pool.forgetAsset(id);
       this.frames.forget(id);
       this.frameCache?.invalidateSource?.(id);
@@ -519,7 +356,6 @@ export class Player extends Emitter {
     for (const a of Object.values(this.store.project.assets)) {
       if (hash && a.hash !== hash) continue;
       const proxyId = a.id + PROXY_ID;
-      this._clearLastGoodByAsset(proxyId);
       this.pool.forgetAsset(proxyId);
       this.frames.forget(proxyId);
       this.frameCache?.invalidateSource?.(proxyId);
@@ -619,8 +455,6 @@ export class Player extends Emitter {
   _enterPlaying(epoch) {
     if (this.disposed || this._epoch !== epoch || this.state === 'playing') return;
     this.state = 'playing';
-    this._setBuffering(false);
-    this.proxies?.setPlaybackActive?.(true);
     this.clock.start(this.store.time, performance.now(), this.pool.audioCtx);
     this.renderFrame(this.store.time);
     if (!this.raf && this.state === 'playing') this.raf = requestAnimationFrame(this._tick);
@@ -695,7 +529,7 @@ export class Player extends Emitter {
   }
 
   play({ range, loop, force } = {}) {
-    if (this.playing || this.disposed || this.contextLost) return;
+    if (this.playing || this.disposed) return;
     if (range !== undefined) this.playRange = Boolean(range);
     this._loopOverride = loop == null ? null : Boolean(loop);
     const end = this._stopAt();
@@ -744,14 +578,11 @@ export class Player extends Emitter {
     if (this.state === 'buffering') {
       this.pool.pauseAll();
       this.clock.stop();
-      this._setBuffering(true);
       this.emit('play', { playing: true });
       this.scheduler.startVideoProducer(epoch);
       return;
     }
-    this._setBuffering(false);
     this.clock.start(startTime, performance.now(), this.pool.audioCtx);
-    this.proxies?.setPlaybackActive?.(true);
     this.emit('play', { playing: true });
     this.scheduler.startVideoProducer(epoch);
     this.invalidate();
@@ -767,11 +598,9 @@ export class Player extends Emitter {
     this.raf = 0;
     this.dirty = false;
     this.state = 'paused';
-    this._setBuffering(false);
     this.playRange = false;
     this._loopOverride = null;
     this.clock.stop();
-    this.proxies?.setPlaybackActive?.(false);
     this.scheduler.wakeProducer();
     this.pool.pauseAll();
     if (this.store.time < end - 1000) this.store.seek(frameStartAt(this.store.time, this.store.fps));
@@ -824,21 +653,18 @@ export class Player extends Emitter {
         return;
       }
 
-      const tickEpoch = this._epoch;
       let audioTime = Math.min(end, Math.max(0, tRaw));
-      let nextTime = t;
       if (tRaw >= end && shouldLoop) {
         const startAt = this._startAt();
         this.clock.start(startAt, now, this.pool.audioCtx);
+        this._clockSeek(startAt);
         audioTime = startAt;
-        nextTime = startAt;
+      } else {
+        this._clockSeek(t);
       }
       this.scheduler.wakeProducer();
       this.dirty = false;
-      this.renderFrame(nextTime, audioTime);
-      if (this.state === 'playing' && this._epoch === tickEpoch) {
-        this._clockSeek(nextTime);
-      }
+      this.renderFrame(this.time, audioTime);
       if (this.state === 'playing') this.raf = requestAnimationFrame(this._tick);
       return;
     }
@@ -874,26 +700,19 @@ export class Player extends Emitter {
       const exact = fcExact?.canvas
         ? mc?.getAlphaPacket(layer.clip.id, asset.id, mIdx, layer, { ...pktOpts, sourceCanvas: fcExact.canvas, sec: fcExact.sec })
         : null;
-      if (exact?.sourceCanvas && !isClosedFrame(exact.sourceCanvas)) {
-        const dims = frameDims(exact.sourceCanvas);
-        if (this.state === 'playing') this._noteDecodeOnce(layer.clip.id, idx, layer.asset, false);
+      if (exact?.sourceCanvas) {
         return {
           key: `vid:${layer.clip.id}`,
           source: exact.sourceCanvas,
           mediaTime: exact.sec,
           fps,
-          width: (asset.proxyOf && asset.width) || dims.w,
-          height: (asset.proxyOf && asset.height) || dims.h,
+          width: (asset.proxyOf && asset.width) || exact.sourceCanvas.width,
+          height: (asset.proxyOf && asset.height) || exact.sourceCanvas.height,
           version: fcExact.version,
           _cutoutPacket: exact,
         };
       }
-      if (this.state === 'playing') {
-        this._noteDecodeOnce(layer.clip.id, idx, layer.asset, true);
-        this.scheduler.wakeProducer();
-      } else {
-        this.scheduler.requestCutoutFrame(layer, asset, idx, sec, mIdx);
-      }
+      if (!this.playing) this.scheduler.requestCutoutFrame(layer, asset, idx, sec, mIdx);
       const coherent = mc?.getCoherentAlphaPacket(
         layer.clip.id,
         asset.id,
@@ -909,15 +728,14 @@ export class Player extends Emitter {
         layer,
         pktOpts,
       );
-      if (coherent?.sourceCanvas && !isClosedFrame(coherent.sourceCanvas)) {
-        const dims = frameDims(coherent.sourceCanvas);
+      if (coherent?.sourceCanvas) {
         return {
           key: `vid:${layer.clip.id}`,
           source: coherent.sourceCanvas,
           mediaTime: coherent.sec,
           fps,
-          width: (asset.proxyOf && asset.width) || dims.w,
-          height: (asset.proxyOf && asset.height) || dims.h,
+          width: (asset.proxyOf && asset.width) || coherent.sourceCanvas.width,
+          height: (asset.proxyOf && asset.height) || coherent.sourceCanvas.height,
           version: coherent._fcVersion,
           _cutoutPacket: coherent,
         };
@@ -933,31 +751,25 @@ export class Player extends Emitter {
     const clipKey = layer.clip?.id || `${asset.id}:${layer.trackIndex ?? 0}`;
     const texKey = `fc:${clipKey}`;
     const exact = this.frameCache.getExact(asset.id, idx);
-    if (exact?.canvas && !isClosedFrame(exact.canvas)) {
-      const dims = frameDims(exact.canvas);
-      const width = (asset.proxyOf && asset.width) || dims.w;
-      const height = (asset.proxyOf && asset.height) || dims.h;
-      if (this.state === 'playing') this._noteDecodeOnce(clipKey, idx, layer.asset, false);
-      this._rememberLastGood(clipKey, asset.id, idx, exact, width, height);
+    if (exact?.canvas) {
       const info = {
         key: texKey,
         source: exact.canvas,
         fps,
-        width,
-        height,
+        width: (asset.proxyOf && asset.width) || exact.canvas.width,
+        height: (asset.proxyOf && asset.height) || exact.canvas.height,
         version: exact.version,
       };
       if (layer.smoothSlow) {
         const next = this.frameCache.getExact(asset.id, idx + 1);
-        if (next?.canvas && !isClosedFrame(next.canvas) && next.ts > exact.ts) {
-          const nextDims = frameDims(next.canvas);
+        if (next?.canvas && next.ts > exact.ts) {
           const frac = framePosition(sec, exact.ts, next.ts);
           const nextInfo = {
             key: `${texKey}:next`,
             source: next.canvas,
             fps,
-            width: (asset.proxyOf && asset.width) || nextDims.w,
-            height: (asset.proxyOf && asset.height) || nextDims.h,
+            width: (asset.proxyOf && asset.width) || next.canvas.width,
+            height: (asset.proxyOf && asset.height) || next.canvas.height,
             version: next.version,
           };
           if (frac >= 1 - FRAME_SNAP) return nextInfo;
@@ -966,38 +778,17 @@ export class Player extends Emitter {
       }
       return info;
     }
-    if (this.state === 'playing') {
-      this._noteDecodeOnce(clipKey, idx, layer.asset, true);
-      this.scheduler.wakeProducer();
-    } else {
-      this.scheduler.requestVideoFrame(clipKey, asset, idx, sec);
-    }
-    // Hold the last valid decoded frame for THIS exact clip during transient decode stalls
-    // (never show a stale frame from a different clip!).
-    const held = this._lastGoodByClip.get(clipKey);
-    if (held && held.assetId === asset.id && !isClosedFrame(held.source)) {
+    if (!this.playing) this.scheduler.requestVideoFrame(clipKey, asset, idx, sec);
+    const coherent = this.frameCache.getLastCoherent(asset.id);
+    if (coherent?.canvas) {
       return {
         key: texKey,
-        source: held.source,
+        source: coherent.canvas,
         fps,
-        width: held.width,
-        height: held.height,
-        version: held.version,
+        width: (asset.proxyOf && asset.width) || coherent.canvas.width,
+        height: (asset.proxyOf && asset.height) || coherent.canvas.height,
+        version: coherent.version,
       };
-    }
-    if (!this.playing) {
-      const coherent = this.frameCache.getLastCoherent(asset.id);
-      if (coherent?.canvas && !isClosedFrame(coherent.canvas)) {
-        const dims = frameDims(coherent.canvas);
-        return {
-          key: texKey,
-          source: coherent.canvas,
-          fps,
-          width: (asset.proxyOf && asset.width) || dims.w,
-          height: (asset.proxyOf && asset.height) || dims.h,
-          version: coherent.version,
-        };
-      }
     }
     return null;
   }
@@ -1017,14 +808,12 @@ export class Player extends Emitter {
 
   renderFrame(t, audioTime = t) {
     if (!this.compositor) return;
-    this._decodeSeenFrame.clear();
     const project = this.store.project;
     let layers = evaluate(project, t);
     const dur = this.store.duration;
     if (!layers.length && dur > 0 && t >= dur - 1000) {
       layers = evaluate(project, Math.max(0, dur - 1));
     }
-    this._pruneLastGood(layers);
     this._frameElements = this.audioSync.syncMedia(audioTime);
     this.compositor.render(layers, { settings: project.settings, time: t / US });
     this.text.sweep();
@@ -1070,15 +859,11 @@ export class Player extends Emitter {
     this._epoch++;
     this.scheduler.dispose();
     this.state = 'paused';
-    this.buffering = false;
     this.clock.stop();
     cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.offs.forEach((off) => off());
-    for (const entry of this._lastGoodByClip.values()) this._releaseLastGood(entry);
-    this._lastGoodByClip.clear();
     this.pool.dispose();
-    this.audioGraph?.dispose?.();
     this.frames.dispose();
     this.frameCache.dispose();
     this.text.dispose();
