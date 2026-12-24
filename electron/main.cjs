@@ -364,6 +364,9 @@ function createMainWindow() {
     },
   });
 
+  const winId = win.id;
+  const wcId = win.webContents.id;
+
   win.once('ready-to-show', () => {
     if (process.env.SIBCUT_SMOKE_CHECK !== '1') {
       win.show();
@@ -569,9 +572,9 @@ function createMainWindow() {
     clearPendingReplies(closeState.pendingChecks);
     clearPendingReplies(closeState.pendingSaves);
     activeFfmpegSessions.clear();
-    faceParseController?.cancelForWindow?.(win);
+    faceParseController?.cancelForWindow?.(wcId);
     ffmpegExportManager?.cancelAllForWindow(win).catch(() => {});
-    exportStreamManager?.abortAllForWindow(win).catch(() => {});
+    exportStreamManager?.abortAllForWindow(winId).catch(() => {});
     storageHandlers?.abortAllStreams?.().catch(() => {});
     if (mainWindow === win) {
       mainWindow = null;

@@ -3,7 +3,7 @@
  * clip that has them can share (opacity, volume, typography, position,
  * fill/color, animation, effects), and Delete.
  */
-import { h } from '../../lib/dom.js';
+import { h, announce } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import { US } from '../../lib/time.js';
 import { sliderField, colorField } from '../controls.js';
@@ -14,6 +14,7 @@ import { DEFAULT_TEXT_STYLE } from '../../model/project.js';
 import { dropColorKeys } from '../../model/text-style.js';
 import { resetContentTiming } from '../../model/inherited-motion.js';
 import { MAX_CLIP_EFFECTS, canHaveEffects, addClipEffect, clearClipEffects, removeClipEffect, setClipEffectOn } from '../../model/clip-effects.js';
+import { STACKED_REVEAL_PRESET, applyStackedReveal } from '../../model/subtitle-stack.js';
 import { defaultLength } from '../preferences-dialog.js';
 import { toast } from '../dialog.js';
 import { createScope, propSection, row, tabSet, uidFor } from './common.js';
@@ -257,6 +258,40 @@ export function multiView(ctx) {
       fields.push(f.el);
     }
   }
+  const selectedTextClips = list.filter((c) => c.type === 'text');
+  const presetsSection = (() => {
+    if (selectedTextClips.length < 2) return null;
+    const descId = uidFor('preset-desc');
+    const presetBtn = h('button.multi-preset-card', { type: 'button', 'aria-describedby': descId },
+      h('span.multi-preset-icon', { 'aria-hidden': 'true' }, icon('layers', 16)),
+      h('span.multi-preset-body',
+        h('span.multi-preset-title', STACKED_REVEAL_PRESET.label),
+        h('span.multi-preset-sub', { id: descId }, 'Doran 109 · Black · Rise → Slide right'),
+      ),
+    );
+    presetBtn.addEventListener('click', () => {
+      let res = null;
+      store.update(`Apply ${STACKED_REVEAL_PRESET.label} preset`, (proj) => {
+        res = applyStackedReveal(proj, store.selection);
+        if (!res.applied) return false;
+      });
+      if (res?.applied) {
+        const lockNote = res.skippedLocked ? ` (${res.skippedLocked} locked skipped)` : '';
+        const msg = `Stacked ${res.applied} subtitle${res.applied === 1 ? '' : 's'} (${STACKED_REVEAL_PRESET.font} ${STACKED_REVEAL_PRESET.size} Black)${lockNote}.`;
+        toast(msg, { kind: 'success' });
+        announce(msg);
+        scope.update();
+      } else {
+        const msg = res?.skippedLocked
+          ? 'Unlock at least 2 text clips to apply Stacked reveal.'
+          : 'Select at least 2 text clips to apply Stacked reveal.';
+        toast(msg, { kind: 'info' });
+        announce(msg);
+      }
+    });
+    return propSection('Presets', [presetBtn]);
+  })();
+
   const selectedCaptions = list.filter((c) => c.type === 'text' && c.caption);
   const closeGaps = selectedCaptions.length >= 2 ? h('button.btn.small', { type: 'button' }, 'Close subtitle gaps') : null;
   if (closeGaps) {
@@ -581,6 +616,7 @@ export function multiView(ctx) {
 
   const el = h('div.multi-view',
     h('div.multi-summary', icon('layers', 20), h('div', h('p.multi-count', `${list.length} clips selected`), h('p.muted', breakdown))),
+    presetsSection,
     fields.length ? propSection('Shared settings', [...fields, h('p.insp-empty', 'Changes apply to every selected clip and replace their keyframes for that setting.')]) : null,
     fillSection,
     animSection,

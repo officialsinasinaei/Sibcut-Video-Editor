@@ -806,6 +806,90 @@ describe('electron/face-parse-ipc.cjs', () => {
     expect(r3).toEqual({ canceled: true });
     expect(r4).toEqual({ canceled: true });
   });
+
+  it('cancels pending work cleanly via cancelForWindow with destroyed BrowserWindow or numeric webContentsId', async () => {
+    process.env.SIBCUT_ORT_EP = 'cpu';
+    const { dir, file } = makeTempModelFile();
+    trackTemp(dir);
+    const ipc = createFakeIpc();
+    const app = new EventEmitter();
+    const blockers = [];
+    const ort = makeFakeOrt({
+      createImpl: async () => ({
+        inputNames: ['input'],
+        outputNames: ['output'],
+        run: vi.fn(async () => {
+          if (blockers.length > 0) {
+            await blockers.shift();
+          }
+          return { output: { data: makeLogits(), dispose: vi.fn() } };
+        }),
+        release: vi.fn(async () => {}),
+      }),
+    });
+
+    const ctrl = registerFaceParseIpc({ ipcMain: ipc, app, ort, modelPath: file, probeDml: false, logger: { info: vi.fn(), warn: vi.fn() } });
+    await ipc.invoke('sibcut:face-parse-info', {});
+
+    const rgba = new Uint8Array(512 * 512 * 4);
+
+    // Case 1: destroyed BrowserWindow whose .webContents getter throws TypeError: Object has been destroyed
+    let release1;
+    blockers.push(new Promise((r) => { release1 = r; }));
+    const sender1 = createFakeSender(7);
+    const p1 = ipc.invoke('sibcut:face-parse-run', { sender: sender1 }, { rgba, width: 512, height: 512 });
+    const p2 = ipc.invoke('sibcut:face-parse-run', { sender: sender1 }, { rgba, width: 512, height: 512 });
+    const destroyedWin = {
+      isDestroyed: () => false,
+      get webContents() {
+        throw new TypeError('Object has been destroyed');
+      },
+    };
+    expect(() => ctrl.cancelForWindow(destroyedWin)).not.toThrow();
+    release1();
+    await expect(p2).resolves.toEqual({ canceled: true });
+    await expect(p1).resolves.toMatchObject({ backend: 'cpu' });
+
+    // Case 2: destroyed BrowserWindow reporting isDestroyed() === true cancels cleanly without reading .webContents
+    let release2;
+    blockers.push(new Promise((r) => { release2 = r; }));
+    const p3 = ipc.invoke('sibcut:face-parse-run', { sender: sender1 }, { rgba, width: 512, height: 512 });
+    const p4 = ipc.invoke('sibcut:face-parse-run', { sender: sender1 }, { rgba, width: 512, height: 512 });
+    const webContentsGetter = vi.fn(() => {
+      throw new TypeError('Object has been destroyed');
+    });
+    const flaggedDestroyedWin = {
+      isDestroyed: () => true,
+      get webContents() {
+        return webContentsGetter();
+      },
+    };
+    expect(() => ctrl.cancelForWindow(flaggedDestroyedWin)).not.toThrow();
+    expect(webContentsGetter).not.toHaveBeenCalled();
+    release2();
+    await expect(p4).resolves.toEqual({ canceled: true });
+    await expect(p3).resolves.toMatchObject({ backend: 'cpu' });
+
+    // Case 3: numeric webContentsId cancels only that window's queued jobs even after sender.id throws
+    let release3;
+    blockers.push(new Promise((r) => { release3 = r; }));
+    const senderA = createFakeSender(101);
+    const senderB = createFakeSender(202);
+    const pBlocker = ipc.invoke('sibcut:face-parse-run', { sender: senderA }, { rgba, width: 512, height: 512 });
+    const pA = ipc.invoke('sibcut:face-parse-run', { sender: senderA }, { rgba, width: 512, height: 512 });
+    const pB = ipc.invoke('sibcut:face-parse-run', { sender: senderB }, { rgba, width: 512, height: 512 });
+    Object.defineProperty(senderA, 'id', {
+      get() {
+        throw new TypeError('Object has been destroyed');
+      },
+    });
+    expect(() => ctrl.cancelForWindow(101)).not.toThrow();
+    release3();
+    const [resBlocker, resA, resB] = await Promise.all([pBlocker, pA, pB]);
+    expect(resBlocker.backend).toBe('cpu');
+    expect(resA).toEqual({ canceled: true });
+    expect(resB.backend).toBe('cpu');
+  });
 });
 
 describe('getDesktopFaceParse bridge & Electron wiring', () => {

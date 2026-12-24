@@ -5,6 +5,17 @@ const { windowFrom, toBuffer, writeAll } = require('./ipc-utils.cjs');
 
 const MAX_CLOSED_PATHS = 32;
 
+function resolveWindowId(winOrId) {
+  if (typeof winOrId === 'number' && Number.isFinite(winOrId)) return winOrId;
+  if (!winOrId) return null;
+  try {
+    if (typeof winOrId.isDestroyed === 'function' && winOrId.isDestroyed()) return null;
+    return typeof winOrId.id === 'number' ? winOrId.id : null;
+  } catch {
+    return null;
+  }
+}
+
 function normalizePathKey(filePath, platform = process.platform) {
   const resolved = path.resolve(filePath);
   return platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -62,7 +73,7 @@ function createExportStreamHandlers(deps = {}) {
         streamId,
         outputPath: resolved,
         handle,
-        windowId: win?.id ?? null,
+        windowId: resolveWindowId(win),
       });
       return { streamId, outputPath: resolved };
     },
@@ -111,17 +122,19 @@ function createExportStreamHandlers(deps = {}) {
       }
     },
 
-    hasActiveForWindow(win) {
-      if (!win) return false;
+    hasActiveForWindow(winOrId) {
+      const targetId = resolveWindowId(winOrId);
+      if (targetId === null) return false;
       for (const entry of active.values()) {
-        if (entry.windowId === win.id) return true;
+        if (entry.windowId === targetId) return true;
       }
       return false;
     },
 
-    async abortAllForWindow(win) {
-      if (!win) return;
-      const targets = [...active.values()].filter((entry) => entry.windowId === win.id);
+    async abortAllForWindow(winOrId) {
+      const targetId = resolveWindowId(winOrId);
+      if (targetId === null) return;
+      const targets = [...active.values()].filter((entry) => entry.windowId === targetId);
       await Promise.all(targets.map((entry) => this.abort(null, { streamId: entry.streamId })));
     },
   };

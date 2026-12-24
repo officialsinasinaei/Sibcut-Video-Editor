@@ -237,6 +237,52 @@ describe('Desktop export stream IPC (electron/export-stream.cjs)', () => {
       'sibcut:export-stream-abort',
     ]);
   });
+
+  it('handles destroyed BrowserWindow and numeric windowId safely in hasActiveForWindow and abortAllForWindow', async () => {
+    const { registerExportStreamIpc } = require('../electron/export-stream.cjs');
+    const registered = new Map();
+    const ipcMain = { handle: vi.fn((ch, fn) => registered.set(ch, fn)) };
+    const winA = { id: 11, webContents: { id: 111 } };
+    const winB = { id: 22, webContents: { id: 222 } };
+    const BrowserWindow = {
+      fromWebContents: (wc) => (wc?.id === 111 ? winA : wc?.id === 222 ? winB : null),
+    };
+    const manager = registerExportStreamIpc({ ipcMain, BrowserWindow });
+
+    const dir = makeTempDir();
+    const pathA = path.join(dir, 'a.mp4');
+    const pathB = path.join(dir, 'b.mp4');
+    manager.allowPath(pathA);
+    manager.allowPath(pathB);
+
+    const streamA = await registered.get('sibcut:export-stream-open')({ sender: { id: 111 } }, { outputPath: pathA });
+    const streamB = await registered.get('sibcut:export-stream-open')({ sender: { id: 222 } }, { outputPath: pathB });
+
+    const idGetter = vi.fn(() => { throw new TypeError('Object has been destroyed'); });
+    const flaggedDestroyedWin = { isDestroyed: () => true, get id() { return idGetter(); } };
+    expect(() => manager.hasActiveForWindow(flaggedDestroyedWin)).not.toThrow();
+    expect(manager.hasActiveForWindow(flaggedDestroyedWin)).toBe(false);
+    await expect(manager.abortAllForWindow(flaggedDestroyedWin)).resolves.toBeUndefined();
+    expect(idGetter).not.toHaveBeenCalled();
+
+    const throwingDestroyedWin = { isDestroyed: () => false, get id() { throw new TypeError('Object has been destroyed'); } };
+    expect(() => manager.hasActiveForWindow(throwingDestroyedWin)).not.toThrow();
+    expect(manager.hasActiveForWindow(throwingDestroyedWin)).toBe(false);
+    await expect(manager.abortAllForWindow(throwingDestroyedWin)).resolves.toBeUndefined();
+
+    // Numeric windowId cancels only winA's active stream and leaves winB untouched
+    expect(manager.hasActiveForWindow(11)).toBe(true);
+    expect(manager.hasActiveForWindow(22)).toBe(true);
+    await manager.abortAllForWindow(11);
+    expect(manager.hasActiveForWindow(11)).toBe(false);
+    expect(manager.hasActiveForWindow(22)).toBe(true);
+    expect(fs.existsSync(pathA)).toBe(false);
+    expect(fs.existsSync(pathB)).toBe(true);
+
+    await manager.abortAllForWindow(22);
+    expect(fs.existsSync(pathB)).toBe(false);
+    expect(streamA.streamId).not.toBe(streamB.streamId);
+  });
 });
 
 describe('Desktop StreamTarget in exporter.js', () => {

@@ -938,6 +938,25 @@ function registerFaceParseIpc({
     return cpuSession;
   }
 
+  function safeGetSenderId(sender) {
+    if (!sender) return null;
+    try {
+      if (typeof sender.isDestroyed === 'function' && sender.isDestroyed()) return null;
+      return typeof sender.id === 'number' ? sender.id : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isSenderDestroyed(sender) {
+    if (!sender) return false;
+    try {
+      return Boolean(sender.isDestroyed?.());
+    } catch {
+      return true;
+    }
+  }
+
   function pump() {
     if (pumping) return;
     pumping = true;
@@ -946,7 +965,7 @@ function registerFaceParseIpc({
         while (queue.length > 0) {
           const item = queue.shift();
           try {
-            if (item.sender?.isDestroyed?.()) {
+            if (isSenderDestroyed(item.sender)) {
               item.resolve({ canceled: true });
               continue;
             }
@@ -964,19 +983,21 @@ function registerFaceParseIpc({
   }
 
   function enqueue(fn, sender = null) {
+    const rawId = safeGetSenderId(sender);
+    const senderId = rawId ?? 0;
     return new Promise((resolve, reject) => {
       while (queue.length >= MAX_PENDING_QUEUE) {
         const dropped = queue.shift();
         dropped.resolve({ canceled: true });
       }
-      queue.push({ fn, resolve, reject, sender });
+      queue.push({ fn, resolve, reject, sender, senderId });
       pump();
     });
   }
 
   function cancelForSenderId(senderId) {
     for (let i = queue.length - 1; i >= 0; i--) {
-      if ((queue[i].sender?.id ?? 0) === senderId) {
+      if (queue[i].senderId === senderId) {
         const [dropped] = queue.splice(i, 1);
         dropped.resolve({ canceled: true });
       }
@@ -991,8 +1012,8 @@ function registerFaceParseIpc({
   }
 
   function watchSender(sender) {
-    if (!sender || typeof sender.id !== 'number' || watchedSenders.has(sender.id)) return;
-    const senderId = sender.id;
+    const senderId = safeGetSenderId(sender);
+    if (senderId === null || watchedSenders.has(senderId)) return;
     watchedSenders.add(senderId);
     sender.once?.('destroyed', () => {
       watchedSenders.delete(senderId);
@@ -1171,8 +1192,23 @@ function registerFaceParseIpc({
   return {
     dispose: disposeAll,
     cancelAll,
-    cancelForWindow: (win) => {
-      const id = win?.webContents?.id;
+    cancelForWindow: (winOrId) => {
+      if (typeof winOrId === 'number' && Number.isFinite(winOrId)) {
+        cancelForSenderId(winOrId);
+        return;
+      }
+      if (!winOrId) {
+        cancelAll();
+        return;
+      }
+      let id;
+      try {
+        if (typeof winOrId.isDestroyed !== 'function' || !winOrId.isDestroyed()) {
+          id = safeGetSenderId(winOrId.webContents);
+        }
+      } catch {
+        id = undefined;
+      }
       if (typeof id === 'number') cancelForSenderId(id);
       else cancelAll();
     },

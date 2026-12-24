@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { EditorStore } from '../src/model/store.js';
 import { createActions } from '../src/ui/actions.js';
 import { multiView } from '../src/ui/inspector/multi.js';
 import { MAX_CLIP_EFFECTS } from '../src/model/clip-effects.js';
 import { COLOR_KEYS } from '../src/model/text-style.js';
+import { loadDeviceFonts, _resetDeviceFontsForTest } from '../src/engine/font-registry.js';
 import { fixture, clip, onMain } from './helpers.js';
 import { US } from '../src/lib/time.js';
 import * as T from '../src/model/timeline.js';
@@ -290,5 +291,140 @@ describe('multi-inspector Mixed indicators and consistent limits', () => {
     expect(t1.style.size).toBe(400);
     expect(t2.style.size).toBe(400);
     expect(field('Font size').classList.contains('is-mixed')).toBe(false);
+  });
+});
+
+describe('multi-inspector Stacked reveal preset', () => {
+  it('shows Presets only when at least 2 text clips are selected (captions or plain text)', () => {
+    const v1 = clip('video', 0, 2);
+    const v2 = clip('video', 2, 2);
+    const videoOnly = setupMulti([v1, v2]);
+    expect(sectionByTitle(videoOnly.view.el, 'Presets')).toBeNull();
+
+    document.body.replaceChildren();
+    const t1 = clip('text', 0, 2, { text: 'Solo' });
+    const v3 = clip('video', 0, 2);
+    const oneText = setupMulti([t1, v3]);
+    expect(sectionByTitle(oneText.view.el, 'Presets')).toBeNull();
+
+    document.body.replaceChildren();
+    const t2 = clip('text', 0, 1, { text: 'First', style: { font: 'Poppins', size: 48, color: '#ffffff' } });
+    const t3 = clip('text', 1, 1, { text: 'Second', style: { font: 'Inter', size: 60, color: '#ffeeaa' } });
+    const twoPlainText = setupMulti([t2, t3]);
+    const sec = sectionByTitle(twoPlainText.view.el, 'Presets');
+    expect(sec).toBeTruthy();
+    const btn = sec.querySelector('button.multi-preset-card');
+    expect(btn).toBeTruthy();
+    expect(btn.textContent).toContain('Stacked reveal');
+    expect(btn.textContent).toContain('Doran 109 · Black · Rise → Slide right');
+  });
+
+  it('applies Stacked reveal in one undo step, refreshes shared controls, preserves other actions, and undoes cleanly', async () => {
+    const origQueryLocalFonts = globalThis.queryLocalFonts;
+    globalThis.queryLocalFonts = vi.fn().mockResolvedValue([
+      { family: 'Doran', style: 'Regular' },
+      { family: 'Doran', style: 'Bold' },
+      { family: 'Doran', style: 'Black' },
+    ]);
+    await loadDeviceFonts();
+    try {
+      const t1 = clip('text', 0.5, 1, {
+        text: 'ما بالاخره',
+        caption: true,
+        style: { font: 'Poppins', weight: 400, size: 52, color: '#ffffff' },
+        transform: { x: 0.25, y: 0.2, scale: 1, rotation: 0 },
+      });
+      const t2 = clip('text', 1.5, 1, {
+        text: 'شروع به',
+        caption: true,
+        style: { font: 'Poppins', weight: 400, size: 52, color: '#ffea00' },
+        transform: { x: -0.1, y: 0.2, scale: 1, rotation: 0 },
+      });
+      const t3 = clip('text', 2.5, 1, {
+        text: 'کار کردیم',
+        caption: true,
+        style: { font: 'Inter', weight: 600, size: 48, color: '#ffffff' },
+        transform: { x: 0, y: 0.2, scale: 1, rotation: 0 },
+      });
+      const { store, view } = setupMulti([t1, t2, t3]);
+      const sec = sectionByTitle(view.el, 'Presets');
+      expect(sec).toBeTruthy();
+
+      // Existing action buttons remain present
+      const actionLabels = [...view.el.querySelectorAll('.insp-actions button')].map((b) => b.textContent.trim());
+      expect(actionLabels).toContain('Reset position');
+      expect(actionLabels).toContain('Close subtitle gaps');
+      expect(actionLabels.some((l) => l.includes('Delete 3 clips'))).toBe(true);
+
+      const beforeUndo = store.history.undoStack.length;
+      const origTrackId = T.findClip(store.project, t1.id).track.id;
+
+      sec.querySelector('button.multi-preset-card').click();
+
+      // Single undo step recorded
+      expect(store.history.undoStack.length).toBe(beforeUndo + 1);
+
+      const after = [t1, t2, t3].map((c) => T.findClip(store.project, c.id));
+      const trackIds = new Set(after.map((f) => f.track.id));
+      expect(trackIds.size).toBe(3);
+
+      for (const { clip: c } of after) {
+        expect(c.style.font).toBe('Doran');
+        expect(c.style.weight).toBe(900);
+        expect(c.style.bold).toBe(true);
+        expect(c.style.size).toBe(109);
+        expect(c.style.align).toBe('center');
+        expect(c.animIn?.id).toBe('rise-in');
+        expect(c.animOut?.id).toBe('slide-right-out');
+        expect(c.transform.x).toBe(0);
+      }
+      expect(t2.style.color).toBe('#ffea00');
+      expect(t1.transform.y).toBeLessThan(t2.transform.y);
+      expect(t2.transform.y).toBeLessThan(t3.transform.y);
+
+      // Shared inspector fields refreshed immediately
+      const field = (label) => [...view.el.querySelectorAll('.field')].find((f) => f.querySelector('.field-label')?.textContent === label);
+      expect(view.el.querySelector('.font-current-name')?.textContent).toBe('Doran');
+      expect(view.el.querySelector('.weight-select')?.value).toBe('900');
+      expect(Number(field('Font size').querySelector('.num-input').value)).toBe(109);
+      expect(Number(field('Position X').querySelector('.num-input').value)).toBe(0);
+      expect(field('Position Y').classList.contains('is-mixed')).toBe(true);
+      const animSec = sectionByTitle(view.el, 'Animation');
+      expect(animSec.querySelector('select').value).toBe('rise-in');
+      const outTab = [...animSec.querySelectorAll('[role=tab]')].find((b) => b.textContent.trim() === 'Out');
+      outTab.click();
+      expect(animSec.querySelector('select').value).toBe('slide-right-out');
+
+      // Single Ctrl+Z reverts tracks, styles, timings, positions, and animations
+      store.undo();
+      const reverted = [t1, t2, t3].map((c) => T.findClip(store.project, c.id));
+      for (const f of reverted) {
+        expect(f.track.id).toBe(origTrackId);
+        expect(f.clip.animIn).toBeNull();
+        expect(f.clip.animOut).toBeNull();
+      }
+      expect(reverted[0].clip.style.font).toBe('Poppins');
+      expect(reverted[0].clip.style.size).toBe(52);
+      expect(reverted[0].clip.transform.x).toBe(0.25);
+      expect(reverted[0].clip.transform.y).toBe(0.2);
+      expect(reverted[0].clip.duration).toBe(1 * US);
+    } finally {
+      if (origQueryLocalFonts === undefined) delete globalThis.queryLocalFonts;
+      else globalThis.queryLocalFonts = origQueryLocalFonts;
+      _resetDeviceFontsForTest();
+    }
+  });
+
+  it('does not push an undo step when locked tracks leave fewer than 2 unlocked text clips', () => {
+    const t1 = clip('text', 0, 2, { text: 'Locked A', style: { font: 'Poppins', size: 48 } });
+    const t2 = clip('text', 0, 2, { text: 'Unlocked B', style: { font: 'Poppins', size: 48 } });
+    const { store, view } = setupMulti([t1, t2], { lockedIds: [t1.id] });
+    const beforeUndo = store.history.undoStack.length;
+
+    sectionByTitle(view.el, 'Presets').querySelector('button.multi-preset-card').click();
+
+    expect(store.history.undoStack.length).toBe(beforeUndo);
+    expect(t1.style.font).toBe('Poppins');
+    expect(t2.style.font).toBe('Poppins');
   });
 });
